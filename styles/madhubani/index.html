@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Madhubani pressure cooker</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #f1e5c8; overflow: hidden; }
+  #c { display: block; width: 720px; height: 1280px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+const W = 720, H = 1280, DUR = 4;
+const DPR = Math.max(1, window.devicePixelRatio || 1);
+const cv = document.getElementById('c');
+cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+const ctx = cv.getContext('2d');
+
+// Madhubani palette, flat natural colours
+const PAPER = '#f1e5c8', INK = '#1c1714', TURMERIC = '#e6a823', VERMILION = '#d2412a', LEAF = '#4c8a38',
+  INDIGO = '#26357a', SKY = '#7ea5d8', STEEL = '#c3bfb5', STEEL2 = '#a9a59c', STEAM = '#fffaf0', CREAM = '#f7eedb';
+
+// seeded randomness only
+function hash(n) { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); }
+function noise(x) { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return hash(i) * (1 - u) + hash(i + 1) * u; }
+function sn(x) { return noise(x) * 2 - 1; }
+function rng(seed) { let s = seed >>> 0; return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; }; }
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = (x) => { x = clamp(x); return x * x * (3 - 2 * x); };
+const easeOut = (x) => { x = clamp(x); return 1 - Math.pow(1 - x, 3); };
+const lerp = (a, b, u) => a + (b - a) * u;
+
+function layer() { const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height; const g = c.getContext('2d'); g.setTransform(DPR, 0, 0, DPR, 0, 0); return [c, g]; }
+
+// pattern tiles for the gap between the two ink lines
+function makePattern(size, draw, bg) {
+  const c = document.createElement('canvas'); c.width = Math.round(size * DPR); c.height = Math.round(size * DPR);
+  const g = c.getContext('2d'); g.scale(DPR, DPR); g.fillStyle = bg; g.fillRect(0, 0, size, size); draw(g, size);
+  const p = ctx.createPattern(c, 'repeat'); p.setTransform(new DOMMatrix().scale(1 / DPR)); return p;
+}
+const HATCH = (bg) => makePattern(5, (g, s) => { g.strokeStyle = INK; g.lineWidth = 0.9; g.beginPath();
+  for (let k = -1; k <= 1; k++) { g.moveTo(k * s, s); g.lineTo(k * s + s, 0); } g.stroke(); }, bg);
+const DOTS = (bg, col = INK) => makePattern(6, (g, s) => { g.fillStyle = col; g.beginPath(); g.arc(1.5, 1.5, 0.95, 0, 7); g.arc(4.5, 4.5, 0.95, 0, 7); g.fill(); }, bg);
+const VLINES = (bg) => makePattern(4, (g, s) => { g.fillStyle = INK; g.fillRect(1.5, 0, 0.8, s); }, bg);
+const P = { hatchCream: HATCH(CREAM), hatchSteel: HATCH('#dcd8cf'), dotsCream: DOTS(CREAM), dotsTurm: DOTS(TURMERIC), dotsSky: DOTS(SKY, INDIGO),
+  dotsVerm: DOTS(VERMILION, CREAM), vlines: VLINES(CREAM), hatchTurm: HATCH(TURMERIC) };
+
+// the Madhubani double outline, an outer ink line, an inner ink line, the gap filled with a pattern
+function dbl(g, path, fill, gap, w = 7, outer = 2.4) {
+  if (fill) { g.fillStyle = fill; g.fill(path); }
+  g.save(); g.clip(path); g.lineJoin = 'round';
+  g.lineWidth = w * 2; g.strokeStyle = INK; g.stroke(path);
+  g.lineWidth = (w - 1.3) * 2; g.strokeStyle = gap; g.stroke(path);
+  g.restore();
+  g.lineJoin = 'round'; g.lineWidth = outer; g.strokeStyle = INK; g.stroke(path);
+}
+// a black bakelite part, ink with a thin paper line inside it
+function blackPart(g, path, inset = 4.2) {
+  g.fillStyle = INK; g.fill(path);
+  g.save(); g.clip(path); g.lineJoin = 'round';
+  g.lineWidth = inset * 2; g.strokeStyle = CREAM; g.stroke(path);
+  g.lineWidth = (inset - 1.2) * 2; g.strokeStyle = INK; g.stroke(path);
+  g.restore();
+}
+function rrect(x, y, w, h, r) { const p = new Path2D(); p.roundRect(x, y, w, h, r); return p; }
+
+// ---------- static layers ----------
+const [wallC, wall] = layer();
+(function drawWall(g) {
+  g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+  // a quiet grid of tiles, each line doubled, a small four dot flower in each
+  const S = 90, ox = 0, oy = 950 % S - S;
+  g.strokeStyle = '#dfcba0'; g.lineWidth = 1;
+  g.beginPath();
+  for (let x = ox; x <= W + S; x += S) { g.moveTo(x - 2, 0); g.lineTo(x - 2, 1040); g.moveTo(x + 2, 0); g.lineTo(x + 2, 1040); }
+  for (let y = oy; y <= 1040; y += S) { g.moveTo(0, y - 2); g.lineTo(W, y - 2); g.moveTo(0, y + 2); g.lineTo(W, y + 2); }
+  g.stroke();
+  g.fillStyle = '#d6bf8c';
+  for (let x = ox + S / 2; x < W + S; x += S) for (let y = oy + S / 2; y < 1040; y += S) {
+    g.beginPath();
+    for (let k = 0; k < 4; k++) { const a = k * Math.PI / 2 + Math.PI / 4; g.moveTo(x + Math.cos(a) * 5 + 1.7, y + Math.sin(a) * 5); g.arc(x + Math.cos(a) * 5, y + Math.sin(a) * 5, 1.7, 0, 7); }
+    g.moveTo(x + 1.3, y); g.arc(x, y, 1.3, 0, 7); g.fill();
+  }
+  // the hook for the ladle
+  g.fillStyle = INK; g.beginPath(); g.arc(600, 404, 4.5, 0, 7); g.fill();
+  g.strokeStyle = INK; g.lineWidth = 3; g.lineCap = 'round'; g.beginPath(); g.moveTo(600, 406); g.lineTo(600, 421); g.arc(604, 421, 4, Math.PI, 0, true); g.lineTo(608, 416); g.stroke();
+})(wall);
+
+const [stoveC, stove] = layer();
+(function drawStove(g) {
+  // top surface of the steel stove, its edge at y 1040
+  const top = new Path2D(); top.rect(-10, 1040, W + 20, 34);
+  dbl(g, top, STEEL, P.hatchSteel, 6);
+  // front panel
+  const front = new Path2D(); front.rect(-10, 1074, W + 20, 220);
+  g.fillStyle = INDIGO; g.fill(front);
+  g.lineWidth = 2.4; g.strokeStyle = INK; g.stroke(front);
+  g.fillStyle = 'rgba(247,238,219,0.55)'; for (let y = 1140, row = 0; y < 1246; y += 14, row++) for (let x = (row % 2) * 14; x < W; x += 28) { g.beginPath(); g.arc(x, y, 2, 0, 7); g.fill(); }
+  // a band of triangles, turmeric and vermilion, outlined twice
+  const by = 1090, bh = 34, n = 12, tw = W / n;
+  g.fillStyle = CREAM; g.fillRect(0, by, W, bh);
+  for (let i = 0; i < n; i++) {
+    const x = i * tw, p = new Path2D(); p.moveTo(x + 3, by + bh - 3); p.lineTo(x + tw / 2, by + 4); p.lineTo(x + tw - 3, by + bh - 3); p.closePath();
+    dbl(g, p, i % 2 ? VERMILION : TURMERIC, CREAM, 4.4, 1.8);
+    g.fillStyle = INK; g.beginPath(); g.arc(x + tw, by + 9, 1.8, 0, 7); g.fill();
+  }
+  g.lineWidth = 2; g.strokeStyle = INK; g.beginPath(); g.moveTo(0, by); g.lineTo(W, by); g.moveTo(0, by + bh); g.lineTo(W, by + bh); g.stroke();
+  // three knobs
+  for (const kx of [150, 360, 570]) {
+    const k = new Path2D(); k.arc(kx, 1190, 34, 0, Math.PI * 2);
+    blackPart(g, k, 5);
+    const inner = new Path2D(); inner.arc(kx, 1190, 17, 0, Math.PI * 2);
+    dbl(g, inner, VERMILION, P.dotsTurm, 4.5, 1.6);
+    g.fillStyle = CREAM; for (let a = 0; a < 12; a++) { g.beginPath(); g.arc(kx + Math.cos(a * Math.PI / 6) * 25.5, 1190 + Math.sin(a * Math.PI / 6) * 25.5, 1.4, 0, 7); g.fill(); }
+  }
+  g.fillStyle = P.vlines; g.fillRect(0, 1250, W, 30); g.strokeStyle = INK; g.lineWidth = 2; g.beginPath(); g.moveTo(0, 1250); g.lineTo(W, 1250); g.stroke();
+  // the burner ring and pan supports
+  g.fillStyle = INK; g.beginPath(); g.ellipse(360, 1058, 150, 6, 0, 0, Math.PI * 2); g.fill();
+  // the round steel spice tin at the left
+  const tin = new Path2D(); tin.moveTo(56, 994); tin.lineTo(56, 1046); tin.quadraticCurveTo(56, 1056, 70, 1056); tin.lineTo(150, 1056); tin.quadraticCurveTo(164, 1056, 164, 1046); tin.lineTo(164, 994); tin.closePath();
+  dbl(g, tin, STEEL, P.hatchSteel, 6);
+  const tband = new Path2D(); tband.rect(57, 1012, 106, 22);
+  dbl(g, tband, VERMILION, P.dotsCream, 4.2, 1.8);
+  g.fillStyle = CREAM; for (let i = 0; i < 8; i++) { g.beginPath(); g.arc(70 + i * 13.3, 1023, 2.4, 0, 7); g.fill(); }
+  const lid = new Path2D(); lid.ellipse(110, 992, 58, 11, 0, 0, Math.PI * 2);
+  dbl(g, lid, STEEL2, P.dotsCream, 5, 2.2);
+  const knob = new Path2D(); knob.ellipse(110, 984, 12, 6, 0, 0, Math.PI * 2); blackPart(g, knob, 2.6);
+})(stove);
+
+// paper fibre, laid over the whole painting
+const [fibreC, fibre] = layer();
+(function drawFibre(g) {
+  const r = rng(91);
+  for (let i = 0; i < 2600; i++) {
+    const x = r() * W, y = r() * H, a = r() * Math.PI, l = 3 + r() * 11;
+    g.strokeStyle = 'rgba(120,90,50,' + (0.035 + r() * 0.05).toFixed(3) + ')'; g.lineWidth = 0.6 + r() * 0.5;
+    g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(a) * l * 0.5 + (r() - 0.5) * 3, y + Math.sin(a) * l * 0.5 + (r() - 0.5) * 3, x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke();
+  }
+  for (let i = 0; i < 3500; i++) { g.fillStyle = 'rgba(110,80,45,' + (0.04 + r() * 0.06).toFixed(3) + ')'; g.fillRect(r() * W, r() * H, 0.9, 0.9); }
+})(fibre);
+
+// ---------- motion ----------
+const JS = 0.4, JE = 1.0;
+const jitF = (t) => { const u = clamp((t - JS) / (JE - JS)); return 2 * Math.PI * (JE - JS) * (5 * u + 22 * u * u * u / 3); };
+// the moment of every lift during the build, for the small puffs
+const PEAKS = (() => { const out = []; let prev = 0;
+  for (let t = JS; t <= JE; t += 0.0005) { const ph = jitF(t), k = Math.floor((ph - Math.PI / 2) / (2 * Math.PI));
+    if (ph > Math.PI / 2 && k >= prev) { out.push(t); prev = k + 1; } }
+  return out; })();
+function jitLift(t) { const u = clamp((t - JS) / (JE - JS)); return (1 + 4.5 * u * u) * Math.max(0, Math.sin(jitF(t))); }
+function bump(t, c, d, a) { return t > c && t < c + d ? a * Math.sin(Math.PI * (t - c) / d) : 0; }
+function weightLift(t) {
+  if (t < JS) return 0;
+  if (t < JE) return jitLift(t);
+  if (t < 1.15) return lerp(jitLift(JE - 1e-6), 18, easeOut((t - JE) / 0.15));
+  if (t < 2.2) return 18 + 2.2 * Math.sin(2 * Math.PI * 21 * (t - 1.15)) * (0.6 + 0.4 * noise(t * 9));
+  if (t < 2.35) { const u = (t - 2.2) / 0.15; return 18 * (1 - u * u); }
+  return bump(t, 2.35, 0.09, 2.4) + bump(t, 2.6, 0.09, 4.5) + bump(t, 2.9, 0.08, 2.6);
+}
+function weightTilt(t) {
+  if (t >= 1.15 && t < 2.2) return 0.07 * Math.sin(2 * Math.PI * 13 * (t - 1.15) + 1.3);
+  if (t >= 0.6 && t < 1.0) return 0.03 * sn(t * 40) * clamp((t - 0.6) / 0.4);
+  return (bump(t, 2.6, 0.09, 1) + bump(t, 2.9, 0.08, 0.6)) * 0.05;
+}
+function tremble(t) {
+  let a = 0;
+  if (t > JS && t < JE) a = 0.25 + 1.0 * (t - JS) / (JE - JS);
+  else if (t >= JE && t < 2.2) a = 1.3;
+  else if (t >= 2.2) a = 0.25 + 1.05 * Math.exp(-(t - 2.2) * 5);
+  return [a * sn(t * 47), a * 0.45 * sn(t * 41 + 7)];
+}
+function ladleAngle(t) {
+  if (t < 1.4) return 0;
+  const A = t < 2.2 ? 0.085 * smooth((t - 1.4) / 0.8) : 0.085 * Math.exp(-(t - 2.2) * 1.7);
+  return A * Math.sin(2 * Math.PI * 1.25 * (t - 1.4));
+}
+
+// ---------- steam, drawn the Madhubani way, double line ribbons and puffs filled with dots ----------
+const VENT = 764;
+function circle(x, y, r, curl = 0, filler = false) { return { c: 1, x, y, r, curl, filler }; }
+function ribbon(pts, deco = 0) { return { c: 0, pts, deco }; }
+function spiral(cx, cy, r0, turns, side, w0, n = 40) {
+  const pts = [], a0 = side > 0 ? Math.PI : 0;
+  for (let i = 0; i <= n; i++) { const u = i / n, th = u * turns * 2 * Math.PI, r = r0 * (1 - 0.72 * u);
+    const a = a0 + side * th; pts.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r, w: Math.max(0.6, w0 * (1 - 0.85 * u)) }); }
+  return pts;
+}
+function shapePass(g, shapes, d, col) {
+  g.fillStyle = col; g.strokeStyle = col; g.lineCap = 'round';
+  for (const s of shapes) {
+    if (s.c) { const r = s.r + (s.filler ? Math.max(d, 0) : d); if (r > 0.3) { g.beginPath(); g.arc(s.x, s.y, r, 0, Math.PI * 2); g.fill(); } }
+    else { const p = s.pts; for (let i = 1; i < p.length; i++) { const w = (p[i].w + p[i - 1].w) / 2 + d; if (w <= 0.25) continue;
+      g.lineWidth = w * 2; g.beginPath(); g.moveTo(p[i - 1].x, p[i - 1].y); g.lineTo(p[i].x, p[i].y); g.stroke(); } }
+  }
+}
+function insideOther(shapes, self, x, y, m) {
+  for (const s of shapes) { if (s === self) continue;
+    if (s.c) { if (Math.hypot(x - s.x, y - s.y) < s.r - (s.filler ? 0 : m)) return true; }
+    else for (let i = 0; i < s.pts.length; i += 2) { const p = s.pts[i]; if (Math.hypot(x - p.x, y - p.y) < p.w - m) return true; } }
+  return false;
+}
+function drawSteam(g, shapes, scroll) {
+  if (!shapes.length) return;
+  shapePass(g, shapes, 1.3, INK);
+  shapePass(g, shapes, -1.0, STEAM);
+  // dots in the gap between the two ink lines
+  g.fillStyle = INK;
+  for (const s of shapes) {
+    if (s.c) { if (s.r < 13 || s.filler) continue; const rr = s.r - 3.3, n = Math.max(6, Math.floor(2 * Math.PI * rr / 6.5));
+      for (let k = 0; k < n; k++) { const a = k / n * Math.PI * 2, x = s.x + Math.cos(a) * rr, y = s.y + Math.sin(a) * rr;
+        if (!insideOther(shapes, s, x, y, 1)) { g.beginPath(); g.arc(x, y, 1.05, 0, 7); g.fill(); } } }
+    else { const p = s.pts; let acc = 0;
+      for (let i = 1; i < p.length - 1; i++) { const dx = p[i + 1].x - p[i - 1].x, dy = p[i + 1].y - p[i - 1].y, L = Math.hypot(dx, dy) || 1;
+        acc += Math.hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y); if (acc < 6.5) continue; acc = 0;
+        const w = p[i].w; if (w < 3) continue;
+        if (w < 7.5) { g.beginPath(); g.arc(p[i].x, p[i].y, 0.85, 0, 7); g.fill(); continue; }
+        const nx = -dy / L, ny = dx / L, off = w - 3.3;
+        for (const sd of [1, -1]) { const x = p[i].x + nx * off * sd, y = p[i].y + ny * off * sd;
+          if (!insideOther(shapes, s, x, y, 1)) { g.beginPath(); g.arc(x, y, 1.05, 0, 7); g.fill(); } } } }
+  }
+  shapePass(g, shapes, -5.6, INK);
+  shapePass(g, shapes, -6.9, STEAM);
+  // inside, curls in the puffs and climbing chevrons in the jet
+  g.strokeStyle = INK; g.fillStyle = INK; g.lineWidth = 1.35; g.lineCap = 'round'; g.lineJoin = 'round';
+  for (const s of shapes) {
+    if (s.c && s.r > 15 && s.curl) {
+      g.beginPath(); const turns = 1.5, n = 30;
+      for (let i = 0; i <= n; i++) { const u = i / n, a = s.curl * (u * turns * 2 * Math.PI) + s.x * 0.05, r = (s.r - 9) * (0.18 + 0.8 * (1 - u));
+        const x = s.x + Math.cos(a) * r * 0.85, y = s.y + Math.sin(a) * r * 0.85; i ? g.lineTo(x, y) : g.moveTo(x, y); }
+      g.stroke();
+    }
+    if (!s.c && s.deco) {
+      const p = s.pts; let acc = 0, next = 16 - (scroll % 16);
+      for (let i = 1; i < p.length - 1; i++) { acc += Math.hypot(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y); if (acc < next) continue; next += 16;
+        const w = p[i].w - 7.5; if (w < 2.2) continue; const h = Math.min(w, 9), x = p[i].x, y = p[i].y; if (insideOther(shapes, s, x, y, -2)) continue;
+        g.beginPath(); g.moveTo(x - h, y + h * 0.7); g.lineTo(x, y - h * 0.3); g.lineTo(x + h, y + h * 0.7); g.stroke();
+        if (w > 13) { g.beginPath(); g.arc(x - w * 0.62, y + 2, 1.2, 0, 7); g.arc(x + w * 0.62, y + 2, 1.2, 0, 7); g.fill(); } }
+    }
+  }
+}
+function wispPts(x0, y0, L, t, phase, drift, w0) {
+  const pts = [], n = Math.max(4, Math.round(L / 4));
+  for (let i = 0; i <= n; i++) { const s = i / n;
+    pts.push({ x: x0 + drift * s + 7 * s * Math.sin(s * 5.5 - t * 4.5 + phase), y: y0 - L * s, w: w0 * (1 - 0.5 * s) }); }
+  const e = pts[pts.length - 1], side = Math.sin(phase) > 0 ? 1 : -1, rr = 9;
+  const sp = spiral(e.x + side * rr, e.y, rr, 0.95, side, e.w, 18); sp.shift();
+  return pts.concat(sp);
+}
+function jetHalfWidth(y, grow) {
+  const h = (VENT - y);
+  return (8 + 6 * smooth(h / 320) + 9 * Math.pow(Math.max(0, (450 - y) / 150), 1.5)) * grow;
+}
+function steamShapes(t, vx) {
+  const S = [];
+  // quiet wisps, from 0 until the jet takes over, and again when it is calm
+  const wispOn = t < 1.15 ? 1 - smooth((t - 1.0) / 0.15) : smooth((t - 3.0) / 0.7);
+  if (wispOn > 0.02) {
+    const L = (t < 1.15 ? 95 + 15 * Math.sin(t * 3) : 70) * wispOn;
+    S.push(ribbon(wispPts(vx + 2, 742, L, t, 0.7, 22, 5.2)));
+    if (t < 1.15) S.push(ribbon(wispPts(vx + 8, 748, L * 0.7, t, 4.1, 30, 4.4)));
+  }
+  // a small puff escapes at every lift of the weight
+  for (let k = 0; k < PEAKS.length; k++) {
+    const a = (t - PEAKS[k]) / 0.55; if (a <= 0 || a >= 1) continue;
+    const r0 = 8 + 6 * (k / PEAKS.length), side = k % 2 ? 1 : -1, gr = Math.sin(Math.PI * Math.min(1, a * 1.15));
+    const x = vx + 14 + side * 6 + 30 * a, y = 750 - 58 * a;
+    S.push(circle(x, y, r0 * gr, side));
+  }
+  // the jet
+  if (t >= 1.15) {
+    let head, tail = VENT, m = 1, rise = 0;
+    const TOP = 336, YA = 446;
+    if (t < 2.2) head = VENT - (VENT - TOP) * easeOut((t - 1.15) / 0.25) + (t > 1.4 ? 5 * sn(t * 4) : 0);
+    else { const r = t - 2.2; rise = 55 * (1 - Math.exp(-r * 1.6)); head = TOP + 5 * sn(2.2 * 4) - rise; tail = VENT - 540 * (1 - Math.exp(-r * 3.4));
+      m = 1 - smooth((r - 0.08) / 0.28); }
+    const xAt = (y) => { const hgt = clamp((VENT - y) / (VENT - TOP)); return vx + 3 * hgt * hgt * sn(y * 0.018 - t * 6) + (VENT - y) * 0.01; };
+    if (m > 0.02 && tail - head > 8) {
+      const pts = [];
+      for (let y = tail; y >= head; y -= 4) pts.push({ x: xAt(y), y, w: jetHalfWidth(y, 1) * m });
+      if (pts.length > 1) S.push(ribbon(pts, 1));
+      // while the jet shoots up, its front is a small rolling puff, not a blunt end
+      const fr = 1 - smooth((t - 1.33) / 0.1);
+      if (t < 2.2 && fr > 0.05) { const hp = pts[pts.length - 1], k = smooth((t - 1.15) / 0.06) * fr;
+        S.push(circle(hp.x - 13 * k, hp.y + 8, 18 * k, 1), circle(hp.x + 14 * k, hp.y + 3, 17 * k, -1), circle(hp.x, hp.y - 11 * k, 22 * k, 1)); }
+      // the upper column billows, puffs ride up it, grow, and break off at the top
+      const N = 8, flow = Math.min(t, 2.2) * 1.6 + Math.max(0, t - 2.2) * 0.5;
+      for (let j = 0; j < N; j++) {
+        const ph = ((j / N + flow) % 1) * 1.3;
+        const side = j % 2 ? 1 : -1;
+        const pc = Math.min(ph, 1);
+        let y = YA - pc * (YA - TOP) - rise, r = lerp(12, 40, Math.pow(pc, 0.8)) * (0.9 + 0.2 * hash(j + 17));
+        let x = xAt(y + rise) + side * r * lerp(0.15, 0.6, pc * pc);
+        if (ph > 1) { const a = (ph - 1) / 0.3; if (t < 1.4 || t > 2.25) continue; x += side * (20 + 60 * a); y -= 30 * a; r *= 1 - a; }
+        if (y < head - 6 || y > tail - r * 0.5) continue;
+        S.push(circle(x, y, r * m, ph > 0.7 ? side : 0));
+      }
+    }
+  }
+  // the released steam gathers into a soft cloud that thins
+  if (t > 2.38) {
+    const C = [[0, -8, 50], [-64, 10, 37], [64, 6, 41], [-30, -56, 35], [36, -60, 37], [-108, 24, 27], [110, 26, 29], [2, 46, 30], [-70, -40, 22], [76, -34, 24]];
+    const cx = vx + 6 + 10 * (t - 2.38), cy = 326 - 34 * clamp((t - 2.38) / 1.62);
+    const sp = 1 + 0.06 * smooth((t - 2.9) / 1.1), th = smooth((t - 2.95) / 1.05), rf = 1 - 0.12 * th;
+    C.forEach(([dx, dy, r], i) => {
+      const g0 = easeOut((t - 2.3 - 0.035 * i) / 0.42); if (g0 <= 0) return;
+      // it thins from the edge in, the outer puffs shrink hardest so the cloud stays joined
+      const wgt = clamp(Math.hypot(dx, dy) / 110), out = sp * (0.45 + 0.55 * g0) * (1 - 0.1 * th * wgt), ri = 1 - th * (0.12 + 0.3 * wgt);
+      S.push(circle(cx + dx * out + 2.5 * sn(t * 1.7 + i * 3), cy + dy * out + 2 * sn(t * 1.3 + i * 5), r * g0 * ri, i % 2 ? 1 : -1));
+    });
+    // fillers close the small pockets where puffs nearly touch, so no slit of ink shows inside the cloud
+    const gf = easeOut((t - 2.4) / 0.4), outF = sp * (0.45 + 0.55 * gf);
+    if (gf > 0) for (const [dx, dy, r] of [[36, -26, 22], [-34, -20, 22]]) S.push(circle(cx + dx * outF, cy + dy * outF, r * gf * rf, 0, true));
+    // curls spring from both ends of the cloud
+    const cg = easeOut((t - 2.65) / 0.5);
+    if (cg > 0.05) {
+      const out = sp * (1 - 0.1 * th), r0 = 17 * cg * (1 - 0.28 * th), cwid = 7 * cg * (1 - 0.2 * th), eo = 1 - 0.42 * th;
+      const lx = cx - 108 * out - 27 * eo + 6, ly = cy + 22 * out, rx = cx + 110 * out + 29 * eo - 6, ry = cy + 22 * out;
+      S.push(ribbon(spiral(lx - r0, ly, r0, 1.1, -1, cwid), 0));
+      S.push(ribbon(spiral(rx + r0, ry, r0, 1.1, 1, cwid), 0));
+    }
+  }
+  return S.filter((q) => q.c ? q.r >= 3 : true);
+}
+
+// ---------- the cooker ----------
+function drawCooker(g, dx, dy) {
+  g.save(); g.translate(dx, dy);
+  // helper handle on the left
+  const helpB = rrect(196, 846, 22, 18, 3); dbl(g, helpB, STEEL2, CREAM, 3, 1.8);
+  const help = new Path2D(); help.moveTo(200, 843); help.lineTo(168, 846); help.arc(168, 856, 10, -Math.PI / 2, Math.PI / 2, true); help.lineTo(200, 869); help.closePath();
+  blackPart(g, help, 3.4);
+  // body
+  const body = new Path2D(); body.moveTo(216, 820); body.bezierCurveTo(207, 870, 205, 960, 209, 1000); body.quadraticCurveTo(213, 1040, 254, 1040); body.lineTo(466, 1040); body.quadraticCurveTo(507, 1040, 511, 1000); body.bezierCurveTo(515, 960, 513, 870, 504, 820); body.closePath();
+  dbl(g, body, STEEL, P.hatchSteel, 8);
+  // fine lines down the sides suggest the round body, no shading
+  g.save(); g.clip(body); g.strokeStyle = '#9d998f'; g.lineWidth = 0.9;
+  for (const [y0, y1] of [[856, 900], [966, 990]]) for (let y = y0, row = 0; y < y1; y += 8, row++) for (let x = 200 + (row % 2) * 7; x < 520; x += 14) { g.beginPath(); g.arc(x, y, 7, 0.15, Math.PI - 0.15); g.stroke(); }
+  g.restore();
+  // the band of pattern, turmeric with a leaf vine, edged in vermilion dots
+  const band = new Path2D(); band.rect(200, 904, 320, 58);
+  g.save(); g.clip(body);
+  dbl(g, band, TURMERIC, P.dotsVerm, 7, 2);
+  g.strokeStyle = INK; g.lineWidth = 1.6; g.beginPath();
+  for (let x = 216; x <= 504; x += 2) { const y = 933 + 6 * Math.sin((x - 226) * 0.09); if (x > 300 && x < 420) continue; x === 216 || x === 420 ? g.moveTo(x, y) : g.lineTo(x, y); } g.stroke();
+  for (let k = 0; k < 16; k++) { const x = 222 + k * 18.5; if (x > 296 && x < 420) continue; const y = 933 + 6 * Math.sin((x - 226) * 0.09), up = k % 2 ? -1 : 1;
+    const lf = new Path2D(); lf.moveTo(x, y); lf.quadraticCurveTo(x + 9, y - 3 * up - 10 * up, x + 3, y - 15 * up); lf.quadraticCurveTo(x - 5, y - 8 * up, x, y);
+    g.fillStyle = LEAF; g.fill(lf); g.lineWidth = 1.3; g.stroke(lf); g.beginPath(); g.moveTo(x, y); g.lineTo(x + 2.5, y - 11 * up); g.stroke(); }
+  g.restore();
+  drawFish(g, 330, 933, 1); drawFish(g, 390, 933, -1);
+  // a second, thin band of indigo scallops near the base
+  const band2 = new Path2D(); band2.rect(214, 992, 292, 22); g.fillStyle = CREAM; g.fill(band2);
+  g.save(); g.clip(body);
+  for (let k = 0; k < 14; k++) { const x = 224 + k * 21; const sc = new Path2D(); sc.arc(x, 1014, 10, Math.PI, 0); sc.closePath(); g.fillStyle = INDIGO; g.fill(sc); g.lineWidth = 1.4; g.strokeStyle = INK; g.stroke(sc);
+    g.fillStyle = CREAM; g.beginPath(); g.arc(x, 1010, 2, 0, 7); g.fill(); }
+  g.restore();
+  g.lineWidth = 1.8; g.strokeStyle = INK; g.stroke(band2);
+  // under the rim, a row of vermilion petals
+  g.save(); g.clip(body);
+  for (let k = 0; k < 16; k++) { const x = 222 + k * 18.4; const pt = new Path2D(); pt.moveTo(x - 6, 830); pt.quadraticCurveTo(x, 852, x + 6, 830); pt.closePath(); g.fillStyle = VERMILION; g.fill(pt); g.lineWidth = 1.2; g.stroke(pt); }
+  g.restore();
+  // the rim, wider than the body
+  const rim = rrect(200, 806, 320, 18, 5); dbl(g, rim, STEEL2, P.dotsCream, 5, 2.2);
+  // the lid dome
+  const lid = new Path2D(); lid.moveTo(222, 808); lid.bezierCurveTo(246, 782, 300, 774, 360, 773); lid.bezierCurveTo(420, 774, 474, 782, 498, 808); lid.closePath();
+  dbl(g, lid, STEEL, P.dotsCream, 6, 2.2);
+  g.save(); g.clip(lid);
+  for (let k = 0; k < 11; k++) { const x = 250 + k * 22, y = 806 - 20 * Math.sin(Math.PI * (x - 222) / 276) * 0.55; const ar = new Path2D(); ar.arc(x, y + 2, 7, Math.PI, 0); ar.closePath(); g.fillStyle = TURMERIC; g.fill(ar); g.lineWidth = 1.2; g.strokeStyle = INK; g.stroke(ar); }
+  g.restore();
+  const boss = rrect(332, 768, 56, 12, 5); dbl(g, boss, STEEL2, P.dotsCream, 3.2, 1.8);
+  // safety valve plug
+  const plug = new Path2D(); plug.ellipse(424, 792, 9, 5, 0, 0, Math.PI * 2); blackPart(g, plug, 2.2);
+  // vent nozzle
+  const noz = rrect(354, 762, 12, 12, 2); dbl(g, noz, STEEL2, CREAM, 3, 1.8);
+  // the long handle on the right, lid half above body half, on a steel bracket
+  const br = rrect(498, 788, 40, 42, 4); dbl(g, br, STEEL2, P.hatchSteel, 4, 2);
+  const hTop = new Path2D(); hTop.moveTo(526, 790); hTop.lineTo(660, 776); hTop.arc(661, 784.5, 8.5, -Math.PI / 2, Math.PI / 2); hTop.lineTo(526, 806); hTop.closePath();
+  const hBot = new Path2D(); hBot.moveTo(526, 811); hBot.lineTo(664, 797); hBot.arc(665, 807, 10, -Math.PI / 2, Math.PI / 2); hBot.lineTo(526, 830); hBot.closePath();
+  blackPart(g, hBot, 3.6); blackPart(g, hTop, 3.2);
+  g.fillStyle = CREAM; for (let k = 0; k < 6; k++) { g.beginPath(); g.arc(560 + k * 17, 818 - k * 1.75, 1.5, 0, 7); g.fill(); }
+  g.restore();
+}
+function drawWeight(g, dx, dy, lift, tilt) {
+  g.save(); g.translate(360 + dx, 778 - lift + dy); g.rotate(tilt);
+  const stem = rrect(-6, -18, 12, 18, 2); dbl(g, stem, STEEL2, CREAM, 2.6, 1.8);
+  const cap = new Path2D(); cap.moveTo(-19, -18); cap.ellipse(0, -18, 19, 20, 0, Math.PI, Math.PI * 2); cap.lineTo(19, -16); cap.quadraticCurveTo(19, -13, 15, -13); cap.lineTo(-15, -13); cap.quadraticCurveTo(-19, -13, -19, -16); cap.closePath();
+  blackPart(g, cap, 3.4);
+  g.fillStyle = TURMERIC; for (const x of [-10, -5, 0, 5, 10]) { g.beginPath(); g.arc(x, -20, 1.6, 0, 7); g.fill(); }
+  g.restore();
+}
+function drawLadle(g, ang) {
+  g.save(); g.translate(600, 422); g.rotate(ang);
+  const handle = new Path2D(); handle.moveTo(-5, 0); handle.lineTo(-6, 178); handle.lineTo(6, 178); handle.lineTo(5, 0); handle.arc(0, 0, 5, 0, Math.PI, true); handle.closePath();
+  dbl(g, handle, STEEL, P.hatchSteel, 3.4, 2);
+  g.fillStyle = PAPER; g.beginPath(); g.arc(0, 6, 2.6, 0, 7); g.fill(); g.lineWidth = 1.4; g.strokeStyle = INK; g.stroke();
+  const bowl = new Path2D(); bowl.moveTo(-36, 196); bowl.bezierCurveTo(-36, 246, 36, 246, 36, 196); bowl.closePath();
+  dbl(g, bowl, STEEL, P.hatchSteel, 6, 2.2);
+  const lip = new Path2D(); lip.ellipse(0, 196, 37, 9, 0, 0, Math.PI * 2); dbl(g, lip, STEEL2, P.dotsCream, 4, 2);
+  const joint = rrect(-7, 172, 14, 16, 3); dbl(g, joint, STEEL2, CREAM, 3, 1.6);
+  g.restore();
+}
+// a Madhubani fish, scales in the body, the eye large
+function drawFish(g, cx, cy, dir) {
+  g.save(); g.translate(cx, cy); g.scale(dir, 1);
+  const tail = new Path2D(); tail.moveTo(-18, 0); tail.lineTo(-30, -11); tail.quadraticCurveTo(-26, 0, -30, 11); tail.closePath();
+  dbl(g, tail, VERMILION, CREAM, 2.6, 1.5);
+  const b = new Path2D(); b.moveTo(26, 0); b.bezierCurveTo(14, -16, -8, -15, -20, 0); b.bezierCurveTo(-8, 15, 14, 16, 26, 0); b.closePath();
+  g.fillStyle = INDIGO; g.fill(b);
+  g.save(); g.clip(b); g.strokeStyle = CREAM; g.lineWidth = 1;
+  for (let x = -16; x < 12; x += 6) for (let y = -12; y < 14; y += 6) { g.beginPath(); g.arc(x + (Math.abs(y) % 12 ? 3 : 0), y, 3, 0.2, Math.PI - 0.2); g.stroke(); }
+  g.restore();
+  dbl(g, b, null, P.dotsCream, 3.2, 1.6);
+  g.fillStyle = CREAM; g.beginPath(); g.arc(16, -2, 4.2, 0, 7); g.fill(); g.lineWidth = 1.2; g.strokeStyle = INK; g.stroke();
+  g.fillStyle = INK; g.beginPath(); g.arc(17, -2, 1.8, 0, 7); g.fill();
+  g.beginPath(); g.arc(14, 0, 9, Math.PI * 0.6, Math.PI * 1.4); g.stroke();
+  g.restore();
+}
+// blue flames as stylised petals
+function petal(g, x, by, h, w, lean) {
+  const p = new Path2D(); p.moveTo(x - w * 0.35, by);
+  p.bezierCurveTo(x - w, by - h * 0.35, x - w * 0.25 + lean * 0.5, by - h * 0.75, x + lean, by - h);
+  p.bezierCurveTo(x + w * 0.25 + lean * 0.5, by - h * 0.75, x + w, by - h * 0.35, x + w * 0.35, by); p.closePath();
+  dbl(g, p, SKY, INDIGO, 4.2, 1.8);
+  const q = new Path2D(); const hh = h * 0.5, ww = w * 0.42; q.moveTo(x - ww * 0.35, by - 3);
+  q.bezierCurveTo(x - ww, by - hh * 0.4, x - ww * 0.2 + lean * 0.3, by - hh * 0.8, x + lean * 0.45, by - hh);
+  q.bezierCurveTo(x + ww * 0.2 + lean * 0.3, by - hh * 0.8, x + ww, by - hh * 0.4, x + ww * 0.35, by - 3); q.closePath();
+  g.fillStyle = TURMERIC; g.fill(q); g.lineWidth = 1.2; g.strokeStyle = INK; g.stroke(q);
+}
+function drawFlames(g, t) {
+  // side flames lick up the sides of the cooker
+  const sides = [[206, -1], [514, 1]];
+  sides.forEach(([x, sd], i) => { const f = 1 + 0.16 * sn(t * 9 + i * 13); petal(g, x, 1058, 54 * f, 13, sd * 14 * f); });
+  for (let i = 0; i < 9; i++) {
+    const x = 236 + i * 31, f = 1 + 0.18 * sn(t * 10 + i * 7.3), lean = 4 * sn(t * 6 + i * 2.1);
+    petal(g, x, 1064, 42 * f, 12, lean);
+  }
+}
+
+let last = -1;
+function seek(t) {
+  t = clamp(+t || 0, 0, DUR);
+  const g = ctx; g.setTransform(1, 0, 0, 1, 0, 0);
+  g.drawImage(wallC, 0, 0);
+  g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawLadle(g, ladleAngle(t));
+  g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(stoveC, 0, 0); g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const [dx, dy] = tremble(t);
+  drawCooker(g, dx, dy);
+  const shapes = steamShapes(t, 360 + dx);
+  drawSteam(g, shapes, t * 520);
+  drawWeight(g, dx, dy, weightLift(t), weightTilt(t));
+  drawFlames(g, t);
+  g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(fibreC, 0, 0);
+  last = t;
+}
+window.DURATION = 4; window.SHEET = [0, 0.3, 0.6, 0.9, 1.05, 1.2, 1.5, 1.9, 2.3, 2.6, 3.2, 3.9]; // the length in seconds and the 12 moments of the check sheet, read by tools/render.mjs
+window.seek = seek;
+seek(0);
+if (location.hash === '#play') {
+  let t0 = null;
+  const loop = (ts) => { if (t0 === null) t0 = ts; seek(((ts - t0) / 1000) % DUR); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+})();
+</script>
+</body>
+</html>

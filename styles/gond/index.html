@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gond, pressure cooker whistle</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #1a1411; }
+  canvas { display: block; width: 720px; height: 1280px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// Gond painting. Flat shapes with one clean outline, every inside filled with rows of dots, dashes,
+// fine lines, fish scales and seeds that follow the form. Everything is drawn from t alone.
+const W = 720, H = 1280, D = Math.max(1, window.devicePixelRatio || 1);
+const cv = document.getElementById("c"); cv.width = W * D; cv.height = H * D;
+const g = cv.getContext("2d", { willReadFrequently: true }); // the CPU rasteriser draws the same pixels every time
+const C = { ground: "#1a1411", cream: "#f3e5c6", white: "#fbf7ee", blue: "#1f86c9", deep: "#13507f", sky: "#8fd0ef",
+  red: "#cc2b2b", yel: "#f4b41a", green: "#2f9d51", mag: "#c42e7d", steel: "#b9c1c9", steelD: "#5f7182", black: "#141110" };
+
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const ss = (t, a, b) => { const x = prog(t, a, b); return x * x * (3 - 2 * x); };
+const eo = (x) => 1 - Math.pow(1 - clamp(x), 3);
+const lerp = (a, b, x) => a + (b - a) * x;
+const hash = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+const noise = (x) => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(hash(i), hash(i + 1), u) * 2 - 1; };
+const TAU = Math.PI * 2;
+
+function layer() { const c = document.createElement("canvas"); c.width = W * D; c.height = H * D; const x = c.getContext("2d", { willReadFrequently: true }); x.setTransform(D, 0, 0, D, 0, 0); return [c, x]; }
+
+// ---------- marks ----------
+function dot(c, x, y, r, col) { c.fillStyle = col; c.beginPath(); c.arc(x, y, r, 0, TAU); c.fill(); }
+function dash(c, x, y, a, len, lw, col) { const dx = Math.cos(a) * len / 2, dy = Math.sin(a) * len / 2;
+  c.strokeStyle = col; c.lineWidth = lw; c.lineCap = "round"; c.beginPath(); c.moveTo(x - dx, y - dy); c.lineTo(x + dx, y + dy); c.stroke(); }
+function seed(c, x, y, a, rx, ry, col) { c.fillStyle = col; c.beginPath(); c.ellipse(x, y, rx, ry, a, 0, TAU); c.fill(); }
+function scale(c, x, y, r, col, lw) { c.strokeStyle = col; c.lineWidth = lw; c.beginPath(); c.arc(x, y - r * .2, r, .15, Math.PI - .15); c.stroke(); }
+
+// rows of marks between two curves top(x) and bot(x), laid along the form
+function rows(c, top, bot, x0, x1, n, sp, mark) {
+  for (let r = 0; r < n; r++) {
+    const f = (r + .5) / n, off = (r % 2) * sp / 2;
+    for (let x = x0 + off, k = 0; x <= x1; x += sp, k++) {
+      const y = lerp(top(x), bot(x), f), a = Math.atan2(lerp(top(x + 1), bot(x + 1), f) - lerp(top(x - 1), bot(x - 1), f), 2);
+      mark(x, y, a, r, k);
+    }
+  }
+}
+const outline = (c, col = C.cream, lw = 3) => { c.strokeStyle = col; c.lineWidth = lw; c.lineJoin = "round"; c.stroke(); };
+
+// ---------- static layers ----------
+const [bgC, bg] = layer(), [ckC, ck] = layer(), [ldC, ld] = layer();
+
+function drawBackground() {
+  bg.fillStyle = C.ground; bg.fillRect(0, 0, W, H);
+  // stove top, steel, fine parallel lines
+  bg.beginPath(); bg.rect(-4, 1040, W + 8, 42); bg.fillStyle = C.steel; bg.fill(); outline(bg);
+  bg.save(); bg.beginPath(); bg.rect(0, 1042, W, 38); bg.clip();
+  rows(bg, () => 1042, () => 1080, 4, 716, 2, 9, (x, y) => dash(bg, x, y, Math.PI / 2, 10, 1.4, C.steelD));
+  bg.restore();
+  // stove front, peacock blue with stripes of seeds, dots and a zigzag of dashes
+  bg.beginPath(); bg.rect(-4, 1082, W + 8, 210); bg.fillStyle = C.deep; bg.fill(); outline(bg);
+  bg.save(); bg.beginPath(); bg.rect(0, 1084, W, 196); bg.clip();
+  bg.fillStyle = C.yel; bg.fillRect(0, 1084, W, 26);
+  rows(bg, () => 1084, () => 1110, 6, 716, 1, 14, (x, y, a, r, k) => seed(bg, x, y, Math.PI / 2, 3, 7, C.red));
+  bg.strokeStyle = C.cream; bg.lineWidth = 1.6; bg.beginPath(); bg.moveTo(0, 1110); bg.lineTo(W, 1110); bg.stroke();
+  rows(bg, () => 1112, () => 1280, 10, 716, 9, 15, (x, y, a, r) => r % 3 === 1 ? seed(bg, x, y, .5 * (r % 2 ? 1 : -1), 4.2, 1.8, C.yel) : dot(bg, x, y, 1.9, C.sky));
+  bg.restore();
+  // knobs
+  for (const kx of [110, 610]) {
+    bg.beginPath(); bg.arc(kx, 1190, 30, 0, TAU); bg.fillStyle = C.black; bg.fill(); outline(bg);
+    for (let i = 0; i < 16; i++) { const a = i / 16 * TAU; dot(bg, kx + Math.cos(a) * 21, 1190 + Math.sin(a) * 21, 2.3, C.yel); }
+    bg.beginPath(); bg.arc(kx, 1190, 11, 0, TAU); bg.fillStyle = C.red; bg.fill(); outline(bg, C.cream, 2);
+  }
+  // spice tin at the left, a round steel dabba
+  const tx0 = 58, tx1 = 162, ty0 = 984, ty1 = 1040;
+  const tin = () => { bg.beginPath(); bg.moveTo(tx0, ty0 + 8); bg.lineTo(tx0, ty1 - 6); bg.quadraticCurveTo(tx0, ty1, tx0 + 8, ty1); bg.lineTo(tx1 - 8, ty1); bg.quadraticCurveTo(tx1, ty1, tx1, ty1 - 6); bg.lineTo(tx1, ty0 + 8);
+  bg.ellipse(110, ty0 + 8, 52, 8, 0, 0, Math.PI, true); bg.closePath(); };
+  tin(); bg.fillStyle = C.red; bg.fill(); bg.save(); bg.clip();
+  rows(bg, (x) => ty0 + 12 + 4 * Math.sqrt(clamp(1 - ((x - 110) / 52) ** 2)), (x) => ty1 - 4, tx0 + 4, tx1, 3, 10, (x, y, a, r) => r === 1 ? dash(bg, x, y, a, 6, 2, C.yel) : dot(bg, x, y, 1.8, C.white));
+  bg.restore(); tin(); outline(bg);
+  bg.beginPath(); bg.ellipse(110, ty0 + 6, 54, 9, 0, 0, TAU); bg.fillStyle = C.green; bg.fill(); outline(bg);
+  for (let i = 0; i < 14; i++) { const a = i / 14 * TAU; dot(bg, 110 + Math.cos(a) * 40, ty0 + 6 + Math.sin(a) * 5.5, 1.6, C.white); }
+  bg.beginPath(); bg.ellipse(110, ty0 + 2, 9, 3.5, 0, 0, TAU); bg.fillStyle = C.steelD; bg.fill(); outline(bg, C.cream, 2);
+  // hook for the ladle
+  bg.beginPath(); bg.arc(600, 392, 6, 0, TAU); bg.fillStyle = C.cream; bg.fill();
+}
+
+// the cooker, drawn once and moved as one piece
+const dome = (x) => 800 - 26 * Math.sqrt(clamp(1 - ((x - 360) / 150) ** 2));
+const smile = (y0, k = 9) => (x) => y0 + k * Math.sqrt(clamp(1 - ((x - 360) / 156) ** 2));
+function bodyPath(c) {
+  c.beginPath(); c.moveTo(212, 806);
+  c.bezierCurveTo(203, 870, 203, 950, 206, 994); c.bezierCurveTo(208, 1022, 222, 1040, 248, 1040);
+  c.lineTo(472, 1040); c.bezierCurveTo(498, 1040, 512, 1022, 514, 994); c.bezierCurveTo(517, 950, 517, 870, 508, 806); c.closePath();
+}
+function handle(c, x0, x1, y0, y1, th, fill, mark) {
+  const r = th / 2;
+  const path = () => { c.beginPath(); c.moveTo(x0, y0); c.lineTo(x1, y1); c.arc(x1, y1 + r, r, -Math.PI / 2, Math.PI / 2); c.lineTo(x0, y0 + th); c.closePath(); };
+  path(); c.fillStyle = fill; c.fill(); c.save(); c.clip();
+  rows(c, (x) => lerp(y0, y1, (x - x0) / (x1 - x0)) + 2, (x) => lerp(y0, y1, (x - x0) / (x1 - x0)) + th - 2, x0 + 10, x1 + 4, 1, 13, mark);
+  c.restore(); path(); outline(c);
+}
+function drawCooker() {
+  const c = ck;
+  // long handles on the right, lid handle stacked on the body handle
+  handle(c, 506, 700, 813, 803, 25, C.black, (x, y, a, r, k) => k % 2 ? dot(c, x, y, 3, C.red) : dash(c, x, y, a, 9, 3, C.yel));
+  handle(c, 500, 694, 786, 776, 25, C.black, (x, y, a, r, k) => k % 2 ? seed(c, x, y, a, 4.5, 2.2, C.yel) : dot(c, x, y, 3, C.white));
+  c.beginPath(); c.rect(500, 782, 30, 58); c.fillStyle = C.steel; c.fill(); outline(c);
+  for (let y = 792; y < 838; y += 9) dot(c, 515, y, 2, C.steelD);
+  // helper handle on the left
+  c.beginPath(); c.moveTo(214, 816); c.lineTo(176, 816); c.arc(176, 831, 15, -Math.PI / 2, Math.PI / 2, true); c.lineTo(214, 846); c.closePath();
+  c.fillStyle = C.black; c.fill(); outline(c);
+  for (let x = 176; x < 212; x += 9) dot(c, x, 831, 2.8, C.white);
+  // body, four stripes of pattern that curve with the pot
+  bodyPath(c); c.save(); c.clip();
+  const b1 = smile(840), b2 = smile(950), b3 = smile(990);
+  c.fillStyle = C.yel; c.fillRect(190, 800, 340, 60);
+  c.fillStyle = C.steel; c.beginPath(); c.moveTo(190, b1(190)); for (let x = 190; x <= 530; x += 4) c.lineTo(x, b1(x)); c.lineTo(530, 1050); c.lineTo(190, 1050); c.fill();
+  c.fillStyle = C.red; c.beginPath(); c.moveTo(190, b2(190)); for (let x = 190; x <= 530; x += 4) c.lineTo(x, b2(x)); for (let x = 530; x >= 190; x -= 4) c.lineTo(x, b3(x)); c.fill();
+  rows(c, () => 808, b1, 214, 508, 2, 12, (x, y, a, r) => r ? dot(c, x, y, 2, C.red) : dash(c, x, y, a, 7, 2.2, C.red));
+  rows(c, b1, b2, 206, 514, 5, 21, (x, y) => { scale(c, x, y, 9.5, C.steelD, 2); dot(c, x, y + 2, 1.9, C.blue); });
+  rows(c, b2, b3, 206, 514, 2, 11, (x, y, a, r) => r ? seed(c, x, y, a, 4.2, 1.8, C.yel) : dot(c, x, y, 2.2, C.white));
+  rows(c, b3, () => 1040, 206, 514, 2, 8, (x, y, a) => dash(c, x, y, a + Math.PI / 2, 12, 1.6, C.steelD));
+  c.strokeStyle = C.cream; c.lineWidth = 1.8;
+  for (const f of [b1, b2, b3]) { c.beginPath(); for (let x = 196; x <= 524; x += 4) x === 196 ? c.moveTo(x, f(x)) : c.lineTo(x, f(x)); c.stroke(); }
+  c.restore(); bodyPath(c); outline(c);
+  // rim and domed lid
+  c.beginPath(); c.moveTo(210, 800); for (let x = 210; x <= 510; x += 3) c.lineTo(x, dome(x)); c.closePath(); c.fillStyle = C.steel; c.fill();
+  c.save(); c.clip();
+  rows(c, (x) => dome(x) + 1, () => 800, 216, 504, 2, 11, (x, y, a, r) => r ? dot(c, x, y, 2, C.blue) : dash(c, x, y, a, 6, 2.2, C.mag));
+  c.restore();
+  c.beginPath(); c.moveTo(210, 800); for (let x = 210; x <= 510; x += 3) c.lineTo(x, dome(x)); c.closePath(); outline(c);
+  c.beginPath(); c.roundRect(200, 796, 320, 14, 4); c.fillStyle = C.steelD; c.fill(); outline(c);
+  for (let x = 210; x < 514; x += 10) dot(c, x, 803, 1.8, C.white);
+  // vent boss
+  c.beginPath(); c.roundRect(349, 763, 22, 16, 2); c.fillStyle = C.steelD; c.fill(); outline(c, C.cream, 2.4);
+}
+
+function drawLadle() {
+  const c = ld, px = 600, py = 396, by = 590, R = 48;
+  // handle
+  c.beginPath(); c.moveTo(px - 8, py - 4); c.arc(px, py - 4, 8, Math.PI, 0); c.lineTo(px + 8, by); c.lineTo(px - 8, by); c.closePath();
+  c.fillStyle = C.steel; c.fill(); outline(c, C.cream, 3);
+  for (let y = py + 20; y < by - 6; y += 10) dash(c, px, y, 0, 8, 2, C.steelD);
+  c.beginPath(); c.arc(px, py - 2, 4, 0, TAU); c.fillStyle = C.ground; c.fill(); outline(c, C.cream, 2);
+  // bowl, a half round cup with a rim band
+  const cup = () => { c.beginPath(); c.moveTo(px - R, by); c.lineTo(px + R, by); c.arc(px, by, R, 0, Math.PI); c.closePath(); };
+  cup(); c.fillStyle = C.steel; c.fill(); c.save(); c.clip();
+  c.fillStyle = C.yel; c.fillRect(px - R - 2, by, 2 * R + 4, 11);
+  for (let x = px - R + 6; x <= px + R - 6; x += 9) dot(c, x, by + 5.5, 2, C.red);
+  rows(c, () => by + 13, () => by + R, px - R, px + R, 2, 16, (x, y) => { scale(c, x, y, 7.5, C.steelD, 2); dot(c, x, y + 1, 1.6, C.blue); });
+  c.restore(); cup(); outline(c, C.cream, 3);
+}
+
+// ---------- steam, bands with rows of dots that travel along them ----------
+function ribbon(c, P, Wd, lanes, phase0, mode = 3) { // mode 1 outline only, 2 fill and pattern only, 3 both
+  const N = P.length - 1, Nn = [];
+  for (let i = 0; i <= N; i++) { const a = P[Math.max(0, i - 1)], b = P[Math.min(N, i + 1)]; const dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy) || 1; Nn.push({ x: -dy / l, y: dx / l, a: Math.atan2(dy, dx) }); }
+  const an = (i) => Math.atan2(Nn[i].y, Nn[i].x);
+  c.beginPath();
+  for (let i = 0; i <= N; i++) { const x = P[i].x + Nn[i].x * Wd[i], y = P[i].y + Nn[i].y * Wd[i]; i ? c.lineTo(x, y) : c.moveTo(x, y); }
+  c.arc(P[N].x, P[N].y, Wd[N], an(N), an(N) - Math.PI, true);
+  for (let i = N; i >= 0; i--) c.lineTo(P[i].x - Nn[i].x * Wd[i], P[i].y - Nn[i].y * Wd[i]);
+  c.arc(P[0].x, P[0].y, Wd[0], an(0) + Math.PI, an(0), true);
+  c.closePath(); c.lineJoin = "round";
+  if (mode === 1) { c.strokeStyle = C.blue; c.lineWidth = 5.2; c.stroke(); return; }
+  c.fillStyle = C.white; c.fill(); if (mode === 3) { c.strokeStyle = C.blue; c.lineWidth = 2.6; c.stroke(); }
+  for (const L of lanes) {
+    const Q = [], S = [0];
+    for (let i = 0; i <= N; i++) Q.push({ x: P[i].x + Nn[i].x * L.o * Wd[i], y: P[i].y + Nn[i].y * L.o * Wd[i] });
+    for (let i = 1; i <= N; i++) S.push(S[i - 1] + Math.hypot(Q[i].x - Q[i - 1].x, Q[i].y - Q[i - 1].y));
+    if (L.line) { c.strokeStyle = C.blue; c.lineWidth = 1.2; c.beginPath(); Q.forEach((q, i) => i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y)); c.stroke(); continue; }
+    const tot = S[N], ph = ((L.v * L.t - phase0) % L.sp + L.sp) % L.sp;
+    let j = 0;
+    for (let a = ph + 2; a < tot - 3; a += L.sp) {
+      while (j < N - 1 && S[j + 1] < a) j++;
+      const f = (a - S[j]) / ((S[j + 1] - S[j]) || 1), x = lerp(Q[j].x, Q[j + 1].x, f), y = lerp(Q[j].y, Q[j + 1].y, f), w = lerp(Wd[j], Wd[j + 1], f), ang = Nn[j].a;
+      const r = clamp(w * L.s, .9, L.max || 3.2);
+      if (L.kind === "dot") dot(c, x, y, r, L.col);
+      else if (L.kind === "dash") dash(c, x, y, ang, r * 3.2, Math.max(1.1, r * .8), L.col);
+      else seed(c, x, y, ang, r * 1.8, r * .8, L.col);
+    }
+  }
+}
+function puff(c, x, y, r, rot, k, mode = 3) {
+  if (r < 2) return;
+  c.beginPath(); c.arc(x, y, r, 0, TAU);
+  if (mode === 1) { c.strokeStyle = C.blue; c.lineWidth = 5.2; c.stroke(); return; }
+  c.fillStyle = C.white; c.fill(); if (mode === 3) { c.strokeStyle = C.blue; c.lineWidth = 2.6; c.stroke(); }
+  if (r < 7) return;
+  const ring = (rr, kind, sp, dir) => { const n = Math.max(5, Math.floor(TAU * rr / sp));
+    for (let i = 0; i < n; i++) { const a = i / n * TAU + rot * dir, px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+      if (kind === "dot") dot(c, px, py, clamp(r * .07, 1, 2.4), k % 2 ? C.blue : C.sky);
+      else dash(c, px, py, a + Math.PI / 2, clamp(r * .16, 3, 7), 1.6, C.blue); } };
+  ring(r * .74, "dot", 7.5, 1);
+  if (r > 13) ring(r * .46, "dash", 8, -1);
+  if (r > 18) dot(c, x, y, 2.2, C.blue);
+}
+
+// ---------- timing ----------
+const jitPhase = (t) => { const u = t - .4; return TAU * (6 * u + 10 * u * u / 1.2); }; // 6 lifts a second rising to 16
+function lift(t) {
+  let L = 0;
+  if (t >= .4 && t < 1.0) { const A = 1 + 5 * ss(t, .4, 1.0); L = A * Math.pow(Math.max(0, Math.sin(jitPhase(t))), 2); }
+  else if (t >= 1.0 && t < 2.2) { L = 18 * eo(prog(t, 1.0, 1.15)); const r = ss(t, 1.1, 1.4); L += r * (2.2 * Math.sin(TAU * 15 * t) + 1.2 * noise(t * 20)); }
+  else if (t >= 2.2 && t < 2.32) { const q = prog(t, 2.2, 2.32); L = 18 * (1 - q * q) + 2.2 * Math.sin(TAU * 15 * t) * (1 - q); }
+  else if (t >= 2.32 && t < 2.45) { const b = prog(t, 2.32, 2.45); L = 3 * Math.sin(Math.PI * b) * (1 - b); }
+  const bump = (c0, w, a) => { const q = (t - c0) / w; return q > 0 && q < 1 ? a * Math.sin(Math.PI * q) : 0; };
+  return Math.max(0, L + bump(2.6, .09, 4) + bump(2.9, .08, 2.5));
+}
+const shake = (t) => (0.6 * ss(t, .55, 1.0) + 0.6 * ss(t, 1.0, 1.2)) * (1 - ss(t, 2.2, 2.5));
+const VENT = 768;
+function jetSpan(t) {
+  if (t < 1.1) return null;
+  let top = t < 1.4 ? lerp(VENT - 8, TOP, eo(prog(t, 1.1, 1.32))) : TOP + 4 * Math.sin(t * 9), bot = VENT;
+  if (t > 2.2) { const q = t - 2.2; bot = VENT - 5200 * q * q - 500 * q; top = TOP + 4 * Math.sin(2.2 * 9) - 120 * q; }
+  return bot > top + 6 ? { top, bot } : null;
+}
+
+// the jet stays narrow through the label's height and flares out above y 420 like a trumpet
+const TOP = 400;
+const colW = (y, rel) => 8 + 9 * Math.pow(clamp((VENT - y) / 368), 1.5) + 8 * Math.pow(clamp((470 - y) / 70), 1.5) + 9 * rel;
+// billows that grow out of the upper part of the jet, rise, swell and break off near the top
+function plumeLobes(t, s) {
+  const out = [], live = ss(t, 1.22, 1.4) * (1 - ss(t, 2.2, 2.55)), lead = ss(t, 1.12, 1.18) * (1 - ss(t, 1.36, 1.5)), up = t > 2.2 ? TOP - s.top : 0;
+  // while the jet shoots, a knot of puffs runs ahead of it and reaches y 300 by 1.4
+  if (lead > 0) { const ly = s.top - 102 * eo(prog(t, 1.15, 1.4)) * (s.top < TOP + 30 ? 1 : (VENT - s.top) / (VENT - TOP));
+    for (const [dx, dy, r] of [[-13, 10, 15], [14, 8, 16], [0, -4, 18]]) out.push({ x: 360 + dx, y: Math.min(s.top, ly) + dy, r: r * lead, rot: t * 3 + dx, k: 1, u: 2 }); }
+  // billows fill a cone that opens above y 430, so the jet flares like a trumpet and its top edge breaks up
+  const cone = (y) => 20 + 68 * clamp((430 - y) / 130, 0, 1.2);
+  for (let i = 0; i < 16; i++) {
+    const u = (((t - 1.2) / 1.0 + i / 16) % 1 + 1) % 1, dir = (i % 2 ? 1 : -1) * (.15 + .85 * hash(i * 7.3));
+    const y = 436 - 140 * u - up, half = cone(y), x = 360 + dir * half * .72 + 3 * Math.sin(i * 2.3 + t * 2);
+    let r = (4 + .4 * half) * Math.pow(Math.sin(Math.PI * Math.min(1, u * 1.06)), .45) * live;
+    if (y + r > 420) r = Math.min(r, Math.abs(x - 342) + 2 * (x > 360)) ; // nothing bright crosses into the label area
+    out.push({ x, y, r, rot: t * (1.4 + .15 * i) + i, k: i, u });
+  }
+  return out.filter((l) => l.r > 2).sort((a, b) => b.u - a.u);
+}
+function drawJet(t, mode) {
+  const s = jetSpan(t); if (!s) return;
+  const rel = ss(t, 2.2, 2.7), full = ss(t, 1.3, 1.6), P = [], Wd = [], n = 48;
+  for (let i = 0; i <= n; i++) {
+    const y = lerp(s.bot, s.top, i / n), h = clamp((VENT - y) / 438), amp = (1 + 3 * h) * (.4 + .6 * full) + 6 * rel;
+    P.push({ x: 360 + amp * Math.sin(y * .03 + t * 11) + 1.5 * h * Math.sin(y * .071 - t * 7), y });
+    Wd.push(colW(y, 0) * (1 - .45 * rel) * lerp(1, clamp((s.bot - y) / 40, .6, 1), rel));
+  }
+  const lanes = [
+    { o: -.62, kind: "dot", s: .16, sp: 12, v: 170, t, col: C.blue },
+    { o: -.34, line: 1 }, { o: .34, line: 1 },
+    { o: 0, kind: "dash", s: .14, sp: 16, v: 210, t, col: C.sky },
+    { o: .62, kind: "dot", s: .16, sp: 12, v: 150, t, col: C.blue }];
+  const lobes = plumeLobes(t, s);
+  // one outer outline round the column and its billows, then the fills and patterns
+  ribbon(g, P, Wd, lanes, VENT - s.bot, mode); for (const l of lobes) puff(g, l.x, l.y, l.r, l.rot, l.k, mode);
+}
+// the released steam becomes one scalloped Gond cloud with wavy rows of dots flowing inside
+const LOBES = [[0, -14, 46], [-56, 4, 36], [58, 0, 38], [-30, -50, 30], [32, -48, 32], [-104, 20, 26], [106, 16, 28], [0, 26, 30], [-80, -20, 26], [82, -24, 26]];
+function drawCloud(t, mode) {
+  if (t < 2.22) return;
+  const cy = 352 - 40 * eo(prog(t, 2.25, 4.0)), spread = .5 + .5 * eo(prog(t, 2.3, 4.0)), thin = ss(t, 3.0, 4.0);
+  const L = LOBES.map(([dx, dy, R], i) => { const gr = eo(prog(t, 2.24 + .03 * i, 2.85 + .05 * i)), outer = Math.abs(dx) > 70;
+    return { x: 360 + dx * spread, y: cy + dy * (.7 + .3 * spread), r: R * gr * (1 - (outer ? .38 : .18) * thin) }; }).filter((l) => l.r > 2);
+  if (!L.length) return;
+  const path = () => { g.beginPath(); for (const l of L) { g.moveTo(l.x + l.r, l.y); g.arc(l.x, l.y, l.r, 0, TAU); } };
+  path(); if (mode === 1) { g.strokeStyle = C.blue; g.lineWidth = 5.2; g.stroke(); return; }
+  g.fillStyle = C.white; g.fill();
+  const y0 = Math.min(...L.map((l) => l.y - l.r)), y1 = Math.max(...L.map((l) => l.y + l.r)), x0 = Math.min(...L.map((l) => l.x - l.r)), x1 = Math.max(...L.map((l) => l.x + l.r));
+  g.save(); path(); g.clip();
+  const wy = (x, k) => 3.5 * Math.sin(x * .045 + t * 1.3 + k * .9);
+  for (let k = 0, y = y0 + 6; y < y1; y += 9, k++) {
+    const dir = k % 2 ? 1 : -1;
+    if (k % 3 === 0) { g.strokeStyle = C.blue; g.lineWidth = 1.2; g.beginPath(); for (let x = x0; x <= x1; x += 4) x === x0 ? g.moveTo(x, y + wy(x, k)) : g.lineTo(x, y + wy(x, k)); g.stroke(); }
+    else { const sp = k % 3 === 1 ? 10 : 13, off = ((t * 34 * dir) % sp + sp) % sp;
+      for (let x = x0 + off - sp; x <= x1; x += sp) { const yy = y + wy(x, k);
+        if (k % 3 === 1) dot(g, x, yy, 2, C.blue); else dash(g, x, yy, Math.atan(3.5 * .045 * Math.cos(x * .045 + t * 1.3 + k * .9)), 6, 1.6, C.sky); } }
+  }
+  g.restore();
+}
+
+function drawWisps(t, L) {
+  const env = Math.max(1 - ss(t, .4, .62), .8 * ss(t, 2.7, 3.3));
+  if (env <= 0.02) return;
+  for (let k = 0; k < 2; k++) {
+    const P = [], Wd = [], n = 26, h = (k ? 62 : 100) * env;
+    for (let i = 0; i <= n; i++) { const s = i / n; P.push({ x: 360 + 16 * Math.pow(s, 1.2) * Math.sin(s * 7 + t * 3.2 + k * 1.3) + 5 * s, y: 738 - L - h * s }); Wd.push(1.8 + 2.6 * s); }
+    ribbon(g, P, Wd, [{ o: 0, kind: "dot", s: .34, sp: 9, v: 60, t, col: C.blue, max: 1.8 }], 0);
+  }
+}
+function drawBuildPuffs(t) {
+  for (let k = 0; k < 8; k++) {
+    const u = (-6 + Math.sqrt(36 + 4 * (10 / 1.2) * (k + .25))) / (2 * 10 / 1.2), tk = .4 + u;
+    if (tk > 1.0) break; const q = (t - tk) / .5; if (q <= 0 || q >= 1) continue;
+    const side = k % 2 ? 1 : -.55, size = 7 + 6 * (k / 6);
+    puff(g, 360 + side * (14 + 16 * q), 756 - 44 * q, size * Math.sin(Math.PI * Math.min(1, q * 1.15)), t * 2 + k, k);
+  }
+}
+function drawWeight(L) {
+  const y = -L;
+  g.beginPath(); g.rect(354, 758 + y, 12, 12); g.fillStyle = C.steelD; g.fill(); outline(g, C.cream, 2.2);
+  g.beginPath(); g.moveTo(339, 763 + y); g.bezierCurveTo(339, 750 + y, 348, 746 + y, 360, 746 + y); g.bezierCurveTo(372, 746 + y, 381, 750 + y, 381, 763 + y); g.closePath();
+  g.fillStyle = C.black; g.fill(); outline(g, C.cream, 2.8);
+  for (let i = 0; i < 6; i++) dot(g, 345.5 + i * 5.8, 757.5 + y, 1.8, C.yel);
+  g.beginPath(); g.arc(360, 744.5 + y, 4.8, 0, TAU); g.fillStyle = C.red; g.fill(); outline(g, C.cream, 2.2);
+}
+function leaf(c, x, y, h, w, a) {
+  c.save(); c.translate(x, y); c.rotate(a);
+  c.beginPath(); c.moveTo(0, 0); c.bezierCurveTo(-w, -h * .25, -w * .7, -h * .75, 0, -h); c.bezierCurveTo(w * .7, -h * .75, w, -h * .25, 0, 0); c.closePath();
+  c.fillStyle = "#2b9ce2"; c.fill(); outline(c, C.cream, 2);
+  c.strokeStyle = C.white; c.lineWidth = 1.3; c.beginPath(); c.moveTo(0, -3); c.lineTo(0, -h * .82); c.stroke();
+  for (let i = 1; i < 5; i++) { const yy = -h * (i / 5.6), ww = w * .55 * Math.sin(Math.PI * i / 5.6); dash(c, -ww * .5, yy + 1, -.6, ww * .7, 1.3, C.sky); dash(c, ww * .5, yy + 1, .6 + Math.PI, ww * .7, 1.3, C.sky); }
+  dot(c, 0, -h * .12, 2, C.yel);
+  c.restore();
+}
+function drawFlames(t, front) {
+  for (let k = 0; k < 18; k++) {
+    const th = (k + .5) / 18 * TAU, sn = Math.sin(th), cs = Math.cos(th);
+    if ((sn > -.05) !== front) continue;
+    const x = 360 + 178 * cs, y = 1050 + 10 * sn;
+    if (!front && Math.abs(x - 360) < 140) continue;
+    const fl = 1 + .16 * noise(t * 9 + k * 3.7) + .08 * Math.sin(t * 23 + k);
+    leaf(g, x, y, (front ? 46 : 40) * fl, 14, cs * .6 + .07 * noise(t * 6 + k * 1.3));
+  }
+}
+
+function draw(t) {
+  const L = lift(t), sh = shake(t), dx = sh * 1.3 * Math.sin(TAU * 21 * t), dy = sh * .5 * Math.sin(TAU * 17 * t + 1);
+  g.reset(); g.setTransform(D, 0, 0, D, 0, 0); // every frame starts from a fresh context, so nothing carries over from the last one
+  g.drawImage(bgC, 0, 0, W, H);
+  // the ladle swings a little from the shake and settles
+  const env = ss(t, 1.3, 1.9) * (1 - .85 * ss(t, 2.3, 3.9)), ang = 3.4 * Math.PI / 180 * env * Math.sin(TAU * 1.25 * (t - 1.3));
+  g.save(); g.translate(600, 392); g.rotate(ang); g.translate(-600, -392); g.drawImage(ldC, 0, 0, W, H); g.restore();
+  // steam above the cooker
+  // all the steam above the lid is one shape, outlines first and then the fills, so only its outer edge is outlined
+  drawCloud(t, 1); drawJet(t, 1); drawCloud(t, 2); drawJet(t, 2);
+  // stove, cooker and flames
+  g.beginPath(); g.ellipse(360, 1050, 184, 9, 0, 0, TAU); g.fillStyle = C.black; g.fill(); outline(g, C.cream, 2);
+  g.save(); g.translate(dx, dy);
+  drawFlames(t, false);
+  g.drawImage(ckC, 0, 0, W, H);
+  g.restore();
+  drawFlames(t, true);
+  g.save(); g.translate(dx, dy);
+  drawWisps(t, L); drawBuildPuffs(t);
+  if (jetSpan(t) && jetSpan(t).bot > 700) { g.save(); g.beginPath(); g.rect(0, 0, W, 772); g.clip(); drawJet(t, 1); drawJet(t, 2); g.restore(); }
+  drawWeight(L);
+  g.restore();
+}
+
+drawBackground(); drawCooker(); drawLadle();
+window.DURATION = 4; window.SHEET = [0, 0.3, 0.6, 0.9, 1.05, 1.2, 1.5, 1.9, 2.3, 2.6, 3.2, 3.9]; // the length in seconds and the 12 moments of the check sheet, read by tools/render.mjs
+window.seek = (t) => draw(clamp(Number(t) || 0, 0, 4));
+window.seek(0);
+if (location.hash === "#play") { let z = null; const run = (n) => { z ??= n; window.seek(((n - z) / 1000) % 4); requestAnimationFrame(run); }; requestAnimationFrame(run); }
+</script>
+</body>
+</html>

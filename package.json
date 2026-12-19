@@ -1,0 +1,18 @@
+{
+  "name": "claude-animation-scenes",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Animated scenes drawn as code by Claude, with a scene file, one prompt per style and a frame exact renderer",
+  "license": "MIT",
+  "author": "Uma Shankar Arora",
+  "type": "module",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "scripts": {
+    "render": "node tools/render.mjs"
+  },
+  "dependencies": {
+    "puppeteer": "^26.3.0"
+  }
+}

@@ -1,0 +1,5 @@
+# Gond
+
+Build the scene in examples/pressure-cooker/SCENE.md as one animated page in this style.
+
+Gond painting, the tribal art of Madhya Pradesh. Bold flat shapes with a clean single outline, and the inside of every shape filled with dense patterns of small dots, short dashes, fine parallel lines, fish scales or seed shapes, laid in rows that follow the form. Bright saturated colours, the way Gond artists use them today, deep red, turmeric yellow, peacock blue, leaf green, magenta and white, on a dark or warm plain ground. Shapes carry stripes of different patterns side by side. The steam is a set of curving bands filled with flowing rows of dots, and as it rises the dots travel along the bands, so the motion reads through the pattern. The flames are leaf shapes filled with dashes. Keep it clearly Gond and not Madhubani, so no double outlines with hatching between them, the pattern lives inside a single outline and is made of dots and dashes. No border round the picture, keep the edges open.
