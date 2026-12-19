@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Minimal counter story</title>
+<style>
+  html, body { margin: 0; background: #000; overflow: hidden; }
+  #stage { position: relative; width: 720px; height: 1280px; background: #000; overflow: hidden; color: #fff;
+    font-family: Inter, "Helvetica Neue", Helvetica, sans-serif; -webkit-font-smoothing: antialiased; }
+  canvas { position: absolute; left: 0; top: 0; width: 720px; height: 1280px; }
+  #num { position: absolute; left: 47px; top: 90px; font-size: 176px; line-height: 126px; height: 126px; font-weight: 200;
+    letter-spacing: -0.015em; font-variant-numeric: tabular-nums; color: #f6f6f6; }
+  #bar { position: absolute; left: 56px; top: 246px; width: 196px; height: 2px; background: #2e2e2e; }
+  #fill { width: 100%; height: 2px; background: #fff; transform-origin: 0 0; }
+  #label { position: absolute; left: 56px; top: 264px; font-size: 26px; line-height: 32px; font-weight: 400; color: #8f8f8f; }
+  .cap { position: absolute; left: 56px; top: 1174px; font-size: 38px; line-height: 46px; font-weight: 300;
+    letter-spacing: -0.005em; white-space: nowrap; color: #fff; opacity: 0; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="c" width="720" height="1280"></canvas>
+  <div id="num">0</div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="label">ml poured</div>
+  <div class="cap">Pouring.</div>
+  <div class="cap">From a height, for the froth.</div>
+  <div class="cap">Ready.</div>
+</div>
+
+<script id="common" type="x-shader">#version 300 es
+precision highp float;
+out vec4 o;
+uniform vec2 uOrg;      // screen position of the lower left corner of this patch
+uniform float uS;       // samples per pixel
+uniform float uT, uAng, uLid, uGlow, uLevel, uFroth, uPour, uY0, uY1, uHead, uTail, uRipple, uLit;
+uniform vec2 uTip;
+uniform int uMode;
+#define PI 3.14159265
+float hash(vec2 p){ p = fract(p*vec2(.1031,.1030)); p += dot(p, p.yx+33.33); return fract((p.x+p.y)*p.x); }
+float noise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x), mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x), f.y); }
+float band(float v,float c,float w,float s){ return smoothstep(c-w-s,c-w+s,v)*(1.-smoothstep(c+w-s,c+w+s,v)); }
+vec3 encode(vec3 c){ c = 1.-exp(-c*1.25); return pow(max(c,0.),vec3(.4545)) + (hash(gl_FragCoord.xy)-.5)/255.; }
+</script>
+
+<script id="kettle" type="x-shader">
+// The kettle is a real solid, marched in its own frame with the spout tip at the origin,
+// so the tip lands on uTip at every angle.
+const float CX = 207.;
+float se(vec2 q,float a,float b,float n){ q=abs(q)+1e-3; float A=pow(q.x/a,n), B=pow(q.y/b,n), S=A+B, f=pow(S,1./n);
+  return (f-1.)/length(vec2(A/q.x,B/q.y)*f/S); }
+float rbox(vec2 q,vec2 b,float r){ q=abs(q)-b+r; return length(max(q,0.))+min(max(q.x,q.y),0.)-r; }
+float smin(float a,float b,float k){ float h=max(k-abs(a-b),0.)/k; return min(a,b)-h*h*k*.25; }
+const vec2 A0=vec2(128,-101), A1=vec2(14,-109), A2=vec2(66,-2), A3=vec2(7,0);
+vec2 bz(float t){ float u=1.-t; return u*u*u*A0+3.*u*u*t*A1+3.*u*t*t*A2+t*t*t*A3; }
+vec2 bd(float t){ float u=1.-t; return 3.*u*u*(A1-A0)+6.*u*t*(A2-A1)+3.*t*t*(A3-A2); }
+float spout(vec3 p){
+  if (p.x > 175.) return 60.;
+  float bt=0., bd2=1e9;
+  for(int i=0;i<=10;i++){ float t=float(i)/10.; vec2 d=p.xy-bz(t); float e=dot(d,d); if(e<bd2){bd2=e;bt=t;} }
+  float st=.05;
+  for(int i=0;i<5;i++){ for(int s=-1;s<=1;s+=2){ float t=clamp(bt+float(s)*st,0.,1.); vec2 d=p.xy-bz(t); float e=dot(d,d); if(e<bd2){bd2=e;bt=t;} } st*=.5; }
+  // one parabolic polish keeps the metal free of steps
+  float h=.004, tm=clamp(bt,h,1.-h); vec2 d0=p.xy-bz(tm-h), d1=p.xy-bz(tm), d2=p.xy-bz(tm+h);
+  float e0=dot(d0,d0), e1=dot(d1,d1), e2=dot(d2,d2), den=e0-2.*e1+e2;
+  if(den>1e-6) bt=clamp(tm+.5*h*(e0-e2)/den,0.,1.);
+  vec2 c=bz(bt); float d=length(vec3(p.xy-c,p.z));
+  float r=mix(33.,10.,pow(bt,.66)) + 1.6*smoothstep(.93,1.,bt);
+  vec2 dir=normalize(bd(1.)); float cut=dot(p.xy-A3,dir);
+  return max(max(d-r, cut), -(d-r+2.6+ 40.*smoothstep(.9,.7,bt)));
+}
+vec2 arch(vec2 p){ // distance to the handle curve, then position across the grip
+  vec2 q=p-vec2(CX,-24.); float d = q.y>0. ? se(q,98.,146.,2.35) : length(vec2(abs(q.x)-98.,q.y)); return vec2(d,q.x); }
+vec2 map(vec3 p){
+  float r=length(vec2(p.x-CX,p.z));
+  vec2 q=vec2(r,p.y+85.);
+  float body = q.y>0. ? se(q,127.,100.,2.05) : se(q,127.,63.,3.);
+  body += .9*exp(-pow((p.y+46.)/1.3,2.)) + .7*exp(-pow((p.y+39.)/1.1,2.));
+  float foot = rbox(vec2(r-66.,p.y+147.),vec2(9.,4.),3.);
+  body = smin(body, foot, 9.);
+  body = smin(body, spout(p), 15.);
+  body = min(body, rbox(vec2(r-66.,p.y+4.),vec2(11.,7.),3.));
+  vec2 ar=arch(p.xy); float ad=length(vec2(ar.x,p.z));
+  float wire = length(vec2(ar.x,p.z*.62))-4.2;
+  vec3 e=vec3(abs(p.x-CX)-99.,p.y+26.,p.z);
+  wire = smin(wire, length(e*vec3(1.,.8,.8))-9., 8.);
+  body = min(body, wire*.9);
+  float ly=p.y-uLid-6.;
+  float lid = max(se(vec2(r,ly),67.,31.,2.1), -ly);
+  lid = min(lid, rbox(vec2(r-62.,ly),vec2(10.,2.6),2.2));
+  lid = min(lid, rbox(vec2(r,ly-33.),vec2(8.,7.),2.));
+  vec2 res = vec2(body,0.);
+  if(lid<res.x) res=vec2(lid,1.);
+  float knob = se(vec2(r,ly-48.),17.,11.5,2.4);
+  float gx=abs(ar.y)-47.;
+  float grip = max(ad-11.5-1.2*cos(ar.y*.055), gx); grip = -smin(-(ad-12.5+.00018*ar.y*ar.y), -gx, 9.);
+  if(min(knob,grip)<res.x) res=vec2(min(knob,grip),2.);
+  return res;
+}
+float panel(float az,float c,float w,float s){ float d=abs(mod(az-c+540.,360.)-180.); return smoothstep(w+s,w-s,d); } // wraps behind the kettle
+vec3 env(vec3 r,float rough){
+  float az=degrees(atan(r.x,r.z)), el=degrees(asin(clamp(r.y,-1.,1.)));
+  float s=1.+rough*2., pole=smoothstep(.99,.72,abs(r.y));
+  float key = panel(az,-82.,36.,11.*s)*band(el,14.,50.,18.*s)*pole*1.65;
+  float sweep = .13*smoothstep(.9,-.7,r.x)*smoothstep(-.8,.5,r.y);
+  float rim = panel(az,143.,15.,8.*s)*band(el,8.,58.,16.*s)*pole*.62;
+  float kick = panel(az,-168.,9.,6.*s)*pole*.2;
+  float top = smoothstep(.45,1.,r.y)*.5;
+  return vec3(key+sweep+rim+kick+top+.006);
+}
+void main(){
+  vec2 pc = gl_FragCoord.xy/uS + vec2(uOrg.x,-uOrg.y) - vec2(uTip.x,-uTip.y);
+  const float cp=.9877, sp=.1564; // the camera looks down nine degrees
+  float ca=cos(uAng), sa=sin(uAng), z=175.; vec2 h=vec2(1.); vec3 p; bool hit=false;
+  #define LOCAL(c) (vec3(dot(vec2((c).x,(c).y*cp+(c).z*sp),vec2(ca,sa)), dot(vec2((c).x,(c).y*cp+(c).z*sp),vec2(-sa,ca)), -(c).y*sp+(c).z*cp))
+  for(int i=0;i<110;i++){ p=LOCAL(vec3(pc,z)); h=map(p); if(h.x<.06){hit=true;break;} z-=h.x*.8; if(z<-190.) break; }
+  if(!hit){ o=vec4(0); return; }
+  const float e=.35; vec3 c0=vec3(pc,z);
+  vec3 n=normalize(vec3(map(LOCAL(c0+vec3(e,0,0))).x-map(LOCAL(c0-vec3(e,0,0))).x,
+                        map(LOCAL(c0+vec3(0,e,0))).x-map(LOCAL(c0-vec3(0,e,0))).x,
+                        map(LOCAL(c0+vec3(0,0,e))).x-map(LOCAL(c0-vec3(0,0,e))).x));
+  float ao=1.; for(int i=1;i<=5;i++){ float s=float(i*i)*1.5; ao-= (s-map(LOCAL(c0+n*s)).x)/s*.17; } ao=clamp(ao,0.,1.);
+  vec3 L=normalize(vec3(-.78,.42,.46)); float dif=max(dot(n,L),0.);
+  vec3 col;
+  vec3 toGlass=vec3(0.,-(uLevel>0.?(uY1-uTip.y):500.),20.)-c0; float dg=length(toGlass); vec3 gl=toGlass/dg;
+  vec3 amber=vec3(1.,.42,.07)*uGlow*(.5+.5*smoothstep(0.,40.,dg));
+  if(h.y<1.5){
+    float rr=length(vec2(p.x-CX,p.z));
+    float lathe = (noise(vec2((h.y<.5?p.y:rr)*2.2,1.))-.5)*.035 + (noise(vec2((h.y<.5?p.y:rr)*.45,7.))-.5)*.045;
+    if(p.x<78.) lathe*=.2;
+    vec3 m=normalize(n+vec3(0.,lathe,0.)); vec3 r=reflect(vec3(0,0,-1),m);
+    float F=.80+.2*pow(1.-max(n.z,0.),4.);
+    col = env(r,1.5)*F*mix(.3,1.,ao)*.62 + vec3(.40)*dif*(.35+.65*dif)*ao + vec3(.016)*ao; // satin aluminium, more sheen than mirror
+    col += amber*pow(max(dot(n,gl),0.),1.5)*.10*ao + amber*pow(max(dot(r,gl),0.),6.)*.26*ao;
+    col *= vec3(.985,.99,1.);
+  } else {
+    vec3 r=reflect(vec3(0,0,-1),n); float F=.05+.6*pow(1.-max(n.z,0.),4.);
+    col = env(r,.2)*F + vec3(.02)*dif + vec3(.0035);
+    col += amber*pow(max(dot(n,gl),0.),2.)*.02;
+  }
+  o=vec4(encode(col*uLit),1.);
+}
+</script>
+
+<script id="resolve" type="x-shader">
+// averages every sample of a pixel, which is what keeps the edges clean
+uniform sampler2D uTex; uniform int uN;
+void main(){ ivec2 b=ivec2(gl_FragCoord.xy)*uN; vec4 a=vec4(0); for(int y=0;y<uN;y++)for(int x=0;x<uN;x++) a+=texelFetch(uTex,b+ivec2(x,y),0); o=a/float(uN*uN); }
+</script>
+
+<script id="liquid" type="x-shader">
+// Mode 1 is the back of the glass and the chai, mode 2 the stream, mode 3 the front of the glass.
+const float K=.115, YR=849., YB=1033., YIB=1019.;
+float R(float y){ return mix(75.,58.,(y-YR)/(YB-YR)); }
+float Ri(float y){ return R(y)-5.5; }
+vec3 ramp(float v){ vec3 c=mix(vec3(.03,.004,.0003),vec3(.15,.026,.002),smoothstep(0.,.3,v)); c=mix(c,vec3(.78,.175,.020),smoothstep(.22,.66,v));
+  c=mix(c,vec3(1.55,.43,.075),smoothstep(.6,1.05,v)); return mix(c,vec3(2.2,.85,.24),smoothstep(1.,1.6,v)); }
+float env1(float a){ float d=degrees(a); return band(d,-84.,32.,10.)*1.7 + band(d,140.,16.,8.)*1.5 + .012; }
+void flute(float th,float yh,out float c,out float m){ float q=th*22./(2.*PI); c=fract(q+.5)-.5;
+  m=smoothstep(884.+52.*c*c,889.+52.*c*c,yh)*(1.-smoothstep(1019.,1026.,yh)); }
+vec2 bubbles(vec2 p){ vec2 i=floor(p), f=fract(p); float a=9., id=0.;
+  for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ vec2 g=vec2(x,y); vec2 s=g+vec2(hash(i+g),hash(i+g+17.))-f; float d=length(s); if(d<a){a=d;id=hash(i+g+5.);} } return vec2(a,id); }
+float ell(vec2 p,vec2 r){ float f=length(p/r); return (f-1.)*f/max(length(p/(r*r)),1e-4); }
+void main(){
+  vec2 s = vec2(gl_FragCoord.x/uS+uOrg.x, uOrg.y-gl_FragCoord.y/uS);
+  float x=s.x-360., Y=s.y;
+  if(uMode==2){
+    float d=Y-uTip.y, len=max(uY1-uTip.y,1.);
+    float grow=smoothstep(10.,520.,d);
+    float cx=(4.2*sin(d*.0135-uT*15.)+1.8*sin(d*.031-uT*23.+1.))*smoothstep(30.,620.,d);
+    float w=9.-2.2*smoothstep(0.,480.,d) + grow*(.9*sin(d*.052-uT*38.)+.6*sin(d*.11-uT*55.));
+    float tail=uTail>0.?smoothstep(0.,1.,clamp((Y-uY0)/90.,0.,1.)):1.; w*=pow(tail,.7);
+    float hd=clamp((uY1-Y)/(uHead>0.?12.:3.),0.,1.); w*=sqrt(hd*(2.-hd)); if(uHead>0.) w*=1.+.22*exp(-pow((uY1-Y-14.)/12.,2.));
+    else w+=5.*exp(-(uY1-Y)/4.)*step(Y,uY1);
+    float u=(x-cx)/max(w,.01), a=0.;
+    if(Y>=uY0 && Y<=uY1) a=smoothstep(0.,.8,w-abs(x-cx));
+    if(uTail<=0. && d<12.){ float f=length(vec2((x-10.)/19.,(d-12.)/25.)); a=smoothstep(1.02,.97,f)*smoothstep(.6,-.2,x-mix(11.5,9.,smoothstep(5.,12.,d)))*smoothstep(0.,1.,(uY1-Y)-.012*(x+2.)*(x+2.)); u=1.-2.*f; } // it bends over the lip
+    if(a<=0.){ o=vec4(0); return; }
+    u=clamp(u,-1.,1.);
+    float strand=noise(vec2(u*2.2+3.,d*.012-uT*9.))-.5;
+    float v=.55+.30*(1.-u*u)-.26*u+.42*strand;
+    vec3 c=ramp(v); float az=2.*asin(u*.98);
+    c+=vec3(1.,.86,.66)*band(u,-.48,.10,.14)*(.75+.5*strand)*.85 + vec3(1.,.7,.4)*band(u,.82,.05,.1)*.22;
+    c*=1.-.35*smoothstep(.75,1.,abs(u));
+    o=vec4(encode(c)*a,a); return;
+  }
+  float rY=R(Y), u=x/rY, yTopEdge=YR-K*75.*sqrt(max(1.-x*x/5625.,0.)), yBot=YB+K*58.*sqrt(max(1.-x*x/3364.,0.));
+  bool inside = abs(u)<1. && Y>yTopEdge && (Y<YB || Y<yBot);
+  float yL=mix(YIB,874.,uLevel);
+  if(uMode==1){
+    vec3 col=vec3(0); float al=0.;
+    if(inside){
+      float th=asin(clamp(u,-1.,1.)), ct=cos(th);
+      // far wall, seen through the empty glass
+      float yb=Y+K*rY*ct, c, m; flute(th*.97,yb,c,m);
+      float far=(.0025+.05*band(c,-.3,.07,.08)*m+.022*band(c,.36,.05,.05)*m)*step(YR,yb);
+      col+=vec3(far)*(1.2-.5*u);
+      float near=exp(-max(yL-Y,0.)/34.)*uLevel;
+      col+=vec3(1.,.40,.06)*near*(.10+.22*m*band(c,0.,.18,.2))*step(Y,yL+2.);
+      al=max(col.r,max(col.g,col.b));
+      // chai
+      float ri=Ri(Y), ui=x/ri, ciL=Ri(yL);
+      float front=yL+K*ciL*sqrt(max(1.-x*x/(ciL*ciL),0.)), back=2.*yL-front;
+      float ribot=Ri(YIB), bot=YIB+K*ribot*sqrt(max(1.-x*x/(ribot*ribot),0.));
+      float aWall=smoothstep(0.,1.2,ri-abs(x));
+      if(uLevel>.002 && aWall>0. && Y<bot && Y>back){
+        float yf=Y-K*rY*ct; flute(th,yf,c,m);
+        float dep=(Y-front), full=max(bot-front,1.);
+        vec3 cc;
+        if(Y>front){
+          float ul=ui*.82-c*.95*m;
+          float I=.30+.80*exp(-pow((ul+.22)/.50,2.));
+          I*=mix(1.12,.66,smoothstep(0.,130.,dep)); I+=.16*exp(-max(bot-Y,0.)/9.);
+          I+=uPour*.16*exp(-pow(ul/.30,2.))*exp(-max(dep,0.)/55.);
+          I+=.10*(noise(vec2(x*.045+sin(uT*2.+Y*.03),Y*.035-uT*2.4))-.5)*(.4+uPour);
+          I*=1.-.55*smoothstep(.80,1.,abs(ui));
+          cc=ramp(I);
+          float wob=2.2*(noise(vec2(x*.11+4.,uT*1.2))-.5); float fr=uFroth*13.+wob*uFroth;
+          float f=smoothstep(fr+2.5,fr-2.5,dep)*step(.02,uFroth);
+          vec2 bb=bubbles(vec2(th*15.,dep*.21+2.)); float bl=.80+.30*smoothstep(.55,.15,bb.x)-.22*smoothstep(.45,.75,bb.x)+.12*(bb.y-.5);
+          vec3 fc=vec3(1.30,.53,.18)*bl*(.46+.38*exp(-pow((ui+.35)/.55,2.)))*(1.-.45*smoothstep(.8,1.,abs(ui)));
+          cc=mix(cc,fc,f*.95);
+          cc+=vec3(1.3,.6,.22)*.4*exp(-abs(dep)/1.2);
+        } else {
+          vec2 q=vec2(x/ciL,(Y-yL)/(K*ciL)); float rr=length(q);
+          cc=mix(ramp(.62-.25*q.x),vec3(.86,.34,.11),uFroth);
+          vec2 bb=bubbles(q*vec2(9.,7.)+3.); cc*=1.+uFroth*(.34*smoothstep(.5,.1,bb.x)-.22*smoothstep(.4,.7,bb.x));
+          float rip=sin(rr*17.-uT*34.)*exp(-rr*1.6)*uPour*.35; 
+          float rp=uRipple>0.&&uRipple<1.?sin((rr-uRipple*1.25)*16.)*exp(-pow((rr-uRipple*1.25)/.2,2.))*(1.-uRipple)*.8:0.;
+          cc*=1.+rip+rp; cc*=.78+.34*smoothstep(.6,-1.,q.x); cc+=vec3(1.2,.55,.2)*.35*smoothstep(.86,1.,rr);
+        }
+        col=mix(col,cc,aWall); al=max(al,aWall);
+      }
+      // thick base, lit by the chai above it
+      if(Y>=bot || (Y>YIB && abs(x)>ri)){
+        float lg=uGlow; float cau=.35+.9*pow(.5+.5*sin(x*.19+1.2),3.)+.5*band(x,-18.,10.,12.);
+        col+=vec3(1.,.36,.05)*lg*.42*cau*(1.-.4*abs(u)); al=max(al,max(col.r,.0));
+      }
+      // light carried in the side walls
+      if(Y>yL-4.&&Y<YIB+4.) col+=vec3(1.,.36,.05)*.22*uGlow*smoothstep(ri-.5,ri+1.5,abs(x));
+      al=clamp(max(al,max(col.r,max(col.g,col.b))),0.,1.);
+    }
+    vec3 e=encode(col); if(al<.999) { al=max(e.r,max(e.g,e.b)); } o=vec4(e,al); if(!inside) o=vec4(0); return;
+  }
+  // front of the glass, light only, added over what is behind it
+  vec3 c3=vec3(0);
+  if(inside){
+    float th=asin(clamp(u,-1.,1.)), yf=Y-K*rY*cos(th), c, m; flute(th,yf,c,m);
+    if(yf>YR){
+      float nt=clamp(th+c*1.15*m,-1.56,1.56), F=.045+.955*pow(1.-cos(nt),5.);
+      float sp=env1(2.*nt)*F;
+      sp+= .05*band(c,-.47,.02,.03)*m*smoothstep(.95,.3,abs(u)) ;                 // ridge between two flutes
+      float arch=exp(-pow((yf-(886.+52.*c*c))/1.5,2.)); sp+=arch*.10*(1.1-.8*u);  // the cut at the top of each flute
+      sp+= .16*band(u,-.70,.055,.05)*(1.-m)*smoothstep(1033.,1020.,yf);
+      c3+=vec3(sp);
+    }
+    float ed=abs(x)-(rY-2.6); c3+=vec3(.95*smoothstep(0.,1.4,ed))*(x<0.?1.:.62)*smoothstep(1042.,1010.,Y+6.*0.);
+    c3+=vec3(.10)*exp(-pow((ed+4.)/2.2,2.))*(x<0.?1.:.5);
+  }
+  float an=x/75.;
+  float rm=abs(ell(vec2(x,Y-YR),vec2(73.6,73.6*K)));
+  float ring=smoothstep(2.0,.5,rm); float frontHalf=step(YR,Y);
+  c3+=vec3(ring)*mix(.30+.5*band(an,-.45,.3,.25),.62+.75*band(an,-.5,.22,.22)+.3*band(an,.72,.12,.12),frontHalf);
+  float bm=abs(ell(vec2(x,Y-YB),vec2(57.,57.*K))); c3+=vec3(smoothstep(1.7,.3,bm))*step(YB,Y)*(.28+.6*band(x/58.,-.5,.2,.25)+.2*band(x/58.,.6,.1,.2));
+  float ib=abs(ell(vec2(x,Y-YIB),vec2(Ri(YIB),Ri(YIB)*K))); c3+=mix(vec3(.10),vec3(.5,.22,.05),uGlow)*smoothstep(1.4,.2,ib)*step(YIB,Y)*.8;
+  o=vec4(encode(c3*uLit)-.0,1.);
+}
+</script>
+
+<script>
+"use strict";
+const W = 720, H = 1280, $ = (s) => document.querySelector(s);
+const cv = $("#c"), g = cv.getContext("2d");
+const layer = (w, h) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+const glc = layer(440, 800), gl = glc.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: true });
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const ss = (t, a, b) => { const x = prog(t, a, b); return x * x * (3 - 2 * x); };
+const sss = (t, a, b) => { const x = prog(t, a, b); return x * x * x * (x * (6 * x - 15) + 10); };
+const lerp = (a, b, x) => a + (b - a) * x;
+const rnd = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+
+// ---------- shaders ----------
+function build(id) {
+  const p = gl.createProgram();
+  const add = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(id + " " + gl.getShaderInfoLog(s)); gl.attachShader(p, s); };
+  add(gl.VERTEX_SHADER, "#version 300 es\nvoid main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.-1.,0.,1.); }");
+  add(gl.FRAGMENT_SHADER, $("#common").textContent.trim() + $("#" + id).textContent);
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const loc = {}; return { p, u: (n) => (n in loc ? loc[n] : (loc[n] = gl.getUniformLocation(p, n))) };
+}
+const KETTLE = build("kettle"), LIQUID = build("liquid"), RESOLVE = build("resolve");
+const big = [1320, 1728], tex = gl.createTexture(), fbo = gl.createFramebuffer();
+gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, big[0], big[1]);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+gl.bindVertexArray(gl.createVertexArray());
+// draws one patch of the screen at two to four times its size and lays it on a 2D canvas
+function patch(pr, x, y, w, h, SS, f, into, how = "source-over") {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, w * SS, h * SS); gl.useProgram(pr.p);
+  gl.uniform2f(pr.u("uOrg"), x, y + h); gl.uniform1f(pr.u("uS"), SS);
+  for (const k in f) { const v = f[k]; if (k === "uMode") gl.uniform1i(pr.u(k), v); else if (Array.isArray(v)) gl.uniform2f(pr.u(k), v[0], v[1]); else gl.uniform1f(pr.u(k), v); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.useProgram(RESOLVE.p); gl.uniform1i(RESOLVE.u("uN"), SS); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  into.save(); into.globalCompositeOperation = how; into.drawImage(glc, 0, glc.height - h, w, h, x, y, w, h); into.restore();
+}
+
+// ---------- the timing, everything comes from t ----------
+const RAD = Math.PI / 180, SURF = 874, FLOOR = 1019;
+function state(t) {
+  const spring = (x, k, w) => (x <= 0 ? 1 : Math.exp(-k * x) * (Math.cos(w * x) + (k / w) * Math.sin(w * x)));
+  const ring = (x, a, k, w) => (x <= 0 ? 0 : a * Math.exp(-k * x) * Math.sin(w * x));
+  const drop = spring(t + .03, 14, 10.5), lag = spring(t - .03, 11, 12);
+  const pull = sss(t, .70, 1.40), late = ss(t, 2.3, 3.2);
+  let x = 360 + 270 * drop, y = 640 - 450 * drop - 310 * pull;
+  y += ring(t - 1.36, -3.2, 7, 13) + late * 5 * Math.sin((t - 2.3) * 1.75);
+  x += late * 2.5 * Math.sin((t - 2.3) * 1.2);
+  let a = 28 * sss(t, .35, .55) - 28 * sss(t, 2.05, 2.25);
+  a += -13 * lag + ring(t - .53, 2.0, 13, 22) + ring(t - 2.22, -3.2, 7, 13) + 1.6 * Math.sin(Math.PI * prog(t, .70, 1.40)) + late * .8 * Math.sin((t - 2.3) * 1.5);
+  const lid = Math.max(0, 5 * Math.exp(-Math.abs(t - .34) * 16) * Math.abs(Math.sin((t - .24) * 26)) * (t > .24 ? 1 : 0))
+    + Math.max(0, ring(t - 2.22, 2.6, 9, 24));
+  const p = prog(t, .62, 2.10), level = lerp(p, p * p * (3 - 2 * p), .45);
+  const yL = lerp(FLOOR, SURF, level);
+  // stream, y0 is its top and y1 its foot
+  const LET = 2.09; let on = t >= .50 && t < 2.27, head = 0, tail = 0, y0 = y - 12, y1 = yL + 1;
+  if (t < .62) { const q = prog(t, .50, .62); y1 = lerp(y + 15, FLOOR + 1, q * (.35 + .65 * q)); head = q < 1 ? 1 : 0; }
+  if (t > LET) { const q = prog(t, LET, 2.26); tail = 1; y0 = lerp(y + 4, yL + 4, q * (.3 + .7 * q)); if (y0 > yL) on = false; }
+  return { t, x, y, a: a * RAD, lid, level, yL, on, head, tail, y0, y1, pour: ss(t, .60, .70) * (1 - ss(t, 2.14, 2.30)),
+    froth: ss(t, .85, 2.0) * (1 - .12 * ss(t, 2.5, 4)), ripple: prog(t, 2.43, 2.95) };
+}
+
+// ---------- 2D helpers ----------
+const glow = layer(W, H), gg = glow.getContext("2d"), liq = layer(W, H), lg = liq.getContext("2d"), smoke = layer(W, H), sg = smoke.getContext("2d");
+function bead(c, x, y, rx, ry, a = 1) {
+  c.save(); c.globalAlpha = a; c.translate(x, y); c.scale(rx, ry);
+  const f = c.createRadialGradient(-.3, -.35, .05, 0, 0, 1);
+  f.addColorStop(0, "#ffe9c6"); f.addColorStop(.3, "#f0ab5c"); f.addColorStop(.8, "#c97428"); f.addColorStop(1, "#8a4714");
+  c.fillStyle = f; c.beginPath(); c.arc(0, 0, 1, 0, 7); c.fill(); c.restore();
+}
+function insideGlass(c) { c.beginPath(); c.moveTo(291, 852); c.lineTo(429, 852); c.lineTo(414, 1022); c.lineTo(306, 1022); c.closePath(); c.clip(); }
+
+function steam(t) {
+  const on = ss(t, 2.3, 3.1), T = t - 2.3; sg.clearRect(0, 0, W, H); if (on <= 0) return;
+  const rise = 1 - Math.pow(1 - prog(t, 2.3, 4.15), 1.7);
+  sg.lineWidth = 1.5; sg.globalCompositeOperation = "lighter"; sg.lineJoin = "round";
+  for (let i = 0; i < 5; i++) {
+    const h = rise * [480, 390, 440, 320, 260][i], bx = [-6, 26, -30, 10, -14][i], ph = i * 2.13, N = 40;
+    const f = sg.createLinearGradient(0, 866, 0, 866 - h), A = [.085, .06, .065, .06, .06][i] * on;
+    f.addColorStop(0, "rgba(255,214,170,0)"); f.addColorStop(.12, "rgba(255,226,198," + A * .45 + ")"); f.addColorStop(.34, "rgba(236,236,238," + A + ")");
+    f.addColorStop(.65, "rgba(225,226,230," + A * .5 + ")"); f.addColorStop(1, "rgba(220,222,228,0)"); sg.strokeStyle = f;
+    for (let j = 0; j < N; j++) {
+      const s = j / (N - 1) - .5; sg.beginPath();
+      for (let k = 0; k <= 46; k++) {
+        const v = k / 46, L = v * h / 100;
+        const amp = 3 + 44 * Math.pow(v, 1.25), wid = 34 + 46 * v;
+        const x = 360 + bx * (1 - .4 * v) + amp * (Math.sin(L * 1.55 + ph - T * 2.2) - Math.sin(ph - T * 2.2) * (1 - v) + .42 * Math.sin(L * 3.1 - T * 3.1 + ph * 1.7 + s * .9))
+          + wid * (s * (.62 + .46 * Math.sin(L * 1.3 - T * 1.5 + ph * .8 + .8)) + (s * s - .08) * 1.5 * Math.sin(L * 1.7 - T * 1.9 + ph * 1.3));
+        const y = 866 - v * h + s * 10 * v; k ? sg.lineTo(x, y) : sg.moveTo(x, y);
+      }
+      sg.stroke();
+    }
+  }
+}
+
+// ---------- one frame ----------
+function draw(t) {
+  const s = state(t), light = ss(t, -.12, .16), amber = ss(t, .56, 1.5) * (.35 + .65 * s.level);
+  g.globalCompositeOperation = "source-over"; g.globalAlpha = 1; g.filter = "none"; g.fillStyle = "#000"; g.fillRect(0, 0, W, H);
+
+  // counter, one thin line of light with the chai spilling into it
+  let f = g.createLinearGradient(0, 0, W, 0);
+  f.addColorStop(0, "rgba(255,255,255,.10)"); f.addColorStop(.3, "rgba(255,255,255,.62)"); f.addColorStop(.5, "rgba(255,255,255,.5)"); f.addColorStop(.78, "rgba(255,255,255,.20)"); f.addColorStop(1, "rgba(255,255,255,.04)");
+  g.globalAlpha = light; g.fillStyle = f; g.fillRect(0, 1039.5, W, 1.5); g.globalAlpha = 1;
+  f = g.createLinearGradient(0, 1041, 0, 1130); f.addColorStop(0, "rgba(255,255,255,.045)"); f.addColorStop(1, "rgba(255,255,255,0)"); g.fillStyle = f; g.fillRect(0, 1041, W, 90);
+  if (amber > 0) {
+    g.save(); g.globalCompositeOperation = "lighter";
+    f = g.createLinearGradient(130, 0, 590, 0); f.addColorStop(0, "rgba(255,140,40,0)"); f.addColorStop(.5, "rgba(255,150,50," + .95 * amber + ")"); f.addColorStop(1, "rgba(255,140,40,0)");
+    g.fillStyle = f; g.fillRect(130, 1039.5, 460, 2);
+    g.translate(360, 1044); g.scale(1, .2); f = g.createRadialGradient(0, 0, 10, 0, 0, 250);
+    f.addColorStop(0, "rgba(255,130,30," + .42 * amber + ")"); f.addColorStop(.4, "rgba(230,100,15," + .15 * amber + ")"); f.addColorStop(1, "rgba(200,80,10,0)");
+    g.fillStyle = f; g.beginPath(); g.rect(-300, -15, 600, 400); g.fill(); g.restore();
+  }
+
+  // glass, chai and stream on their own layer, so the bloom and the reflection can reuse them
+  const U = { uT: t, uAng: s.a, uLid: s.lid, uGlow: amber, uLevel: s.level, uFroth: s.froth, uPour: s.pour, uY0: s.y0, uY1: s.y1, uHead: s.head, uTail: s.tail,
+    uRipple: s.ripple, uLit: light, uTip: [s.x, s.y] };
+  lg.clearRect(0, 0, W, H);
+  patch(LIQUID, 270, 824, 180, 226, 4, { ...U, uMode: 1 }, lg);
+  if (t >= .485 && t < .52) bead(lg, s.x + 2, s.y + 3, 9, 10); // the first bead, before it runs
+  else if (s.on) { const top = Math.floor(s.y - 24); patch(LIQUID, 320, top, 80, Math.min(790, 1040 - top), 2, { ...U, uMode: 2 }, lg); }
+  lg.save(); insideGlass(lg);
+  for (let i = 0; i < 11; i++) { // the first splash off the bottom of the glass
+    const b = .612 + rnd(i) * .03, q = t - b, vx = (i % 2 ? 1 : -1) * (170 + 260 * rnd(i + 40)), vy = -300 - 360 * rnd(i + 80), r = 2 + 2.6 * rnd(i + 120);
+    const y = 1012 + vy * q + 2300 * q * q; if (q > 0 && y < s.yL + 2) bead(lg, 360 + clamp(vx * q, -46, 46), y, r * .9, r);
+  }
+  for (let i = 0; i < 26; i++) { // fine spit while it pours
+    const b = .72 + i * .053, q = t - b, vx = (rnd(i + 200) - .5) * 210, vy = -130 - 150 * rnd(i + 240), r = 1.1 + 1.5 * rnd(i + 280), y = s.yL - 2 + vy * q + 1500 * q * q;
+    if (b < 2.08 && q > 0 && y < s.yL) bead(lg, 360 + (vx > 0 ? 9 : -9) + vx * q, y, r, r);
+  }
+  lg.restore();
+  // last drop, it swells on the lip, lets go and lands
+  const mouth = { x: s.x + 10, y: s.y + 11 };
+  if (t > 2.15 && t < 2.25) { const q = prog(t, 2.15, 2.25); bead(lg, mouth.x, mouth.y + 3 * q, 6 * q, 8 * q); }
+  if (t >= 2.25 && t < 2.43) { const q = prog(t, 2.25, 2.43), y = lerp(mouth.y + 3, s.yL - 4, q * (.22 + .78 * q)); bead(lg, lerp(mouth.x, 364, q), y, 6.2 - 1.2 * q, 8 + 7 * q); }
+  if (t >= 2.43 && t < 2.62) { const q = prog(t, 2.43, 2.62); for (const d of [-1, 1]) bead(lg, 360 + d * (4 + 18 * q), s.yL - 2 - 46 * q * (1 - q) * (d > 0 ? 1.3 : 1), 2.6, 2.6, 1 - q * .4); }
+
+  // reflection in the black counter
+  g.save(); gg.globalCompositeOperation = "source-over"; gg.clearRect(0, 0, W, H); gg.drawImage(liq, 0, 0);
+  patch(LIQUID, 270, 824, 180, 226, 4, { ...U, uMode: 3 }, gg, "screen");
+  gg.globalCompositeOperation = "destination-in"; f = gg.createLinearGradient(0, 1041, 0, 900); f.addColorStop(0, "rgba(0,0,0,.46)"); f.addColorStop(.5, "rgba(0,0,0,.13)"); f.addColorStop(1, "rgba(0,0,0,0)"); gg.fillStyle = f; gg.fillRect(0, 0, W, H);
+  g.beginPath(); g.rect(0, 1041, W, 240); g.clip(); g.globalCompositeOperation = "lighter"; g.translate(0, 2081); g.scale(1, -1); g.filter = "blur(2.2px)"; g.drawImage(glow, 0, 0); g.restore();
+
+  g.drawImage(liq, 0, 0);
+  patch(LIQUID, 270, 824, 180, 226, 4, { ...U, uMode: 3 }, g, "screen");
+  g.save(); g.globalCompositeOperation = "screen"; g.filter = "blur(30px)"; g.globalAlpha = .46; g.drawImage(liq, 0, 0); g.filter = "blur(7px)"; g.globalAlpha = .08; g.drawImage(liq, 0, 0); g.restore();
+
+  steam(t);
+  if (t > 2.3) { g.save(); g.globalCompositeOperation = "lighter"; g.filter = "blur(1.1px)"; g.drawImage(smoke, 0, 0); g.filter = "blur(14px)"; g.globalAlpha = .5; g.drawImage(smoke, 0, 0); g.restore(); }
+
+  patch(KETTLE, Math.floor(s.x) - 45, Math.floor(s.y) - 330, 440, 570, 3, U, g);
+
+  // words
+  $("#num").textContent = Math.round(90 * s.level); $("#fill").style.transform = "scaleX(" + s.level.toFixed(4) + ")";
+  const caps = [[.40, .80], [.82, 2.40], [2.50, 9]];
+  document.querySelectorAll(".cap").forEach((el, i) => { const [a, b] = caps[i], k = ss(t, a, a + .16) * (1 - ss(t, b - .06, b + .06));
+    el.style.opacity = k.toFixed(3); el.style.transform = "translateY(" + ((1 - ss(t, a, a + .24)) * 12).toFixed(2) + "px)"; });
+}
+window.seek = (t) => draw(clamp(t, 0, 4));
+window.seek(0);
+if (location.hash === "#play") { let z = null; const run = (n) => { z ??= n; window.seek(((n - z) / 1000) % 4.6); requestAnimationFrame(run); }; requestAnimationFrame(run); }
+</script>
+</body>
+</html>

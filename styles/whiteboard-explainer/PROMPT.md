@@ -1,0 +1,5 @@
+# Whiteboard explainer
+
+Build the scene in examples/chai/SCENE.md as one animated page in this style.
+
+A whiteboard explainer video. A clean white board with faint old smudges and an aluminium pen tray with markers at the bottom edge. Everything is drawn in dry erase marker, black for lines, blue for the labels' arrows, and orange brown for the chai, with the slightly streaky, see through stroke of a real marker. A realistic hand holding a marker enters from the lower right and actually draws, the pen tip always exactly where the newest line ends. The glass, counter and kettle are sketched very fast in the first 0.35 seconds, the stream is drawn as a stroke, and then during the shot the hand writes two labels in capital letters, "KETTLE" early and "GLASS" during the pull, then "FROTH" with an arrow after 2.4 seconds, and leaves the frame by 3.2. Once drawn, the kettle drawing moves with the pour as the beats say. Hatch marks for shade. The hand needs a natural skin tone, clear fingers, a thumb, a sleeve cuff and a soft shadow on the board.

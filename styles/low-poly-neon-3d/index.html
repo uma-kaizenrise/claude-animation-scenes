@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Low poly neon 3D</title>
+<style>
+html,body{margin:0;padding:0;width:720px;height:1280px;overflow:hidden;background:#140b3c}
+canvas{display:block;width:720px;height:1280px}
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from '/tools/three.module.js';
+
+// One world unit is one pixel on the plane z 0. x 0 is the middle of the frame, y 0 is pixel row 640.
+// The camera has a shift lens, so the plane z 0 never moves in frame while everything in front and behind drifts.
+const W = 720, H = 1280, DIST = 1970, EYE = 230, DEG = Math.PI / 180, TAU = Math.PI * 2;
+const COUNTER = -392, FRONT = 270, BACK = -84;
+const PINK = '#ff2fa0', CYAN = '#22e0ff';
+const GLASS = { h: 206, r0: 58, r1: 75, floor: 15, n: 10, wall: 5.5 };
+
+// ---------- maths ----------
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const smooth = (k) => k * k * (3 - 2 * k);
+const inOut = (k) => k * k * k * (k * (6 * k - 15) + 10);
+const ring = (t, t0, amp, freq, decay) => t < t0 ? 0 : amp * Math.exp(-(t - t0) * decay) * Math.sin((t - t0) * freq);
+const rng = (seed) => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let z = Math.imul(seed ^ seed >>> 15, 1 | seed); z = z + Math.imul(z ^ z >>> 7, 61 | z) ^ z; return ((z ^ z >>> 14) >>> 0) / 4294967296; };
+const hash = (n) => rng(Math.imul(n | 0, 7919) + 13)();
+const V = (x, y, z = 0) => new THREE.Vector3(x, y, z);
+// Where a point must sit at depth z to land on pixel x, row.
+const at = (px, row, z) => { const s = DIST / (DIST - z); return V((px - 360) / s, EYE + (640 - row - EYE) / s, z); };
+const C = (c) => new THREE.Color(c);
+// The film curve is 1 minus exp, so an unlit colour goes through its inverse and comes out as picked.
+const un = (c, g = 1) => { const k = C(c), f = (v) => -Math.log(1 - Math.min(v, 0.985)) / 1.25 * g; return new THREE.Color(f(k.r), f(k.g), f(k.b)); };
+
+// ---------- flat facets ----------
+class Poly {
+  constructor() { this.p = []; this.c = []; }
+  tri(a, b, c, col) { this.p.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z); for (let i = 0; i < 3; i++) this.c.push(col.r, col.g, col.b); return this; }
+  quad(a, b, c, d, col, col2 = col, flip = false) { return flip ? this.tri(a, b, d, col).tri(b, c, d, col2) : this.tri(a, b, c, col).tri(a, c, d, col2); }
+  geo() { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(this.c, 3)); g.computeVertexNormals(); return g; }
+}
+const WHITE = new THREE.Color(1, 1, 1);
+const shade = (col, r, amt) => col.clone().multiplyScalar(1 - amt + r() * amt * 2);
+// A turned shape. With half set, every other ring is turned half a step, which cuts the skin into triangles like a gem.
+function turned(g, prof, n, { half = false, col = WHITE, r = null, amt = 0, a0 = Math.PI / n, cap0 = true, cap1 = true, at: o = V(0, 0) } = {}) {
+  const pt = (i, j) => { const a = a0 + (j + (half && i % 2 ? 0.5 : 0)) * TAU / n; return V(o.x + Math.sin(a) * prof[i][0], o.y + prof[i][1], o.z + Math.cos(a) * prof[i][0]); };
+  const k = () => r ? shade(col, r, amt) : col;
+  for (let i = 0; i < prof.length - 1; i++) for (let j = 0; j < n; j++) {
+    if (!half) { const c = k(); g.quad(pt(i, j), pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j), c, c); }
+    else if (i % 2 === 0) { g.tri(pt(i, j), pt(i, j + 1), pt(i + 1, j), k()); g.tri(pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j), k()); }
+    else { g.tri(pt(i, j - 1), pt(i, j), pt(i + 1, j), k()); g.tri(pt(i, j), pt(i + 1, j + 1), pt(i + 1, j), k()); }
+  }
+  const e = prof.length - 1;
+  for (let j = 1; j < n - 1; j++) { if (cap0) g.tri(pt(0, 0), pt(0, j + 1), pt(0, j), k()); if (cap1) g.tri(pt(e, 0), pt(e, j), pt(e, j + 1), k()); }
+  return g;
+}
+// A pipe through points.
+function pipe(g, pts, rad, n, { half = false, col = WHITE, r = null, amt = 0, cap = true } = {}) {
+  const R = typeof rad === 'function' ? rad : () => rad, m = pts.length, rings = [];
+  for (let i = 0; i < m; i++) {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(m - 1, i + 1)], t = b.clone().sub(a).normalize();
+    const u = Math.abs(t.z) > 0.9 ? V(1, 0, 0) : V(0, 0, 1), nx = u.clone().cross(t).normalize(), bx = t.clone().cross(nx);
+    const q = i > 0 && i < m - 1 ? 1 / Math.max(0.6, t.dot(b.clone().sub(pts[i]).normalize())) : 1;
+    rings.push(Array.from({ length: n }, (_, j) => { const w = (j + (half && i % 2 ? 0.5 : 0)) / n * TAU; return pts[i].clone().addScaledVector(nx, Math.cos(w) * R(i / (m - 1)) * q).addScaledVector(bx, Math.sin(w) * R(i / (m - 1))); }));
+  }
+  const k = () => r ? shade(col, r, amt) : col;
+  for (let i = 0; i < m - 1; i++) for (let j = 0; j < n; j++) {
+    const A = rings[i], B = rings[i + 1], j1 = (j + 1) % n, jm = (j + n - 1) % n;
+    if (!half) { const c = k(); g.quad(A[j], A[j1], B[j1], B[j], c, c); }
+    else if (i % 2 === 0) { g.tri(A[j], A[j1], B[j], k()); g.tri(A[j1], B[j1], B[j], k()); }
+    else { g.tri(A[jm], A[j], B[j], k()); g.tri(A[j], B[j1], B[j], k()); }
+  }
+  if (cap) for (let j = 1; j < n - 1; j++) { g.tri(rings[0][0], rings[0][j + 1], rings[0][j], k()); g.tri(rings[m - 1][0], rings[m - 1][j], rings[m - 1][j + 1], k()); }
+  return g;
+}
+// A rough stone, used for steam, froth, drops and the moon.
+function stone(detail, rough, seed) {
+  const b = new THREE.IcosahedronGeometry(1, detail), p = b.attributes.position, g = new Poly(), q = (i) => { const v = V(p.getX(i), p.getY(i), p.getZ(i)); let h = seed; for (const c of [v.x, v.y, v.z]) h = h * 31 + Math.round(c * 50); return v.multiplyScalar(1 + (hash(h) - 0.5) * rough); };
+  for (let i = 0; i < p.count; i += 3) g.tri(q(i), q(i + 1), q(i + 2), WHITE);
+  return g;
+}
+// Cut the corners off a path, so a neon tube bends instead of snapping.
+function bend(pts, d, closed = false) {
+  const out = [], n = pts.length;
+  for (let i = 0; i < n; i++) {
+    if (!closed && (i === 0 || i === n - 1)) { out.push(pts[i]); continue; }
+    const a = pts[(i + n - 1) % n], b = pts[i], c = pts[(i + 1) % n], l = Math.min(d, b.distanceTo(a) * 0.45), m = Math.min(d, b.distanceTo(c) * 0.45);
+    out.push(b.clone().lerp(a, l / b.distanceTo(a)), b.clone().lerp(c, m / b.distanceTo(c)));
+  }
+  if (closed) out.push(out[0].clone(), out[1].clone());
+  return out;
+}
+
+// ---------- renderer ----------
+const DPR = window.devicePixelRatio || 1, SS = DPR >= 1.5 ? 1.5 : 2, RW = Math.round(W * DPR * SS), RH = Math.round(H * DPR * SS);
+const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
+renderer.setPixelRatio(DPR); renderer.setSize(W, H, false); document.body.appendChild(renderer.domElement);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+const scene = new THREE.Scene(); scene.fog = new THREE.Fog(un('#7a2fb0'), DIST + 260, DIST + 2100);
+const add = (o, parent = scene) => (parent.add(o), o);
+
+// The room the metal sees. Pink to the left, cyan to the right, a lilac sky box above.
+{
+  const room = new THREE.Scene(), panel = (w, h, x, y, z, c, g) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: C(c).multiplyScalar(g), side: THREE.DoubleSide })); m.position.set(x, y, z); m.lookAt(0, 0, 0); room.add(m); };
+  room.add(new THREE.Mesh(new THREE.SphereGeometry(50, 16, 12), new THREE.MeshBasicMaterial({ color: C('#3a2486').multiplyScalar(0.75), side: THREE.BackSide })));
+  panel(16, 22, -17, 3, 8, PINK, 5.5); panel(16, 24, 17, 2, 7, CYAN, 4.6); panel(22, 12, 2, 19, 9, '#d9ccff', 3.6); panel(10, 10, -5, 7, 22, '#b9a0ff', 1.7);
+  panel(40, 12, 0, 2, -26, '#c03bb4', 2.2); panel(30, 18, 0, -20, 6, '#2a1260', 1);
+  const pm = new THREE.PMREMGenerator(renderer); scene.environment = pm.fromScene(room, 0.02).texture;
+}
+const solid = (o = {}) => new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.05, envMapIntensity: 0.6, ...o });
+const mesh = (g, m, parent = scene, cast = true, get = true) => { const o = new THREE.Mesh(g instanceof Poly ? g.geo() : g, m); o.castShadow = cast; o.receiveShadow = get; parent.add(o); return o; };
+
+// A tube of gas, white hot in the middle and coloured at the edge.
+const tubes = [];
+function neon(col, gain = 1) {
+  const m = new THREE.ShaderMaterial({ uniforms: { c: { value: C(col) }, g: { value: gain } }, vertexShader: 'varying vec3 n; varying vec3 v; void main(){ n = normalize(normalMatrix*normal); vec4 p = modelViewMatrix*vec4(position,1.); v = normalize(-p.xyz); gl_Position = projectionMatrix*p; }',
+    fragmentShader: 'uniform vec3 c; uniform float g; varying vec3 n; varying vec3 v; void main(){ float f = pow(abs(dot(normalize(n),normalize(v))), 2.5); gl_FragColor = vec4(mix(c*1.5, c*2.6 + vec3(1.1), f)*g, 1.); }' });
+  m.userData.gain = gain; tubes.push(m); return m;
+}
+// Chai makes its own light. The facets still turn from deep to pale, so it reads as a cut solid.
+const chaiMat = (deep, mid, pale, gain = 1) => new THREE.ShaderMaterial({ uniforms: { a: { value: un(deep) }, b: { value: un(mid) }, d: { value: un(pale) }, g: { value: gain } },
+  vertexShader: 'varying vec3 n; varying vec3 k; attribute vec3 color; void main(){ n = normalize(mat3(modelMatrix)*normal); k = color; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+  fragmentShader: 'uniform vec3 a,b,d; uniform float g; varying vec3 n; varying vec3 k; void main(){ float l = .5 + .5*dot(normalize(n), normalize(vec3(-.62,.5,.6))); vec3 c = mix(a,b,smoothstep(.12,.62,l)); c = mix(c,d,smoothstep(.66,1.,l)); gl_FragColor = vec4(c*k*g,1.); }' });
+
+// ---------- sky, moon, city ----------
+{
+  const stops = [[0, '#0f0a38'], [260, '#1f1262'], [520, '#341a84'], [720, '#572095'], [880, '#8c2c96'], [990, '#6c2388'], [1290, '#2a1052']].map(([y, c]) => [y, C(c)]);
+  const tone = (row) => { let i = 0; while (i < stops.length - 2 && row > stops[i + 1][0]) i++; return stops[i][1].clone().lerp(stops[i + 1][1], smooth(seg(row, stops[i][0], stops[i + 1][0]))); };
+  const g = new Poly(), r = rng(3), nx = 9, ny = 14, Z = -1700, P = [];
+  for (let j = 0; j <= ny; j++) { P.push([]); for (let i = 0; i <= nx; i++) P[j].push([lerp(-120, 840, (i + (j % 2 ? 0.5 : 0) - 0.25) / nx) + (r() - 0.5) * 46, lerp(-60, 1340, j / ny) + (r() - 0.5) * 44]); }
+  const f = (a, b, c) => { const k = tone((a[1] + b[1] + c[1]) / 3).multiplyScalar(0.93 + r() * 0.14); g.tri(at(a[0], a[1], Z), at(b[0], b[1], Z), at(c[0], c[1], Z), un(k)); };
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const [a, b, c, d] = [P[j][i], P[j][i + 1], P[j + 1][i + 1], P[j + 1][i]]; if (j % 2) { f(a, c, b); f(a, d, c); } else { f(a, d, b); f(b, d, c); } }
+  mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, fog: false, side: THREE.DoubleSide }), scene, false, false);
+  const st = new Poly(); for (let i = 0; i < 26; i++) { const p = at(20 + r() * 690, 150 + r() * 420, -1500), s = 1.6 + r() * 2.4; if (p.x < -10 && p.y > -100 && p.y < 240) continue; const k = un('#cbb8ff', 0.5 + r() * 0.7); turned(st, [[0.01, -s * 1.5], [s, 0], [0.01, s * 1.5]], 4, { col: k, at: p }); }
+  mesh(st, new THREE.MeshBasicMaterial({ vertexColors: true, fog: false }), scene, false, false);
+}
+const MOON = at(580, 606, -1150);
+const moon = (() => {
+  const s = stone(1, 0.13, 5), g = new Poly(), r = rng(9), v = (i) => V(s.p[i * 3], s.p[i * 3 + 1], s.p[i * 3 + 2]);
+  for (let i = 0; i < s.p.length / 3; i += 3) { const a = v(i), b = v(i + 1), c = v(i + 2), n = b.clone().sub(a).cross(c.clone().sub(a)).normalize(), l = clamp(0.5 + 0.5 * n.dot(V(-0.55, 0.55, 0.62).normalize())); g.tri(a, b, c, un(C('#4a2fb4').lerp(C('#d9c9ff'), Math.pow(l, 2.2)).multiplyScalar(r() < 0.2 ? 0.72 : 0.9 + r() * 0.1), 0.86)); }
+  const m = mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, fog: false }), scene, false, false); m.position.copy(MOON); m.scale.setScalar(72 * (DIST + 1150) / DIST);
+  const halo = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, vertexShader: 'varying vec2 u; void main(){ u = uv*2.-1.; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }', fragmentShader: 'varying vec2 u; void main(){ float d = length(u); gl_FragColor = vec4(vec3(.5,.28,1.)*.5*pow(max(0.,1.-d),2.4),1.); }' }));
+  halo.position.copy(MOON).add(V(0, 0, -160)); halo.scale.setScalar(440); scene.add(halo); return m;
+})();
+{
+  const r = rng(17), win = new Poly();
+  const block = (g, px, top, w, z, col, n = 4) => { const a = at(px, top, z), s = (DIST - z) / DIST, R = w * s * 0.71, b = -900; turned(g, [[R, b], [R, a.y]], n, { a0: Math.PI / n + (r() - 0.5) * 0.5, col, r, amt: 0.12, at: V(a.x, 0, z) }); return { a, s, w }; };
+  const lamps = (b, rows, cols, c) => { for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) if (r() < 0.45) { const x = b.a.x + ((j + 0.5) / cols - 0.5) * b.w * b.s * 0.62, y = b.a.y - (26 + i * 30) * b.s, q = 3.4 * b.s; win.quad(V(x - q, y - q * 1.5, b.a.z + b.w * b.s * 0.75), V(x + q, y - q * 1.5, b.a.z + b.w * b.s * 0.75), V(x + q, y + q * 1.5, b.a.z + b.w * b.s * 0.75), V(x - q, y + q * 1.5, b.a.z + b.w * b.s * 0.75), un(c, 0.75)); } };
+  const far = new Poly(), near = new Poly(), cf = C('#5a2c9c'), cn = C('#34186e');
+  for (const [x, y, w] of [[40, 830, 70], [104, 866, 60], [170, 812, 56], [232, 872, 70], [300, 896, 60], [372, 904, 70], [446, 884, 60], [506, 840, 56], [628, 828, 66], [700, 858, 70]]) block(far, x, y, w, -1000, cf);
+  turned(far, [[62, 0], [70, 26], [58, 62], [30, 88], [4, 104], [2, 130]], 8, { half: true, col: cf, r, amt: 0.12, at: at(568, 846, -1000) }); block(far, 568, 846, 84, -1000, cf, 8);
+  lamps(block(near, 22, 850, 84, -560, cn), 5, 3, CYAN); lamps(block(near, 196, 902, 92, -560, cn), 4, 4, PINK); lamps(block(near, 520, 910, 84, -560, cn), 3, 3, CYAN); lamps(block(near, 690, 876, 96, -560, cn), 5, 4, PINK);
+  block(near, 300, 958, 100, -560, cn); block(near, 410, 964, 110, -560, cn); block(near, 606, 944, 88, -560, cn);
+  const tank = at(214, 902, -560); turned(near, [[17, 8], [26, 14], [26, 48], [12, 60]], 8, { col: cn, r, amt: 0.15, at: tank });
+  mesh(far, solid({ roughness: 0.9, envMapIntensity: 0.5 }), scene, false, false); mesh(near, solid({ roughness: 0.85, envMapIntensity: 0.55 }), scene, false, false);
+  mesh(win, new THREE.MeshBasicMaterial({ vertexColors: true, fog: false }), scene, false, false);
+}
+// Two slow banks of fog, one over the street and one thin one behind the counter.
+const fogs = [[-420, 900, 190, '#d04bd0', 0.34, 1], [-110, 975, 110, '#7a5cff', 0.26, 7]].map(([z, row, half, c, g, sd]) => {
+  const a = at(-60, row - half, z), b = at(780, row + half, z), m = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { t: { value: 0 }, c: { value: C(c).multiplyScalar(g) }, s: { value: sd } }, vertexShader: 'varying vec2 u; void main(){ u = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+    fragmentShader: 'uniform float t,s; uniform vec3 c; varying vec2 u; float h(vec2 p){ return fract(sin(dot(p,vec2(12.98,78.23))+s)*43758.5); } float n(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); } void main(){ vec2 p = u*vec2(3.2,2.2)+vec2(t*.16,s); float q = n(p)*.6+n(p*2.1+4.)*.4; float b = smoothstep(0.,.45,u.y)*(1.-smoothstep(.45,1.,u.y)); gl_FragColor = vec4(c*b*smoothstep(.1,.9,q),1.); }' });
+  const o = new THREE.Mesh(new THREE.PlaneGeometry(b.x - a.x, a.y - b.y), m); o.position.set((a.x + b.x) / 2, (a.y + b.y) / 2, z); o.renderOrder = 1; scene.add(o); return m;
+});
+
+// ---------- stall, awning, posts ----------
+const pinkTube = neon(PINK, 1), cyanTube = neon(CYAN, 0.85);
+{
+  const Z = -190, s = DIST / (DIST - Z), w = 80 / s, g = new Poly(), r = rng(23), y = (row) => at(0, row, Z).y, edge = [];
+  const cols = [C('#e0389c'), C('#4a2bb0')];
+  for (let i = -6; i <= 6; i++) {
+    const x = i * w, col = cols[Math.abs(i) % 2], a = V(x - w / 2, y(84), Z), b = V(x + w / 2, y(84), Z), up = y(-60), za = Z - 150, m = V(x + (r() - 0.5) * 30, y(30), Z - 62);
+    for (const [p, q] of [[a, b], [b, V(b.x, up, za)], [V(b.x, up, za), V(a.x, up, za)], [V(a.x, up, za), a]]) g.tri(p, q, m, shade(col, r, 0.14));
+    const arc = Array.from({ length: 6 }, (_, k) => { const u = Math.PI * (1 + k / 5); return V(x + Math.cos(u) * w / 2, y(90) + Math.sin(u) * 42, Z + 4); });
+    const c = V(x, y(96), Z + 12); g.tri(a, arc[0], c, shade(col, r, 0.1)); for (let k = 0; k < 5; k++) g.tri(arc[k], arc[k + 1], c, shade(col, r, 0.16)); g.tri(arc[5], b, c, shade(col, r, 0.1)); g.tri(b, a, c, shade(col, r, 0.1));
+    edge.push(...arc.slice(i > -6 ? 1 : 0).map((p) => p.clone().add(V(0, -1, 9))));
+  }
+  mesh(g, solid({ side: THREE.DoubleSide, envMapIntensity: 0.8, roughness: 0.7 }), scene, false, false);
+  mesh(pipe(new Poly(), edge, 3.1, 6), pinkTube, scene, false, false);
+  mesh(pipe(new Poly(), [V(-620, y(78), Z + 10), V(620, y(78), Z + 10)], 2.2, 6), cyanTube, scene, false, false);
+  // Posts with a tube each. These are where the pink and the cyan come from.
+  const posts = new Poly(), clips = new Poly();
+  for (const d of [-1, 1]) {
+    const p = at(360 + d * 345, 640, -160); turned(posts, [[15, -760], [15, 560]], 6, { col: C('#3a2188'), r, amt: 0.14, at: V(p.x, 0, p.z) });
+    mesh(pipe(new Poly(), [V(p.x - d * 3, y(170), p.z + 22), V(p.x - d * 3, y(985), p.z + 22)], 2.8, 6), d < 0 ? neon(PINK, 0.8) : neon(CYAN, 0.75), scene, false, false);
+    for (const q of [200, 560, 950]) turned(clips, [[8, -5], [8, 5]], 6, { col: C('#1a1038'), at: V(p.x - d * 3, y(q), p.z + 20) });
+  }
+  mesh(posts, solid(), scene, false); mesh(clips, solid(), scene, false);
+}
+
+// ---------- counter ----------
+const COUNT = new THREE.Group(); scene.add(COUNT);
+const reflRT = new THREE.WebGLRenderTarget(RW / 2, RH / 2, { type: THREE.HalfFloatType });
+const wetU = { m: { value: reflRT.texture }, pv: { value: new THREE.Matrix4() } };
+{
+  const r = rng(31), g = new Poly(), wet = new Poly(), tilt = [], rows = [BACK, -10, 62, 136, 206, FRONT], wood = C('#351a5e');
+  rows.slice(0, -1).forEach((z0, i) => {
+    const z1 = rows[i + 1], base = shade(wood, r, 0.14); let x = -560 - r() * 60;
+    while (x < 560) {
+      const w = 70 + r() * 90, sk = (r() - 0.5) * 50, sk2 = (r() - 0.5) * 50, a = V(x, 0, z1 - 1.5), b = V(x + w, 0, z1 - 1.5), c = V(x + w + sk, 0, z0 + 1.5), d = V(x + (tilt.sk || 0), 0, z0 + 1.5); tilt.sk = sk;
+      for (const f of [[a, b, c], [a, c, d]]) { const k = shade(base, r, 0.1); for (const v of f) v.y = COUNTER; g.tri(...f, k); const q = 0.45 + r() * 0.55; wet.tri(...f.map((v) => v.clone().add(V(0, 0.5, 0))), new THREE.Color(r(), r(), q)); }
+      x += w;
+    }
+  });
+  g.quad(V(-620, COUNTER - 2, FRONT), V(620, COUNTER - 2, FRONT), V(620, COUNTER - 2, BACK), V(-620, COUNTER - 2, BACK), C('#12082c'));
+  mesh(g, solid({ roughness: 0.42, envMapIntensity: 0.35 }), COUNT, false);
+  // Wet skin, a mirror broken up by the facets of the wood.
+  const skin = mesh(wet, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: wetU,
+    vertexShader: 'uniform mat4 pv; attribute vec3 color; varying vec4 q; varying vec3 k; varying vec3 w; void main(){ k = color; vec4 p = modelMatrix*vec4(position,1.); w = p.xyz; q = pv*p; gl_Position = projectionMatrix*viewMatrix*p; }',
+    fragmentShader: 'uniform sampler2D m; varying vec4 q; varying vec3 k; varying vec3 w; void main(){ vec2 u = q.xy/q.w*.5+.5; float far = smoothstep(-84.,270.,w.z); u += (k.xy-.5)*vec2(.012,.016)*(.25+far); vec3 c = vec3(0.); float n = 0.; for(int i=-4;i<=4;i++) for(int j=-10;j<=10;j++){ float a = exp(-float(i*i)*.12-float(j*j)*.02); c += min(texture2D(m, u+vec2(float(i)*.0016,float(j)*.0018)*(.35+1.5*far)).rgb, vec3(3.))*a; n += a; } gl_FragColor = vec4(c/n*k.z*mix(.95,.6,far),1.); }' }), COUNT, false, false); skin.renderOrder = 2;
+  // Lip and front boards
+  const lip = new Poly(), y0 = COUNTER - 1, y1 = COUNTER - 22; let x = -620;
+  while (x < 620) { const w = 60 + r() * 80, k = shade(C('#5c2f98'), r, 0.14); lip.quad(V(x, y0 - 5, FRONT + 5), V(x + w, y0 - 5, FRONT + 5), V(x + w, y0, FRONT), V(x, y0, FRONT), k, k); lip.quad(V(x, y1, FRONT + 5), V(x + w, y1, FRONT + 5), V(x + w, y0 - 5, FRONT + 5), V(x, y0 - 5, FRONT + 5), shade(k, r, 0.12), shade(k, r, 0.12), r() < 0.5); x += w; }
+  mesh(lip, solid({ roughness: 0.4, envMapIntensity: 0.9 }), COUNT, false);
+  const fr = new Poly(); for (let i = -7; i < 7; i++) { const a = i * 78, b = a + 75, z = FRONT - 14, m = V(a + 38 + (r() - 0.5) * 30, COUNTER - 100 + (r() - 0.5) * 60, z + 5), k = shade(C('#3d2080'), r, 0.14), q = [V(a, y1 - 190, z), V(b, y1 - 190, z), V(b, y1, z), V(a, y1, z)]; for (let j = 0; j < 4; j++) fr.tri(q[j], q[(j + 1) % 4], m, shade(k, r, 0.13)); }
+  fr.quad(V(-620, y1 - 190, FRONT - 17), V(620, y1 - 190, FRONT - 17), V(620, y1, FRONT - 17), V(-620, y1, FRONT - 17), C('#0c0620'));
+  mesh(fr, solid({ envMapIntensity: 0.5 }), COUNT, false);
+}
+// Sign
+{
+  const z = FRONT + 8, o = at(360, 1212, z), s = DIST / (DIST - z), hw = 136 / s, hh = 46 / s, c = 17 / s, g = new Poly();
+  const oct = (w, h, k, zz) => [V(-w + k, -h, zz), V(w - k, -h, zz), V(w, -h + k, zz), V(w, h - k, zz), V(w - k, h, zz), V(-w + k, h, zz), V(-w, h - k, zz), V(-w, -h + k, zz)];
+  const a = oct(hw + 9, hh + 9, c + 4, 0), b = oct(hw + 4, hh + 4, c + 2, 7), k = C('#1a0d40'), r = rng(41), mid = V(0, 0, 7);
+  for (let i = 0; i < 8; i++) { const j = (i + 1) % 8; g.quad(a[i], a[j], b[j], b[i], C('#5a34b0')); g.tri(b[i], b[j], mid, shade(k, r, 0.25)); }
+  const sign = new THREE.Group(); sign.position.copy(o); COUNT.add(sign); mesh(g, solid({ roughness: 0.45 }), sign, false);
+  mesh(pipe(new Poly(), bend(oct(hw - 2, hh - 2, c, 13), 4, true), 1.9, 6, { cap: false }), neon(CYAN, 0.8), sign, false, false);
+  const L = 54 / s, tube = neon(PINK, 1.05), strokes = [[0, [[0.62, 0.8], [0.43, 1], [0.19, 1], [0, 0.8], [0, 0.2], [0.19, 0], [0.43, 0], [0.62, 0.2]]], [1.02, [[0, 0], [0, 1]]], [1.02, [[0.6, 0], [0.6, 1]]], [1.02, [[0.04, 0.5], [0.56, 0.5]]], [1.98, [[0, 0], [0.36, 1], [0.72, 0]]], [1.98, [[0.17, 0.34], [0.55, 0.34]]], [3.1, [[0, 0], [0, 1]]]];
+  const lt = new Poly(); for (const [x, p] of strokes) pipe(lt, bend(p.map(([u, v]) => V((x + u - 1.55) * L * 1.06, (v - 0.5) * L, 15)), 3.4), 3.1, 7); mesh(lt, tube, sign, false, false);
+  const pegs = new Poly(); for (const d of [-1, 1]) turned(pegs, [[3, 0], [3, 34]], 5, { col: C('#12092c'), at: V(d * hw * 0.7, hh + 5, 2) }); mesh(pegs, solid(), sign, false);
+}
+
+// ---------- glass skin, for the tumbler and the jar ----------
+const glassMat = (gain, body) => new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  uniforms: { g: { value: gain }, b: { value: C(body) }, w: { value: 0 }, s: { value: -1e4 } }, vertexShader: 'varying vec3 n; varying vec3 p; attribute vec3 color; varying vec3 k; void main(){ n = normalize(mat3(modelMatrix)*normal); k = color; vec4 q = modelMatrix*vec4(position,1.); p = q.xyz; gl_Position = projectionMatrix*viewMatrix*q; }',
+  fragmentShader: 'uniform float g,w,s; uniform vec3 b; varying vec3 n; varying vec3 p; varying vec3 k; void main(){ vec3 N = normalize(n), v = normalize(cameraPosition-p); if(dot(N,v)<0.) N = -N; vec3 r = reflect(-v,N); float f = pow(1.-max(dot(N,v),0.),3.); float pk = smoothstep(.1,.95,dot(r,normalize(vec3(-.9,.12,.4)))), cy = smoothstep(.1,.95,dot(r,normalize(vec3(.9,.1,.42)))), up = smoothstep(.6,1.,dot(r,normalize(vec3(-.2,.75,.6)))); vec3 c = vec3(1.,.22,.62)*pk*.75 + vec3(.14,.82,1.)*cy*.7 + vec3(.85,.78,1.)*(up*.5+f*.55); float in_ = step(p.y, s); gl_FragColor = vec4((c*g + b*.12)*k*mix(1.,.3,in_) + vec3(1.,.42,.08)*w*f*.3, mix(.07+.22*f, .03, in_)); }' });
+const edgeGlow = (gain) => new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { g: { value: gain }, w: { value: 0 }, s: { value: -1e4 } }, vertexShader: 'varying vec3 p; varying float h; attribute vec3 color; varying vec3 k; void main(){ k = color; vec4 q = modelMatrix*vec4(position,1.); p = position; h = q.y; gl_Position = projectionMatrix*viewMatrix*q; }',
+  fragmentShader: 'uniform float g,w,s; varying vec3 p; varying float h; varying vec3 k; void main(){ float e = clamp(p.x/75.,-1.,1.); vec3 c = mix(vec3(1.,.62,.86), vec3(.62,.95,1.), e*.5+.5); c = mix(c, e<0. ? vec3(1.,.3,.7) : vec3(.25,.9,1.), abs(e)*.5); if(h<s && k.x<.99) c = mix(c, vec3(1.,.6,.2), .75*(1.-abs(e)*.6)); gl_FragColor = vec4(c*g*k,1.); }' });
+
+// ---------- tumbler ----------
+const glassR = (y) => lerp(GLASS.r0, GLASS.r1, clamp(y / GLASS.h));
+const glass = new THREE.Group(); glass.position.set(0, COUNTER, 0); scene.add(glass);
+const tumblerMat = glassMat(0.3, '#2a1c80'), tumblerBack = glassMat(0.4, '#5a48c8'), ribMat = edgeGlow(0.8), rimMat = edgeGlow(1.6);
+const tri3 = (a, b) => [a, a.clone().lerp(b, 0.5), b];
+{
+  const n = GLASS.n, va = (j) => (j + 0.5) * TAU / n, P = (j, y, d = 0) => V(Math.sin(va(j)) * (glassR(y) + d), y, Math.cos(va(j)) * (glassR(y) + d)), BAND = 152, skinF = new Poly(), skinB = new Poly(), ribsF = new Poly(), ribsB = new Poly(), rim = new Poly();
+  for (let j = 0; j < n; j++) {
+    const front = Math.cos(va(j) + Math.PI / n) > -0.1, g = front ? skinF : skinB, k = new THREE.Color().setScalar(0.85 + hash(j + 60) * 0.3), k2 = new THREE.Color().setScalar(0.7 + hash(j + 90) * 0.3);
+    // Each flute is a panel set a little into the wall, with a bevel all round it.
+    const a = P(j, 3), b = P(j + 1, 3), c = P(j + 1, BAND), d = P(j, BAND), m = a.clone().add(b).add(c).add(d).multiplyScalar(0.25), ins = [a, b, c, d].map((p, i) => { const q = p.clone().lerp(m, 0.2); q.y = i < 2 ? 15 : BAND - 11; const l = 0.97; q.x *= l; q.z *= l; return q; });
+    g.quad(...ins, k); [[a, b, 0, 1], [b, c, 1, 2], [c, d, 2, 3], [d, a, 3, 0]].forEach(([p, q, x, y]) => g.quad(p, q, ins[y], ins[x], k2));
+    g.quad(d, c, P(j + 1, GLASS.h), P(j, GLASS.h), k);
+    const f = Math.cos(va(j)) > -0.15, R = f ? ribsF : ribsB; pipe(R, tri3(P(j, 2, 0.4), P(j, BAND, 0.4)), 1.25, 4, { col: new THREE.Color().setScalar(f ? 0.95 : 0.35) });
+    pipe(R, tri3(P(j, BAND, 0.4), P(j, GLASS.h, 0.4)), 0.7, 4, { col: new THREE.Color().setScalar(f ? 0.5 : 0.2) });
+    pipe(R, tri3(P(j, BAND, 0.4), P(j + 1, BAND, 0.4)), 1, 4, { col: new THREE.Color().setScalar(front ? 0.7 : 0.25) });
+    pipe(rim, tri3(P(j, GLASS.h), P(j + 1, GLASS.h)), 2.1, 5, { col: new THREE.Color().setScalar(front ? 1 : 0.62) }); pipe(rim, tri3(P(j, 2.5), P(j + 1, 2.5)), 2, 5, { col: new THREE.Color().setScalar(front ? 0.85 : 0.2) });
+  }
+  const foot = new Poly(); turned(foot, [[GLASS.r0 - 2, 1.5], [GLASS.r0 - 7, GLASS.floor - 1]], n, { col: WHITE });
+  const q = (g, m, o) => { const e = mesh(g, m, glass, false, false); e.renderOrder = o; return e; };
+  q(skinB, tumblerBack, 3); q(ribsB, ribMat, 3); q(foot, glassMat(0.75, '#a58cff'), 4); q(skinF, tumblerMat, 8); q(ribsF, ribMat, 9); q(rim, rimMat, 9);
+}
+
+// ---------- jar ----------
+{
+  const g = new THREE.Group(); g.position.set(-236, COUNTER, -6); g.rotation.y = 0.12; scene.add(g);
+  const bis = new Poly(), r = rng(53), rows = [10, 23, 36, 49, 62, 75, 88];
+  rows.forEach((y, i) => { const k = i === rows.length - 1 ? 2 : 4; for (let j = 0; j < k; j++) { const a = j / k * TAU + i * 0.7 + r() * 0.4, d = 24 + r() * 4, o = V(Math.sin(a) * d, y + r() * 3, Math.cos(a) * d), c = shade(C('#b04ab0'), r, 0.2), tx = (r() - 0.5) * 0.35, tz = (r() - 0.5) * 0.35, q = new Poly(); turned(q, [[17, -5], [20, -1], [20, 2], [16, 6]], 8, { col: c, r, amt: 0.12, a0: r() }); const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(tx, 0, tz)).setPosition(o); for (let v = 0; v < q.p.length; v += 3) { const p = V(q.p[v], q.p[v + 1], q.p[v + 2]).applyMatrix4(m); bis.p.push(p.x, p.y, p.z); } bis.c.push(...q.c); } });
+  mesh(bis, solid({ roughness: 0.7, envMapIntensity: 0.55 }), g);
+  const prof = [[50, 1], [55, 10], [55, 104], [50, 118], [40, 126], [40, 133]], sk = mesh(turned(new Poly(), prof, 10, { col: WHITE, cap1: false }), glassMat(0.34, '#4a38b0'), g, false, false); sk.renderOrder = 5;
+  const e = new Poly(); for (let j = 0; j < 10; j++) { const a = (j + 0.5) * TAU / 10, f = Math.cos(a) > -0.1 ? 0.42 : 0.12; pipe(e, prof.slice(0, 5).map(([R, y]) => V(Math.sin(a) * R, y, Math.cos(a) * R)), 0.8, 4, { col: new THREE.Color().setScalar(f) }); } const em = mesh(e, edgeGlow(0.7), g, false, false); em.renderOrder = 6;
+  const lid = new Poly(); turned(lid, [[46, 128], [48, 132], [48, 146], [42, 153], [12, 157]], 10, { col: C('#7c3fe0'), r, amt: 0.1 }); turned(lid, [[6, 156], [11, 163], [8, 171], [2, 174]], 8, { half: true, col: C('#ff5cb4'), r, amt: 0.1 }); mesh(lid, solid({ roughness: 0.35, metalness: 0.3, envMapIntensity: 0.9 }), g);
+}
+// ---------- clay cups on the right ----------
+{
+  const g = new Poly(), r = rng(61), cup = (x, y, z, a) => { turned(g, [[21, 0], [25, 8], [29, 44], [33, 54], [31, 60]], 9, { col: C('#7d4fd8'), r, amt: 0.1, at: V(x, y, z), a0: a, cap1: false }); turned(g, [[31, 60], [23, 22]], 9, { col: C('#5a36b8'), r, amt: 0.1, at: V(x, y, z), a0: a, cap0: false, cap1: false }); turned(g, [[26, 40], [25, 40.5]], 9, { col: C('#1d0f48'), at: V(x, y, z), a0: a, cap0: false, cap1: true }); };
+  cup(196, COUNTER, -18, 0.2); cup(264, COUNTER, -10, 0.5); cup(230, COUNTER + 60, -14, 0.1); mesh(g, solid({ roughness: 0.6, envMapIntensity: 0.8 }));
+}
+// Soft dark under each thing that stands on the counter.
+{
+  const g = new Poly(), K = new THREE.Color(0.75, 0.75, 0.75), O = new THREE.Color(0, 0, 0), y = COUNTER + 0.8;
+  for (const [x, z, a] of [[-236, -6, 52], [196, -18, 24], [264, -10, 24], [0, 0, 58]]) for (let j = 0; j < 12; j++) { const p = (q, R) => V(x + Math.sin(q / 12 * TAU) * R, y, z + Math.cos(q / 12 * TAU) * R), A = p(j, a), B = p(j + 1, a), E = p(j + 1, a * 1.45), F = p(j, a * 1.45); g.p.push(...[V(x, y, z), A, B, A, F, E, A, E, B].flatMap((v) => [v.x, v.y, v.z])); for (const c of [K, K, K, K, O, O, K, O, K]) g.c.push(c.r, c.g, c.b); }
+  const o = mesh(g, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, vertexShader: 'attribute vec3 color; varying float a; void main(){ a = color.r; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }', fragmentShader: 'varying float a; void main(){ gl_FragColor = vec4(.01,0.,.04,a*.6); }' }), COUNT, false, false); o.renderOrder = 1;
+}
+
+// ---------- bulb ----------
+const bulb = new THREE.Group(); bulb.position.copy(at(130, 60, -70)); scene.add(bulb);
+{
+  const len = bulb.position.y - at(130, 330, -70).y, g = new Poly(), k = C('#1c1140'); pipe(g, [V(0, 0), V(0, -len + 34)], 1.7, 5, { col: k }); turned(g, [[12, -len + 18], [13, -len + 32], [8, -len + 42], [4, -len + 48]], 8, { col: C('#4a2fa0') });
+  mesh(g, solid({ roughness: 0.4 }), bulb, false);
+  const b = new Poly(), r = rng(71); turned(b, [[4, -len - 34], [17, -len - 26], [24, -len - 8], [19, -len + 8], [11, -len + 19]], 8, { half: true, col: un('#d9ccff', 0.95), r, amt: 0.28 }); mesh(b, new THREE.MeshBasicMaterial({ vertexColors: true, fog: false }), bulb, false, false);
+}
+
+// ---------- kettle. Its origin is the spout tip, so every turn pins the tip to the stream ----------
+const kettle = new THREE.Group(); scene.add(kettle);
+const spoutFill = (() => {
+  const BX = 206, BY = -40, r = rng(83), alu = C('#d4d6ee'), g = new Poly(), o = V(BX, BY, 0);
+  turned(g, [[82, -92], [112, -80], [128, -42], [124, 4], [100, 42], [72, 60]], 12, { half: true, col: alu, r, amt: 0.07, at: o, a0: 0, cap1: false });
+  turned(g, [[78, 57], [79, 64], [72, 68]], 12, { col: C('#b9bbe0'), at: o, a0: 0, cap0: false });
+  turned(g, [[70, 67], [62, 78], [34, 92], [12, 97]], 12, { half: true, col: alu, r, amt: 0.07, at: o, a0: 0, cap0: false });
+  // Spout, a swan neck that ends level
+  const curve = new THREE.CatmullRomCurve3([V(134, -74), V(94, -78), V(62, -56), V(44, -24), V(25, -4), V(0, 0)], false, 'catmullrom', 0.6), pts = curve.getSpacedPoints(6);
+  pipe(g, pts, (k) => lerp(33, 12.5, Math.pow(k, 0.7)), 7, { half: true, col: alu, r, amt: 0.06, cap: false });
+  pipe(g, [pts[6].clone().add(V(4, -0.6)), pts[6].clone().add(V(-1.5, 0.2))], 14.2, 8, { col: C('#eceaff'), cap: false });
+  mesh(g, new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.72, roughness: 0.3, envMapIntensity: 1.25, side: THREE.DoubleSide }), kettle);
+  const dk = new Poly(), ink = C('#0d0820'); turned(dk, [[7, 95], [9, 101], [17, 110], [15, 121], [6, 127]], 8, { half: true, col: ink, at: o });
+  const hp = Array.from({ length: 13 }, (_, i) => { const a = Math.PI * (1.04 - 1.08 * i / 12); return V(BX + Math.cos(a) * 98, BY + 58 + Math.sin(a) * (a > 0 && a < Math.PI ? 112 : 60)); });
+  pipe(dk, hp, (k) => 6.5 + 5.5 * smooth(seg(k, 0.24, 0.32)) * (1 - smooth(seg(k, 0.68, 0.76))), 7, { col: ink });
+  mesh(dk, new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.1, roughness: 0.28, envMapIntensity: 1.1 }), kettle);
+  const ears = new Poly(); for (const d of [-1, 1]) { for (const z of [-9, 9]) pipe(ears, [V(BX + d * 86, BY + 34, z), V(BX + d * 99, BY + 66, z)], 5, 5, { col: C('#a9abd8') }); pipe(ears, [V(BX + d * 98, BY + 60, -14), V(BX + d * 98, BY + 60, 14)], 6, 6, { col: C('#f4f0ff') }); }
+  mesh(ears, new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.7, roughness: 0.3, envMapIntensity: 1.2 }), kettle);
+  const hole = new Poly(); pipe(hole, [V(5, -0.8), V(1.5, -0.2)], 12.4, 8, { col: WHITE }); mesh(hole, new THREE.MeshBasicMaterial({ color: un('#150a30') }), kettle, false, false);
+  const fill = new Poly(); pipe(fill, [V(4, -3), V(0.6, -2.4)], 9, 7, { col: WHITE }); return mesh(fill, chaiMat('#b5561c', '#d97f34', '#f5b36c'), kettle, false, false);
+})();
+
+// ---------- chai ----------
+const STREAM = chaiMat('#8f3608', '#dc7622', '#ffc681', 1.1), LIQ = chaiMat('#7c2a02', '#c9600c', '#f5a03c', 1.04), FROTH = chaiMat('#b85f1e', '#e8984a', '#ffd095', 0.95);
+const stream = mesh(new THREE.BufferGeometry(), STREAM, scene, false, false), liquid = mesh(new THREE.BufferGeometry(), LIQ, scene, false, false), top = mesh(new THREE.BufferGeometry(), FROTH, scene, false, false);
+for (const m of [stream, liquid, top]) { m.frustumCulled = false; m.renderOrder = 5; }
+const show = (m, g) => { m.geometry.dispose(); m.geometry = g.geo(); m.visible = true; };
+const pebble = [1, 2, 3, 4].map((s) => stone(0, 0.22, s * 11).geo());
+const froth = Array.from({ length: 24 }, (_, i) => { const m = mesh(pebble[i % 4], FROTH, scene, false, false), r = rng(200 + i), o = i < 15; m.renderOrder = 6; return { m, a: (o ? i / 15 : (i - 15) / 9) * TAU + r() * 0.3, d: o ? 0.86 : 0.35 + r() * 0.25, s: (o ? 7.5 : 5) + r() * 4, ph: r() * 6 }; });
+const bits = Array.from({ length: 16 }, (_, i) => { const m = mesh(pebble[i % 4], STREAM, scene, false, false); m.renderOrder = 6; return m; });
+const beads = Array.from({ length: 4 }, (_, i) => { const m = mesh(pebble[i], STREAM, scene, false, false); m.renderOrder = 6; return m; });
+const drop = mesh(turned(new Poly(), [[0.5, -10], [6, -7], [8.4, 0], [5, 8], [0.5, 20]], 6, { half: true }), STREAM, scene, false, false); drop.renderOrder = 6;
+// Light thrown on the wood through the flutes.
+const rays = (() => {
+  const g = new Poly(), r = rng(91), y = COUNTER + 1.2, O = new THREE.Color(0, 0, 0);
+  for (let j = 0; j < 20; j++) { const a = (j + 0.1) / 20 * TAU, b = (j + 0.95) / 20 * TAU, L = j % 2 ? 1 : 0.62, R = 120 + r() * 70 + (j % 2) * 30, p = (q, d) => V(Math.sin(q) * d, y, Math.cos(q) * d), k = C('#ff8a2a').multiplyScalar(L * (0.75 + r() * 0.4)); g.p.push(...[p(a, 52), p(a - 0.03, R), p(b + 0.03, R), p(a, 52), p(b + 0.03, R), p(b, 52)].flatMap((v) => [v.x, v.y, v.z])); for (const c of [k, O, O, k, O, k]) g.c.push(c.r, c.g, c.b); }
+  const m = mesh(g, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { g: { value: 0 } }, vertexShader: 'attribute vec3 color; varying vec3 c; void main(){ c = color; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.); }', fragmentShader: 'uniform float g; varying vec3 c; void main(){ gl_FragColor = vec4(c*g,1.); }' }), COUNT, false, false); m.renderOrder = 2; return m;
+})();
+
+// ---------- steam ----------
+const steamMat = () => new THREE.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: { a: { value: 0 }, h: { value: 0 } }, vertexShader: 'varying vec3 n; varying vec3 v; void main(){ n = normalize(mat3(modelMatrix)*normal); vec4 q = modelMatrix*vec4(position,1.); v = cameraPosition-q.xyz; gl_Position = projectionMatrix*viewMatrix*q; }',
+  fragmentShader: 'uniform float a,h; varying vec3 n; varying vec3 v; void main(){ vec3 N = normalize(n); float f = 1.-max(dot(N,normalize(v)),0.), u = max(N.y,0.); vec3 c = vec3(.3,.2,.72) + vec3(1.,.16,.6)*pow(max(-N.x,0.),1.2)*1.5 + vec3(.06,.8,1.)*pow(max(N.x,0.),1.2)*1.25 + vec3(.75,.68,1.)*u*u*.8 + vec3(1.,.5,.2)*max(-N.y,0.)*h; gl_FragColor = vec4(c, a*(.2+.5*f)); }' });
+const PUFF = [1, 2, 3].map((s) => stone(0, 0.2, s * 37).geo());
+const puffs = Array.from({ length: 22 }, (_, i) => { const main = i < 14, j = main ? i : i - 14, r = rng(300 + i), m = new THREE.Mesh(PUFF[i % 3], steamMat()); m.renderOrder = 12 + i * 0.01; scene.add(m); return { m, main, born: main ? 2.28 + j * 0.122 : 2.42 + j * 0.19, s: 0.72 + r() * 0.6, ax: V(r() - 0.5, r() - 0.5, r() - 0.5).normalize(), w: 0.7 + r() * 0.9, j: (j % 2 ? 1 : -1) * (8 + r() * 12), ph: r() * 6 }; });
+
+// ---------- lights ----------
+scene.add(new THREE.HemisphereLight('#8a6cff', '#5a1c86', 1.1));
+const spot = (col, I, x, y, z) => { const l = new THREE.SpotLight(col, I, 0, 0.42, 0.6, 0); l.position.set(x, y, z); l.target.position.set(0, -180, -20); l.castShadow = true; l.shadow.mapSize.set(2048, 2048); l.shadow.camera.near = 500; l.shadow.camera.far = 3200; l.shadow.bias = -0.0008; l.shadow.normalBias = 1.5; l.shadow.radius = 4; scene.add(l, l.target); };
+spot(PINK, 3.6, -1250, 620, 760); spot(CYAN, 2.9, 1250, 560, 700);
+const key = new THREE.DirectionalLight('#cbbcff', 0.75); key.position.set(-200, 900, 900); scene.add(key);
+const lamp = (c, x, y, z) => { const l = new THREE.PointLight(c, 0, 0, 2); l.position.set(x, y, z); scene.add(l); return l; };
+const glow = lamp('#ff8a30', 0, COUNTER + 70, 95), glowBack = lamp('#ff8a30', 0, COUNTER + 60, -100), pour = lamp('#ff9238', -30, 0, 70), signLamp = lamp(PINK, 0, COUNTER - 100, FRONT + 110), bulbLamp = lamp('#b8a2ff', -230, 290, 30);
+
+// ---------- timing ----------
+function tipPose(t) {
+  const F = 0.235, u = clamp(t / F), idle = smooth(seg(t, 2.4, 3)), hold = smooth(seg(t, 1.35, 1.55)) * (1 - idle);
+  const y = 410 * (1 - Math.pow(u, 1.8)) - ring(t, F, 22, 25, 12) + 310 * inOut(seg(t, 0.7, 1.4)) + ring(t, 1.36, 5, 13, 6) + hold * 2.4 * Math.sin((t - 1.4) * 7) + idle * 6 * Math.sin((t - 2.4) * 2.1);
+  const x = 250 * (1 - smooth(u)) + idle * 3 * Math.sin((t - 2.4) * 1.6);
+  let r = -0.3 * (1 - u) + ring(t, F, 0.1, 21, 11) * (1 - smooth(seg(t, 0.35, 0.5)));
+  r += 28 * DEG * smooth(seg(t, 0.35, 0.55)) + ring(t, 0.54, 0.04, 24, 9) + 0.04 * Math.sin(Math.PI * seg(t, 0.7, 1.4)) - 28 * DEG * smooth(seg(t, 2.05, 2.25)) - ring(t, 2.24, 0.075, 15, 5) + idle * 0.02 * Math.sin((t - 2.4) * 2.6);
+  return { x, y, r, yaw: 0.2 + 0.06 * Math.sin(t * 1.5 + 0.4) + ring(t, F, 0.1, 12, 5) + ring(t, 2.25, 0.07, 8, 2.5) };
+}
+const FLOOR = COUNTER + GLASS.floor, FULL_Y = COUNTER + GLASS.h * 0.85;
+const level = (t) => { const k = seg(t, 0.62, 2.1); return lerp(FLOOR, FULL_Y, k * 0.85 + 0.15 * smooth(k)); };
+const inner = (y) => glassR(y - COUNTER) - GLASS.wall;
+
+const cam = new THREE.PerspectiveCamera(2 * Math.atan(H / 2 / DIST) / DEG, W / H, 300, 5200), mir = cam.clone();
+function aim(c, x, y) { c.position.set(x, y, DIST); c.rotation.set(0, 0, 0); c.updateMatrixWorld(true); c.updateProjectionMatrix(); const e = c.projectionMatrix.elements; e[8] = -e[0] * x / DIST; e[9] = -e[5] * y / DIST; c.projectionMatrixInverse.copy(c.projectionMatrix).invert(); }
+
+// ---------- picture, bloom and film curve ----------
+const HF = { type: THREE.HalfFloatType, depthBuffer: false };
+const main = new THREE.WebGLRenderTarget(RW, RH, { type: THREE.HalfFloatType, samples: 4 });
+const mips = Array.from({ length: 6 }, (_, i) => { const d = 2 << i, a = new THREE.WebGLRenderTarget(Math.round(RW / d), Math.round(RH / d), HF), b = a.clone(); return { a, b, w: Math.round(RW / d), h: Math.round(RH / d) }; });
+const flat = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), screen = new THREE.Scene(), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)); quad.frustumCulled = false; screen.add(quad);
+const fx = (u, f) => new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, uniforms: Object.fromEntries(Object.entries(u).map(([k, v]) => [k, { value: v }])), vertexShader: 'varying vec2 u; void main(){ u = uv; gl_Position = vec4(position.xy,0.,1.); }', fragmentShader: 'varying vec2 u; ' + f });
+const down = fx({ m: null, p: new THREE.Vector2(), k: 0 }, 'uniform sampler2D m; uniform vec2 p; uniform float k; vec3 s(vec2 o){ vec3 c = min(texture2D(m,u+o*p).rgb, vec3(6.)); if(k>.5){ float l = max(c.r,max(c.g,c.b)); c *= smoothstep(.75,1.7,l); } return c; } void main(){ vec3 c = s(vec2(0.))*.25; c += (s(vec2(-1.,-1.))+s(vec2(1.,-1.))+s(vec2(-1.,1.))+s(vec2(1.,1.)))*.125; c += (s(vec2(-2.,0.))+s(vec2(2.,0.))+s(vec2(0.,-2.))+s(vec2(0.,2.)))*.0625; gl_FragColor = vec4(c,1.); }');
+const up = fx({ m: null, l: null, p: new THREE.Vector2() }, 'uniform sampler2D m,l; uniform vec2 p; void main(){ vec3 c = vec3(0.); for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++) c += texture2D(l,u+vec2(float(i),float(j))*p).rgb*(i==0?2.:1.)*(j==0?2.:1.)/16.; gl_FragColor = vec4(texture2D(m,u).rgb + c*.92,1.); }');
+const film = fx({ m: main.texture, b: mips[0].b.texture, px: new THREE.Vector2(1 / RW, 1 / RH) }, 'uniform sampler2D m,b; uniform vec2 px; float h(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); } void main(){ vec3 c = vec3(0.); for(int i=0;i<4;i++){ vec2 o = (vec2(i==0||i==2?-.5:.5, i<2?-.5:.5))*px; vec3 q = 1.-exp(-1.25*max(texture2D(m,u+o).rgb,0.)); c += q*.25; } vec3 g = 1.-exp(-texture2D(b,u).rgb*.19); c = 1.-(1.-c)*(1.-g); vec2 q = (u-.5)*vec2(.85,1.); c *= 1.-.3*smoothstep(.38,.75,length(q)); c = mix(c*12.92, 1.055*pow(max(c,0.),vec3(1./2.4))-.055, step(.0031308,c)); c = mix(c, c*c*(3.-2.*c), .2); c += (h(gl_FragCoord.xy)-.5)*.012; gl_FragColor = vec4(c,1.); }');
+const pass = (m, target) => { quad.material = m; renderer.setRenderTarget(target); renderer.render(screen, flat); };
+const under = new THREE.Plane(V(0, 1, 0), -(COUNTER + 0.2));
+function shoot() {
+  COUNT.visible = moon.visible = false; renderer.clippingPlanes = [under]; renderer.setRenderTarget(reflRT); renderer.render(scene, mir);
+  COUNT.visible = moon.visible = true; renderer.clippingPlanes = []; wetU.pv.value.multiplyMatrices(mir.projectionMatrix, mir.matrixWorldInverse);
+  renderer.setRenderTarget(main); renderer.render(scene, cam);
+  mips.forEach((q, i) => { const src = i ? mips[i - 1] : { a: main, w: RW, h: RH }; down.uniforms.m.value = src.a.texture; down.uniforms.p.value.set(1 / src.w, 1 / src.h); down.uniforms.k.value = i ? 0 : 1; pass(down, q.a); });
+  for (let i = mips.length - 2; i >= 0; i--) { const lo = mips[i + 1]; up.uniforms.m.value = mips[i].a.texture; up.uniforms.l.value = i === mips.length - 2 ? lo.a.texture : lo.b.texture; up.uniforms.p.value.set(1 / lo.w, 1 / lo.h); pass(up, mips[i].b); }
+  pass(film, null);
+}
+
+function seek(t) {
+  t = clamp(t, 0, 4);
+  const cx = 78 * Math.sin(t * Math.PI / 2 - 0.75), cy = EYE + 16 * Math.sin(t * Math.PI / 2 + 0.6);
+  aim(cam, cx, cy); aim(mir, cx, 2 * COUNTER - cy);
+  bulb.rotation.z = 0.055 * Math.sin(t * Math.PI + 0.4); bulb.rotation.y = 0.4 * Math.sin(t * Math.PI / 2);
+  moon.rotation.set(0.2, 0.3 + t * 0.06, 0.1); fogs.forEach((f) => { f.uniforms.t.value = t; });
+  tubes.forEach((m, i) => { m.uniforms.g.value = m.userData.gain * (1 + 0.035 * Math.sin(t * 37 + i * 2) * Math.sin(t * 11 + i)); });
+  const k = tipPose(t); kettle.position.set(k.x, k.y, 0); kettle.rotation.set(0, k.yaw, k.r);
+
+  // Chai in the glass
+  const hit = 2.45, surf = level(t), wet = t > 0.615, pouring = smooth(seg(t, 0.6, 0.72)) * (1 - smooth(seg(t, 2.2, 2.5))), fill = (surf - FLOOR) / (FULL_Y - FLOOR), n = GLASS.n;
+  const wave = (d, a) => pouring * 2.2 * Math.sin(d * 0.16 - t * 30 + Math.sin(a * 2) * 0.6) * (1 - d / 90) + (t > hit ? 5.5 * Math.exp(-(t - hit) * 5) * Math.sin(d * 0.17 - (t - hit) * 26) * smooth(seg((t - hit) * 330, d - 22, d)) : 0);
+  liquid.visible = top.visible = false;
+  if (wet) {
+    const g = new Poly(), f = new Poly(), P = (j, R, y) => { const a = (j + 0.5) * TAU / n; return V(Math.sin(a) * R, y, Math.cos(a) * R); }, cuts = [0, 0.36, 0.7, 1].map((q) => lerp(FLOOR, surf, q)), th = Math.min(11, (surf - FLOOR) * 0.5);
+    for (let i = 0; i < 3; i++) for (let j = 0; j < n; j++) { const q = 0.74 + 0.11 * i + (hash(j * 7 + i * 3) - 0.5) * 0.16, c = new THREE.Color(q, q * (0.96 + 0.02 * i), q); g.quad(P(j, inner(cuts[i]), cuts[i]), P(j + 1, inner(cuts[i]), cuts[i]), P(j + 1, inner(cuts[i + 1]), cuts[i + 1]), P(j, inner(cuts[i + 1]), cuts[i + 1]), c, c.clone().multiplyScalar(0.93), (i + j) % 2 === 0); }
+    show(liquid, g);
+    const R = inner(surf), rows = [[0, 1], [0.34, 5], [0.68, n], [1, n]], pt = (i, j) => { const [q, m] = rows[i], a = (j + (i === 2 ? 0 : 0.5)) * TAU / m, d = q * R; return V(Math.sin(a) * d, surf + wave(d, a) * (i === 3 ? 0.35 : 1), Math.cos(a) * d); }, tint = (q) => new THREE.Color().setScalar(0.84 + hash(q) * 0.22);
+    for (let j = 0; j < 5; j++) { f.tri(pt(0, 0), pt(1, j), pt(1, j + 1), tint(j)); const a = j * 2 + 1; f.tri(pt(1, j), pt(2, a), pt(2, a + 1), tint(j + 9)); f.tri(pt(1, j), pt(2, a + 1), pt(1, j + 1), tint(j + 19)); f.tri(pt(1, j + 1), pt(2, a + 1), pt(2, a + 2), tint(j + 29)); }
+    for (let j = 0; j < n; j++) { f.tri(pt(2, j), pt(3, j), pt(2, j + 1), tint(j + 40)); f.tri(pt(2, j + 1), pt(3, j), pt(3, j + 1), tint(j + 60)); f.quad(P(j, inner(surf - th) + 0.5, surf - th * (0.7 + hash(j) * 0.5)), P(j + 1, inner(surf - th) + 0.5, surf - th * (0.7 + hash((j + 1) % n) * 0.5)), pt(3, j + 1), pt(3, j), tint(j + 80)); }
+    show(top, f);
+  }
+  const grow = smooth(seg(t, 0.75, 1.5));
+  froth.forEach((b) => { b.m.visible = grow > 0.02; const a = b.a + t * 0.25 + pouring * 0.1 * Math.sin(t * 9 + b.ph), s = b.s * grow * (1 + 0.1 * pouring * Math.sin(t * 17 + b.ph)), d = b.d * (inner(surf) - s * 0.9); b.m.position.set(Math.sin(a) * d, surf + 1 + wave(d, a) * 0.8, Math.cos(a) * d); b.m.scale.set(s, s * 0.62, s); b.m.rotation.set(0, b.ph + t * 0.4, 0); });
+
+  // Stream. Its facets are fixed to the falling chai, so they travel down with it.
+  const T0 = 0.5, LAND = 0.62, OFF = 2.06, END = 2.25; stream.visible = false; spoutFill.visible = t > 0.47 && t < OFF + 0.02;
+  if (t > T0 && t < END) {
+    const bed = (wet ? surf : FLOOR) - 2, off = t >= OFF, from = tipPose(OFF), y0 = off ? lerp(from.y, bed, Math.pow(seg(t, OFF, END), 1.55)) : k.y, y1 = t < LAND ? lerp(k.y - 6, bed, Math.pow(seg(t, T0, LAND), 1.45)) : bed;
+    const tx = off ? from.x : k.x, ty = off ? from.y : k.y, span = ty - bed, SP = 27, flow = t * 520, rings = [];
+    const line = (y) => { const d = ty - y, q = clamp(d / span), e = Math.sin(Math.PI * q); return [tx - 8 * (1 - Math.exp(-Math.max(d, 0) / 15)) * (1 - q) + e * (2.6 * Math.sin(y * 0.016 + t * 13) + 1.4 * Math.sin(y * 0.035 + t * 21)) * smooth(seg(span, 120, 420)), e * 1.5 * Math.sin(y * 0.02 + t * 9)]; };
+    const put = (y, id, mul = 1, p = null) => { const d = (ty - y) / span, R = lerp(9.6, 7, Math.pow(clamp(d), 0.6)) * (0.8 + 0.42 * hash(id + 500)) * mul, [x, z] = p || line(y); rings.push(Array.from({ length: 6 }, (_, j) => { const a = (j + (rings.length % 2) * 0.5 + 0.2) * TAU / 6; return V(x + Math.sin(a) * R, y, z + Math.cos(a) * R); })); rings[rings.length - 1].id = id; };
+    if (!off) { put(y0 + 1.5, 1, 0.62, [tx + 5, 0]); put(y0 - 5, 2, 1); }
+    const a = Math.ceil((y1 + flow) / SP), b = Math.floor((y0 - 18 + flow) / SP);
+    if (off) put(y0, 3, 0.1);
+    for (let i = b; i >= a; i--) { const y = i * SP - flow; let mul = off ? smooth(clamp((y0 - y) / 72)) * 0.84 + 0.16 : 1; if (t < LAND) mul *= 0.55 + 0.45 * clamp((y - y1) / 60) + 0.5 * Math.exp(-Math.pow((y - y1 - 16) / 12, 2)); if (y - y1 > 6) put(y, i, mul); }
+    put(y1, 4, t < LAND ? 0.12 : 1.18);
+    const g = new Poly(), col = (i, j) => new THREE.Color().setScalar(0.72 + 0.5 * hash(i * 13 + j * 5));
+    for (let i = 0; i < rings.length - 1; i++) for (let j = 0; j < 6; j++) { const A = rings[i + 1], B = rings[i], e = (j + 1) % 6, m = (j + 5) % 6; if (i % 2) { g.tri(A[j], A[e], B[j], col(A.id, j)); g.tri(A[e], B[e], B[j], col(A.id, j + 9)); } else { g.tri(A[m], A[j], B[j], col(A.id, j)); g.tri(A[j], B[e], B[j], col(A.id, j + 9)); } }
+    if (rings.length > 1) show(stream, g);
+  }
+  // Beads that break off the tail and chase it down.
+  beads.forEach((m, i) => { const a = OFF + 0.02 + i * 0.022, q = seg(t, a, END + 0.02 + i * 0.03); m.visible = q > 0 && q < 1; if (!m.visible) return; const p = tipPose(OFF); m.position.set(p.x - 6 + (i % 2 ? 3 : -2), lerp(p.y - 4, surf + 4, Math.pow(q, 1.55)), 0); m.scale.set(1, 1.35, 1).multiplyScalar([4.6, 3.2, 3.8, 2.4][i] * smooth(clamp(q * 8))); m.rotation.y = t * 6 + i; });
+  // The last drop swells at the lip, lets go and lands.
+  drop.visible = t > 2.16 && t < hit;
+  if (drop.visible) { const sw = smooth(seg(t, 2.16, 2.26)), f = Math.pow(seg(t, 2.26, hit), 1.7); drop.position.set(lerp(k.x - 4, 0, f), lerp(k.y - 14, surf + 8, f), 0); drop.scale.set(sw * 0.95, sw * lerp(0.85, 1.25, f), sw * 0.95); drop.rotation.y = t * 3; }
+  // Splash, first when the stream lands, then small beads where it meets the chai, then the last drop.
+  bits.forEach((m, i) => {
+    let q, x0, z0, hgt, s, base; const r = rng(400 + i), a = r() * TAU;
+    if (i < 9) { q = (t - 0.61 - r() * 0.03) / 0.34; const d = 26 + r() * 22; x0 = Math.sin(i / 9 * TAU) * d; z0 = Math.cos(i / 9 * TAU) * d * 0.8; hgt = 40 + r() * 62; s = 3.4 + r() * 3.4; base = Math.max(FLOOR, surf); }
+    else if (i < 13) { const P = 0.31, u = t - 0.85 - (i - 9) * P / 4, c = Math.floor(u / P), h = rng(i * 50 + c); q = u < 0 || t - (u / P - c) * P > 2.05 ? -1 : (u / P - c) * 1.1; const b = h() * TAU, d = 22 + h() * 20; x0 = Math.sin(b) * d; z0 = Math.cos(b) * d; hgt = 10 + h() * 16; s = 2.4 + h() * 1.8; base = surf; }
+    else { q = (t - hit) / 0.28; const b = (i - 13) / 3 * TAU + 0.5; x0 = Math.sin(b) * 24; z0 = Math.cos(b) * 24; hgt = 24; s = 3.4; base = surf; }
+    m.visible = q > 0 && q < 1; if (!m.visible) return; const g = 1 - Math.pow(1 - q, 2.6); m.position.set(x0 * g, base + 4 + hgt * 4 * q * (1 - q), z0 * g); m.scale.setScalar(s * (1 - smooth(seg(q, 0.75, 1)) * 0.8)); m.rotation.set(t * 7 + a, t * 5, a);
+  });
+
+  // Chai light
+  const on = smooth(seg(t, 0.58, 0.8)), str = smooth(seg(t, 0.5, 0.64)) * (1 - smooth(seg(t, 2.05, 2.25))), gl = on * (0.35 + 0.65 * fill);
+  glow.intensity = 62000 * gl; glow.position.y = lerp(FLOOR, surf, 0.55); glowBack.intensity = 16000 * gl; pour.intensity = 22000 * str; pour.position.set(-30, lerp(surf, k.y, 0.7), 70);
+  signLamp.intensity = 16000; bulbLamp.intensity = 26000; rays.material.uniforms.g.value = 0.75 * gl * (1 + 0.1 * pouring * Math.sin(t * 23));
+  for (const m of [tumblerMat, tumblerBack, ribMat, rimMat]) { m.uniforms.w.value = gl; m.uniforms.s.value = wet ? surf : -1e4; }
+
+  // Steam
+  puffs.forEach((p) => {
+    const u = t - p.born; p.m.visible = u > 0; if (!p.m.visible) return;
+    const top = p.main ? 232 : 165, y = top * Math.pow(u, 0.86), q = y / (p.main ? 375 : 260), amp = (p.main ? 24 : 15) * smooth(clamp(q * 2.4)), side = p.main ? 1 : -1;
+    p.m.position.set((p.main ? 12 + 30 * q : 6 + 30 * q) + side * amp * Math.sin(q * 6.2 - t * 0.9 + (p.main ? 0.4 : 1.6)) + p.j * q, surf + 10 + y, (p.main ? 4 : 18) + p.j);
+    const s = (p.main ? 1 : 0.62) * p.s * (7 + 25 * smooth(clamp(q * 1.5))) * smooth(clamp(u / 0.16)); p.m.scale.set(s, s * 1.08, s); p.m.quaternion.setFromAxisAngle(p.ax, p.ph + t * p.w);
+    p.m.material.uniforms.a.value = smooth(clamp(u / 0.2)) * (1 - smooth(clamp((q - 0.5) / 0.5))) * 0.95; p.m.material.uniforms.h.value = Math.exp(-q * 7);
+  });
+  shoot();
+}
+
+window.seek = seek;
+if (location.hash === '#play') { let t0; const loop = (n) => { t0 ??= n; seek((n - t0) / 1000 % 4); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+</script>
+</body>
+</html>

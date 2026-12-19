@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dark pixel grunge</title>
+<style>
+html,body{margin:0;background:#060806;overflow:hidden}
+canvas{display:block;width:720px;height:1280px;image-rendering:pixelated}
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<script>
+"use strict";
+// One buffer pixel is 6 screen pixels. Every pixel is an index into 14 colours.
+const W = 120, H = 214, S = 6, CX = 60;
+const PAL = ["#060806","#0e1510","#17231b","#23362a","#3b5143","#1d120a","#38200f","#613617",
+             "#5d5c4a","#989077","#d9cda9","#a9531f","#e2873a","#ffd694"];
+const DARK = [0,0,1,2,3,0,5,6,4,8,9,7,11,12];
+const COOL = [0,1,2,3], METAL = [1,4,8,9,10], WARM = [6,7,11,12,13], CHAI = [7,11,12,13];
+const buf = new Uint8Array(W * H), tmp = new Uint8Array(W * H), part = new Uint8Array(W * H);
+const COUNTER = 173, RIM = 140;
+
+const B4 = [0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5];
+const bay = (x, y) => (B4[(y & 3) * 4 + (x & 3)] + 0.5) / 16;
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, p) => a + (b - a) * p;
+const ease = (p) => { p = clamp(p); return p * p * (3 - 2 * p); };
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+function hash(a, b = 0, c = 0) {
+  let h = Math.imul(a | 0, 374761393) ^ Math.imul(b | 0, 668265263) ^ Math.imul(c | 0, 2147483647 - 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16;
+  h = Math.imul(h, 2246822519); h ^= h >>> 15;
+  return (h >>> 0) / 4294967296;
+}
+function noise(x, y, s = 0) {
+  const xi = Math.floor(x), yi = Math.floor(y), u = ease(x - xi), v = ease(y - yi);
+  return lerp(lerp(hash(xi, yi, s), hash(xi + 1, yi, s), u), lerp(hash(xi, yi + 1, s), hash(xi + 1, yi + 1, s), u), v);
+}
+const put = (x, y, c) => { if (x >= 0 && x < W && y >= 0 && y < H) buf[y * W + x] = c; };
+const get = (x, y) => x >= 0 && x < W && y >= 0 && y < H ? buf[y * W + x] : 0;
+const rect = (x, y, w, h, c) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) put(i, j, c); };
+// Ordered dither along a ramp. Crisp narrows the dithered zone so the bands stay readable.
+function ramp(x, y, v, r, crisp = 1.5) {
+  v = clamp(v) * (r.length - 1); const i = Math.min(r.length - 2, Math.floor(v));
+  return clamp((v - i - 0.5) * crisp + 0.5) > bay(x, y) ? r[i + 1] : r[i];
+}
+
+// ---------------------------------------------------------------- timing
+function beats(t) {
+  const p = seg(t, 0, 0.33), back = 1 + 2.3 * Math.pow(p - 1, 3) + 1.3 * Math.pow(p - 1, 2);
+  let tilt = lerp(-13, 0, ease(p));
+  tilt = lerp(tilt, 28, ease(seg(t, 0.33, 0.54)));
+  if (t > 0.54 && t < 0.72) tilt += 3 * Math.sin(seg(t, 0.54, 0.72) * Math.PI);
+  if (t > 0.72 && t < 1.45) tilt += 1.6 * Math.sin(seg(t, 0.72, 1.45) * Math.PI);
+  tilt = lerp(tilt, -5, ease(seg(t, 2.04, 2.26)));
+  tilt = lerp(tilt, 0, ease(seg(t, 2.28, 2.6)));
+  const lift = ease(seg(t, 0.7, 1.4));
+  let tx = CX + 33 * (1 - back), ty = 107 - 46 * (1 - back) - 52 * lift;
+  if (t > 0.3 && t < 0.4) ty += 2;
+  if (t > 1.4 && t < 1.52) ty -= 1;
+  if (t > 2.05) ty -= 2 * Math.sin(seg(t, 2.05, 2.45) * Math.PI);
+  if (t > 2.55) { ty += 1.7 * Math.sin((t - 2.55) * 2.6); tx += 1.4 * Math.sin((t - 2.55) * 1.7); }
+  const fill = t < 0.62 ? 0 : 0.85 * Math.pow(seg(t, 0.6, 2.1), 0.9);
+  return { tilt: tilt * Math.PI / 180, tx: Math.round(tx), ty: Math.round(ty), fill };
+}
+
+// ---------------------------------------------------------------- the glass
+const FLOOR = 169;
+const glassHW = (y) => Math.round(12.4 - (y - RIM) / (COUNTER - 1 - RIM) * 2.9);
+const surfaceY = (fill) => Math.round(FLOOR + 1 - fill * (FLOOR + 1 - (RIM + 1)));
+
+function glassBack() {
+  for (let x = -9; x <= 9; x++) put(CX + x, RIM - 1, Math.abs(x) > 5 ? 9 : 8);
+}
+function glassBody(t, f, fill, b) {
+  const sy = surfaceY(fill), pouring = t >= 0.6 && t < 2.2;
+  for (let y = RIM; y < COUNTER; y++) {
+    const hw = glassHW(y);
+    for (let x = -hw; x <= hw; x++) {
+      const X = CX + x, n = x / (hw + 0.4), a = Math.asin(clamp(n, -1, 1));
+      const rib = y > 149 ? Math.cos(a * 9.4 + 1.4) : 0;
+      if (Math.abs(x) === hw) { put(X, y, y > 168 ? 9 : 10); continue; }
+      if (y > FLOOR) {
+        const v = 0.35 + 0.3 * rib - n * 0.2 + (y === FLOOR + 1 ? 0.15 : 0);
+        put(X, y, fill > 0 ? ramp(X, y, v + 0.1, [7, 11, 12, 13]) : ramp(X, y, v, [2, 4, 8, 9]));
+        continue;
+      }
+      if (fill > 0 && y >= sy) {
+        const depth = (y - sy) / 30;
+        let v = 0.5 + 0.13 * rib - 0.2 * n - depth * 0.3;
+        if (pouring) v += 0.32 * Math.exp(-x * x / 9) * (1 - depth) * (0.6 + 0.6 * noise(x * 0.5, y * 0.3 - t * 14, 5));
+        v += 0.12 * (noise(x * 0.22 + 9, y * 0.16 + t * 1.4, 8) - 0.5);
+        put(X, y, ramp(X, y, v, CHAI, 1.7));
+      } else if (y > RIM + 1) {
+        if (rib > 0.8) put(X, y, y % 7 === 3 ? 3 : 4);
+        else if (rib < -0.6 && bay(X, y) < 0.5) put(X, y, 2);
+      }
+    }
+  }
+  if (fill > 0) {
+    const hw = glassHW(sy) - 1;
+    const rip = t > 2.41 ? (t - 2.41) * 26 : -1;
+    for (let x = -hw; x <= hw; x++) {
+      const X = CX + x, n = Math.abs(x) / hw;
+      const bub = hash(x, pouring ? f : 99, 31);
+      if (n < 0.8) put(X, sy - 1, bub > 0.75 ? 10 : bub > 0.3 ? 13 : 12);
+      put(X, sy, bub > 0.62 ? 12 : 13);
+      put(X, sy + 1, hash(x, pouring ? f >> 1 : 99, 32) > 0.6 ? 13 : 12);
+      if (hash(x, pouring ? f >> 1 : 99, 33) > 0.5) put(X, sy + 2, 11);
+      if (rip >= 0 && rip < 16) {
+        const d = Math.abs(Math.abs(x) - rip);
+        if (d < 1.2) { put(X, sy - 1, 10); put(X, sy, 11); } else if (d < 2.6) put(X, sy, 12);
+      }
+    }
+  }
+}
+function glassFront(fill) {
+  for (let y = RIM + 4; y < FLOOR - 1; y++) {
+    const hw = glassHW(y);
+    if (y !== 151 && y !== 152 && y !== 163) put(CX - hw + 3, y, 10);
+    if (y > 153 && y < 160) put(CX - hw + 4, y, fill > 0.4 ? 13 : 9);
+    if (y > 144 && y < 158 && (y & 1)) put(CX + hw - 2, y, 9);
+  }
+  for (let x = -9; x <= 9; x++) put(CX + x, RIM + 1, x < 3 ? 10 : 9);
+  for (const x of [-11, -10, 10, 11]) put(CX + x, RIM, 10);
+  put(CX - 12, RIM, 10); put(CX + 12, RIM, 10);
+}
+
+// ---------------------------------------------------------------- the kettle, in its own space, rotated by inverse mapping
+const MOUTH = [-32.4, -13];
+const PROFILE = [[-12,11],[-10,13.5],[-7,17],[-3,20],[2,21.5],[6,21.3],[10,19.6],[13,17.4],[15,16]];
+function bodyHW(y) {
+  for (let i = 1; i < PROFILE.length; i++) if (y <= PROFILE[i][0]) {
+    const a = PROFILE[i - 1], b = PROFILE[i]; return lerp(a[1], b[1], (y - a[0]) / (b[0] - a[0]));
+  }
+  return 0;
+}
+function curve(pts, n) {
+  const o = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p = [pts[Math.max(0, i - 1)], pts[i], pts[i + 1], pts[Math.min(pts.length - 1, i + 2)]];
+    for (let k = 0; k < n; k++) {
+      const u = k / n, q = [];
+      for (let d = 0; d < 3; d++) q.push(0.5 * (2 * p[1][d] + (p[2][d] - p[0][d]) * u + (2 * p[0][d] - 5 * p[1][d] + 4 * p[2][d] - p[3][d]) * u * u + (3 * p[1][d] - p[0][d] - 3 * p[2][d] + p[3][d]) * u * u * u));
+      o.push(q);
+    }
+  }
+  o.push(pts[pts.length - 1]); return o;
+}
+const SPOUT = curve([[-14,8,6.4],[-20.5,6.5,5],[-25,1,3.7],[-27.2,-6,2.9],[-29.4,-11,2.3],[-32,-12.8,1.9]], 8);
+const HANDLE = [];
+for (let i = 0; i <= 40; i++) {
+  const a = Math.PI * i / 40, c = Math.cos(a), s = Math.sin(a);
+  const grip = Math.abs(i - 20) < 11;
+  HANDLE.push([-17.5 * Math.sign(c) * Math.pow(Math.abs(c), 0.75), -8 - 24 * Math.pow(s, 0.8), grip ? 2.3 : 1.15, grip ? 1 : 0]);
+}
+function tube(pts, x, y) {
+  let best = Infinity, hit = null;
+  for (const p of pts) { const d = Math.hypot(x - p[0], y - p[1]) / p[2]; if (d < best) { best = d; hit = p; } }
+  return { d: best, nx: (x - hit[0]) / hit[2], ny: (y - hit[1]) / hit[2], p: hit };
+}
+// Light comes from the bulb, up and to the left. The stream adds a warm kick from below.
+function kettle(b, t, glow) {
+  const ca = Math.cos(b.tilt), sa = Math.sin(b.tilt), LX = -0.62, LY = -0.78;
+  part.fill(0);
+  const toScreen = (nx, ny) => [nx * ca + ny * sa, -nx * sa + ny * ca];
+  const x0 = b.tx - 8, x1 = b.tx + 64, y0 = b.ty - 46, y1 = b.ty + 46;
+  const lit = [];
+  for (let y = Math.max(0, y0); y < Math.min(H, y1); y++) for (let x = Math.max(0, x0); x < Math.min(W, x1); x++) {
+    const X = x - b.tx, Y = y - b.ty;
+    const lx = X * ca - Y * sa + MOUTH[0], ly = X * sa + Y * ca + MOUTH[1];
+    let id = 0, v = 0, nx = 0, ny = 0, c = -1;
+    const hw = ly >= -12 && ly <= 15.4 ? bodyHW(ly) : 0;
+    if (hw && Math.abs(lx) <= hw) {
+      id = 1; nx = lx / hw; ny = (ly - 1) / 17;
+      const s = toScreen(nx, ny);
+      v = 0.46 + 0.4 * (s[0] * LX + s[1] * LY);
+      v += 0.42 * Math.exp(-Math.pow((nx + 0.46) / 0.13, 2)) * (ly < 9 ? 1 : 0.3);
+      v -= 0.2 * Math.exp(-Math.pow((nx + 0.05) / 0.2, 2));
+      v += 0.16 * Math.exp(-Math.pow((nx - 0.38) / 0.1, 2));
+      v += 0.2 * Math.exp(-Math.pow((nx - 0.92) / 0.09, 2));
+      // dents, each a dark bite with a bright lower lip
+      for (const q of [[8, 0.5, 5, 3.6], [-13.5, 2, 2.8, 2.4]]) {
+        const dx = (lx - q[0]) / q[2], dy = (ly - q[1]) / q[3], r = dx * dx + dy * dy;
+        if (r < 1) v += 0.42 * (dx * 0.5 + dy * 0.85) - 0.12;
+      }
+      if (Math.abs(ly - 4.5) < 0.55) v -= 0.16;
+      if (Math.abs(ly - 3.5) < 0.5) v += 0.14;
+      v -= 0.6 * ease((ly - 8.5 - 2.4 * noise(lx * 0.35 + 20, 1, 3)) / 6);
+    }
+    if (ly >= -14.2 && ly < -11.6 && Math.abs(lx) <= 12.6) { id = 2; nx = lx / 12.6; v = 0.62 - 0.35 * nx + 0.3 * Math.exp(-Math.pow((nx + 0.45) / 0.2, 2)) - (ly > -12.6 ? 0.36 : 0); }
+    if (ly < -14.2 && ly > -19.2) {
+      const q = (ly + 14.2) / 5.2, lw = 11 * Math.sqrt(1 - q * q);
+      if (Math.abs(lx) <= lw) { id = 3; nx = lx / 11; v = 0.5 - 0.42 * nx - 0.22 * q + 0.3 * Math.exp(-Math.pow((nx + 0.4) / 0.14, 2)); }
+    }
+    if (!id && Math.hypot(lx, (ly + 21.4) * 1.1) <= 2.7) { id = 4; c = lx < -0.4 && ly < -21.6 ? 9 : 1; }
+    if (!id) {
+      const s = tube(SPOUT, lx, ly);
+      if (s.d <= 1) {
+        id = 5; const q = toScreen(s.nx, s.ny);
+        v = 0.5 + 0.46 * (q[0] * LX + q[1] * LY);
+        if (lx < -30 && s.d < 0.8 && ly < -11) v -= 0.1;
+      }
+    }
+    if (!id) {
+      const s = tube(HANDLE, lx, ly);
+      if (s.d <= 1) {
+        id = 6; const q = toScreen(s.nx, s.ny), l = q[0] * LX + q[1] * LY;
+        const ox = s.p[0], oy = s.p[1] + 8, out = (s.nx * ox + s.ny * oy) / Math.hypot(ox, oy);
+        c = s.p[3] ? (out > 0.42 && lx < 7 ? (lx < -3 ? 9 : 8) : 0) : (l > 0.1 ? 9 : 8);
+      }
+    }
+    if (!id) continue;
+    part[y * W + x] = id;
+    if (c < 0) {
+      c = ramp(x, y, v, METAL, 1.9);
+      const g = glow * Math.exp(-Math.pow((x - CX) / 15, 2)) * ((y > b.ty + 3) ? 1 : 0.2);
+      if (g * 0.75 > bay(x + 2, y + 1)) c = c >= 9 ? 12 : c === 8 ? 11 : 7;
+    }
+    lit.push(x, y, c, id);
+  }
+  // one pixel outline, then the fill, then a dark seam where the spout meets the body
+  for (let y = 1; y < H - 1; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x;
+    if (!part[i] && ((x < W - 1 && part[i + 1]) || (x > 0 && part[i - 1]) || part[i + W] || part[i - W])) buf[i] = 0;
+  }
+  for (let k = 0; k < lit.length; k += 4) {
+    const x = lit[k], y = lit[k + 1], i = y * W + x, id = lit[k + 3]; let c = lit[k + 2];
+    if (id === 5 && (part[i + 1] === 1 || part[i - W] === 1)) c = 1;
+    if (id === 6 && (part[i + 1] === 1 || part[i - 1] === 1)) c = 0;
+    buf[i] = c;
+  }
+}
+
+// ---------------------------------------------------------------- the set
+const roof = [];
+for (let x = 0; x < W; x++) {
+  let h = 128;
+  if (x < 32) h = 112; else if (x < 45) h = 124; else if (x < 74) h = 134; else if (x < 92) h = 120; else h = 106;
+  if (x > 98 && x < 108) h = 98;
+  if (x === 12 || x === 84) h -= 11;
+  if (x > 9 && x < 16 && x !== 12) h -= 0;
+  roof.push(h);
+}
+function warmth(x, y, b, t, L, bulb, streamTop, streamEnd) {
+  const dx = x - bulb.x, dy = y - bulb.y, r = Math.hypot(dx, dy);
+  let w = 0.95 * Math.exp(-r / 9) + 0.2 * Math.exp(-r / 26);
+  // a cone from the bulb to the glass, 1 at its axis and 0 at its edge
+  if (dy > 3) {
+    const k = dy / (RIM + 18 - bulb.y), ax = bulb.x + (CX - bulb.x) * k, hw = 3 + 19 * k;
+    const e = 1 - Math.abs(x - ax) / hw;
+    if (e > 0) w += Math.min(0.36, e * 0.66) * (1 - 0.35 * k) * (0.82 + 0.36 * noise(x * 0.09 + t * 0.5, y * 0.07 - t * 0.3, 14));
+  }
+  if (streamTop >= 0 && y > streamTop - 4 && y < streamEnd + 3) w += 0.34 * Math.exp(-Math.abs(x - CX) / 4.2);
+  const gd = Math.hypot(x - CX, (y - 156) * 0.85);
+  w += b.fill * 0.5 * Math.exp(-Math.pow(gd / 20, 2));
+  return w * L;
+}
+const overlay = (x, y, c, w) => {
+  if (w < 0.03) return c;
+  const v = w * 3.1, i = Math.floor(v), r = [c, 6, 7, 11, 12];
+  const k = Math.min(3, i);
+  return clamp(v - k) > bay(x + 1, y + 2) ? r[k + 1] : r[k];
+};
+function background(b, t, L, bulb, sTop, sEnd) {
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let c;
+    if (y < COUNTER) {
+      const d = Math.hypot((x - 74) / 62, (y - 84) / 78);
+      c = ramp(x, y, 1.12 - d * 0.86 + 0.16 * (noise(x * 0.06, y * 0.05, 2) - 0.5), COOL, 1.1);
+      if (y > roof[x]) {
+        c = y < roof[x] + 2 ? 1 : ramp(x, y, 0.2 + 0.16 * noise(x * 0.2, y * 0.1, 6), COOL, 1.3);
+        if (x > 96 && x < 112 && y > 116 && y < 122 && x % 6 > 2) c = 4;
+        if (x > 74 && x < 90 && y > 128 && y < 133 && x % 7 > 4) c = 4;
+      }
+      const sag = 8 * Math.pow((x - 54) / 60, 2), wire = Math.round(39 - sag - x * 0.05), wire2 = Math.round(43 - sag * 1.3 - x * 0.03);
+      if (y === wire || y === wire2) c = 0;
+      if (x < 4 || x > 115) c = x === 3 || x === 116 ? 4 : x === 0 || x === 119 ? 0 : (hash(x, y >> 3, 7) > 0.7 ? 1 : 2);
+    } else c = 5;
+    buf[y * W + x] = overlay(x, y, c, y < COUNTER ? warmth(x, y, b, t, L, bulb, sTop, sEnd) : 0);
+  }
+}
+function counter(b, t, L) {
+  for (let y = COUNTER; y < H; y++) for (let x = 0; x < W; x++) {
+    const dx = Math.abs(x - CX), pool = Math.exp(-Math.pow(dx / 26, 2)) * L, hot = b.fill * Math.exp(-Math.pow(dx / 12, 2)) * L;
+    let c;
+    if (y < COUNTER + 5) {
+      const grain = noise(x * 0.11, y * 2.1, 21);
+      c = ramp(x, y, (y === COUNTER ? 0.46 : 0.26) + pool * 0.3 + hot * 0.42 - (grain > 0.6 ? 0.14 : 0) - (y - COUNTER) * 0.03, [5, 6, 7, 11, 12], 1.5);
+    } else if (y < COUNTER + 7) c = 0;
+    else {
+      const row = y - COUNTER - 7, plank = Math.floor(row / 12), j = (plank * 41 + 18) % 120;
+      const grain = noise(x * 0.07 + plank * 9, y * 0.95, 22 + plank);
+      let v = 0.3 + pool * 0.3 - row * 0.009 + (grain > 0.62 ? -0.2 : grain < 0.3 ? 0.12 : 0);
+      if (row % 12 === 0) v += 0.2;
+      c = ramp(x, y, v, [0, 5, 6, 7], 1.4);
+      if (row % 12 === 11 || x === j) c = 0;
+      if ((x === j - 3 || x === j + 3) && (row % 12 === 3 || row % 12 === 8)) c = 8;
+      // old chai runs down the front
+      for (const q of [[52, 13], [55, 22], [71, 9], [98, 16]]) if (x === q[0] && row < q[1] + 2) c = row === q[1] + 1 ? 11 : bay(x, y) > 0.3 ? 7 : 6;
+    }
+    buf[y * W + x] = c;
+  }
+  // contact shadow falls right, away from the bulb
+  for (let x = CX - 9; x < CX + 24; x++) if (1 - (x - CX - 8) / 16 > bay(x, 1)) put(x, COUNTER + 1, x < CX + 10 ? 0 : 5);
+  for (let x = CX + 10; x < CX + 20; x++) if (bay(x, 2) < 0.5) put(x, COUNTER, 5);
+}
+function awning(L, bulb) {
+  for (let x = 0; x < W; x++) {
+    const s = Math.floor(x / 12), u = (x % 12) - 5.5, drop = 17 + Math.round(Math.sqrt(Math.max(0, 36 - u * u)) * 0.85);
+    for (let y = 0; y <= drop; y++) {
+      const d = Math.hypot(x - bulb.x, (y - bulb.y) * 0.8), w = Math.exp(-d / 20) * L;
+      let v = 0.34 + w * 0.55 + y * 0.012 + 0.2 * (noise(x * 0.16, y * 0.12, 41) - 0.5) - Math.abs(u) * 0.022;
+      if (y > 14) v -= 0.14; if (y === 14) v = 0;
+      let c = s & 1 ? ramp(x, y, v + 0.05, [1, 4, 8, 9], 1.4) : ramp(x, y, v, [0, 1, 2, 3], 1.4);
+      if (w * 0.9 > bay(x + 2, y)) c = s & 1 ? 7 : 6;
+      if (y === drop) c = s & 1 ? 4 : 1;
+      if (x % 12 === 0) c = 0;
+      put(x, y, c);
+    }
+    put(x, drop + 1, 0);
+  }
+  for (const h of [[68, 7], [69, 7], [69, 8], [101, 10], [34, 5], [35, 5]]) put(h[0], h[1], 0);
+}
+function lamp(bulb, L) {
+  for (let y = 18; y < bulb.y - 7; y++) put(Math.round(lerp(21, bulb.x, (y - 18) / (bulb.y - 25))), y, 0);
+  const x = bulb.x, y = bulb.y;
+  rect(x - 2, y - 8, 5, 4, 1); rect(x - 2, y - 8, 1, 4, 4); rect(x - 1, y - 9, 3, 1, 0); rect(x - 2, y - 5, 5, 1, 8);
+  const rows = [1, 2, 3, 4, 4, 4, 3, 2];
+  rows.forEach((w, j) => { for (let i = -w; i <= w; i++) put(x + i, y - 4 + j, Math.abs(i) === w || j === 7 ? 12 : 13); });
+  put(x - 1, y - 1, 10); put(x, y - 2, 10); put(x + 1, y - 1, 10); put(x, y, 10);
+}
+const FONT = { C: ["01111","11001","11000","11000","11000","11001","01111"], H: ["11011","11011","11011","11111","11011","11011","11011"],
+               A: ["01110","11011","11011","11111","11011","11011","11011"], I: ["11","11","11","11","11","11","11"] };
+function jar(L) {
+  const x0 = 8, x1 = 33, y0 = 139;
+  for (let y = y0; y < COUNTER; y++) for (let x = x0; x <= x1; x++) {
+    const n = (x - 20.5) / 12.5, sh = y < y0 + 2 ? 2 - (y - y0) : y === COUNTER - 1 ? 1 : 0;
+    if (x < x0 + sh || x > x1 - sh) continue;
+    if (x === x0 + sh || x === x1 - sh || y === COUNTER - 1) { put(x, y, n > 0.8 ? 9 : 4); continue; }
+    // biscuits stacked on edge, warm on the side that faces the lamp and the glass
+        let c = 1;
+    if (y >= 143) {
+      for (const q of [[14,170],[23,171],[30,168],[18,164],[27,164],[12,163],[13,150],[28,150],[20,147]]) {
+        const bx = x - q[0], by = y - q[1], r = Math.hypot(bx, by);
+        if (r > 5.4) continue;
+        c = r > 4.4 ? 5 : ramp(x, y, 0.62 - (bx + by) * 0.07 + 0.12 * n, [6, 7, 11], 1.6);
+        if (r < 3 && (bx === 0 || Math.abs(bx) === 2) && (by === 0 || Math.abs(by) === 2) && (bx + by) % 4 === 0) c = 6;
+      }
+    }
+    if (x === x0 + 3 && y > 142) c = 9;
+    put(x, y, c);
+  }
+  rect(x0 + 1, y0 - 5, 24, 5, 8); rect(x0 + 1, y0 - 5, 24, 1, 9); rect(x0 + 1, y0 - 1, 24, 1, 1);
+  for (let x = x0 + 2; x < x1; x += 3) rect(x, y0 - 4, 1, 3, 4);
+  for (let x = x0 + 8; x < x0 + 17; x++) put(x, y0 - 5, 10);
+  rect(9, 151, 24, 13, 0); rect(9, 152, 24, 11, 10);
+  for (let y = 152; y < 163; y++) for (let x = 9; x < 33; x++) if (noise(x * 0.3, y * 0.3, 51) + (x - 11) * 0.004 > 0.7 && bay(x, y) < 0.6) put(x, y, 9);
+  let x = 11;
+  for (const ch of "CHAI") { FONT[ch].forEach((r, j) => [...r].forEach((q, i) => { if (q === "1") put(x + i, 154 + j, 0); })); x += FONT[ch][0].length + 1; }
+}
+function stack() {
+  // upturned glasses waiting in the dark
+  for (const g of [[88, 161], [100, 161], [94, 149]]) for (let j = 0; j < 12; j++) {
+    const hw = 3 + Math.round(j * 0.17);
+    for (let i = -hw; i <= hw; i++) {
+      const e = Math.abs(i) === hw || j === 0 || j === 11;
+      put(g[0] + i, g[1] + j, e ? (i < 0 && j < 11 ? 8 : 4) : (i + 12) % 3 === 0 ? 3 : 1);
+    }
+    put(g[0] - hw + 1, g[1] + j, j > 1 && j < 8 ? 7 : 1);
+  }
+}
+
+// ---------------------------------------------------------------- liquid
+function wob(y, t, top) {
+  const far = clamp((y - top - 8) / 40);
+  return Math.round(0.95 * far * Math.sin(y * 0.11 - t * 15) * (0.5 + 0.8 * noise(y * 0.04 - t * 2.2, 3, 61)));
+}
+function stream(y0, y1, top, t, loose) {
+  for (let y = y0; y <= y1; y++) {
+    const k = y - top, x = CX + wob(y, t, top);
+    const bead = noise(y * 0.19 - t * 17, 1, 62);
+    const wide = loose && k < 5 ? 1 : k < 16 || bead > 0.6 ? 3 : 2;
+    if (wide === 1) { put(x, y, 12); continue; }
+    put(x, y, bead > 0.5 ? 13 : 12);
+    put(x - 1, y, wide === 3 ? (bead > 0.75 ? 13 : 12) : 11);
+    if (wide === 3) put(x + 1, y, 11);
+    if (wide === 2) put(x - 1, y, bead > 0.35 ? 12 : 11);
+  }
+}
+function splash(t, f, sy) {
+  const inside = (x, y, c) => { if (y > RIM + 1 && y <= FLOOR && Math.abs(x - CX) < glassHW(y) - 0) put(x, y, c); };
+  for (let k = 0; k < 16; k++) {
+    for (let g = 0; g < 4; g++) {
+      const born = f - g, bt = born / 12; if (bt < 0.58 || bt > 2.14) continue;
+      const first = bt < 0.8, a = (g + 0.4) / 12;
+      if (!first && k > 5) continue;
+      const vx = (hash(k, born, 71) - 0.5) * (first ? 62 : 44), vy = -(first ? 62 : 34) * (0.45 + hash(k, born, 72) * 0.75);
+      const x = Math.round(CX + vx * a), y = Math.round(sy - 1 + vy * a + 190 * a * a);
+      if (y < sy) { inside(x, y, g < 2 ? 13 : 12); if (first && g < 2) { inside(x + 1, y, 12); inside(x, y + 1, 11); } }
+    }
+  }
+}
+function steam(t, b) {
+  if (t < 2.3) return;
+  const age = t - 2.3, base = surfaceY(b.fill) - 2, height = 80 * Math.sin(clamp(age / 1.3) * Math.PI / 2) + 4;
+  const str = ease(0.25 + age / 0.7);
+  for (let y = Math.max(30, Math.round(base - height)); y < base; y++) {
+    const h = base - y, u = h / height;
+    for (let x = 26; x < 84; x++) {
+      let v = 0;
+      for (let k = 0; k < 2; k++) {
+        if (k && u > 0.72) continue;
+        const amp = (k ? 1 : 2) + h * (k ? 0.07 : 0.14), c = CX - h * 0.12 + (k ? 6 : -2) + amp * Math.sin(h * (k ? 0.105 : 0.078) - t * 2.5 + k * 0.5);
+        const wd = k ? 1.1 + h * 0.035 : 2.2 + h * 0.07;
+        v = Math.max(v, Math.exp(-Math.pow((x - c) / wd, 2)) * (k ? 0.78 : 1));
+      }
+      v *= 0.45 + 1.05 * noise(x * 0.15 + k2(h, t), y * 0.11 + t * 3.1, 81);
+      v *= str * Math.pow(1 - u, 0.55) * Math.min(1, h / 3);
+      const q = bay(x, y);
+      if (v > 0.62 + q * 0.4) put(x, y, 10);
+      else if (v > 0.32 + q * 0.4) put(x, y, 9);
+      else if (v > 0.1 + q * 0.42) put(x, y, 8);
+    }
+  }
+}
+const k2 = (h, t) => 0.6 * Math.sin(h * 0.06 - t);
+
+// ---------------------------------------------------------------- grunge
+function grunge(t, f, b) {
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const d = Math.hypot((x - 60) / 74, (y - 108) / 128), v = (d - 0.74) * 1.9, i = y * W + x;
+    if (v > bay(x + 3, y + 1)) buf[i] = DARK[buf[i]];
+  }
+  const dip = hash(f, 3, 91) > 0.9;
+  if (dip) for (let y = 0; y < H; y++) if (y % 4 === 1) for (let x = y & 4 ? 1 : 0; x < W; x += 2) buf[y * W + x] = DARK[buf[y * W + x]];
+  // film dirt, new every drawing
+  for (let k = 0; k < 9; k++) {
+    const x = Math.floor(hash(f, k, 92) * W), y = Math.floor(hash(f, k, 93) * H);
+    put(x, y, k < 4 ? 8 : 0); if (k % 3 === 0) put(x + 1, y + (k & 1), k < 4 ? 4 : 0);
+  }
+  if (hash(f, 1, 94) > 0.72) {
+    let x = Math.floor(hash(f, 2, 94) * 34) + (hash(f, 4, 94) > 0.5 ? 4 : 80), y = 34 + Math.floor(hash(f, 3, 94) * 130);
+    for (let k = 0; k < 9; k++) { put(x, y, 8); x += hash(f, k, 95) > 0.55 ? 1 : 0; y += hash(f, k, 96) > 0.35 ? 1 : 0; }
+  }
+  if (hash(f >> 2, 5, 97) > 0.6) {
+    const x = Math.floor(hash(f >> 2, 6, 97) * 110) + 5;
+    for (let y = 0; y < H; y++) if (Math.abs(x - CX) > 6 && hash(y >> 3, f, 98) > 0.6) put(x, y, DARK[get(x, y)]);
+  }
+  // dead pixels, always in the same place
+  for (const p of [[104, 70, 0], [38, 88, 4], [39, 88, 0], [109, 143, 4], [12, 100, 0], [47, 34, 4], [86, 196, 8], [24, 203, 0]]) put(p[0], p[1], p[2]);
+  // a few rows tear sideways now and then, kept off the spout tip and the glass
+  if (hash(f, 7, 99) > 0.74 && (t < 2.05 || t > 2.5)) {
+    tmp.set(buf);
+    for (let k = 0; k < 2; k++) {
+      const y0 = 24 + Math.floor(hash(f, k, 100) * 178), n = 1 + Math.floor(hash(f, k, 101) * 3), s = (hash(f, k, 102) > 0.5 ? 1 : -1) * (2 + Math.floor(hash(f, k, 103) * 5));
+      if (y0 + n > b.ty - 5 && y0 < b.ty + 7) continue;
+      if (y0 + n > RIM - 4 && y0 < COUNTER + 2) continue;
+      for (let y = y0; y < y0 + n && y < H; y++) for (let x = 0; x < W; x++) buf[y * W + x] = tmp[y * W + ((x - s + W) % W)];
+    }
+  }
+}
+
+// ---------------------------------------------------------------- one drawing
+const ctx = document.getElementById("c").getContext("2d", { alpha: false });
+function draw(time) {
+  const f = Math.floor(time * 12 + 1e-6), t = f / 12, b = beats(t);
+  const L = 0.95 + 0.07 * hash(f, 9, 1) - (hash(f, 3, 91) > 0.9 ? 0.16 : 0);
+  const bulb = { x: 22 + Math.round(1.6 * Math.sin(t * Math.PI)), y: 55 };
+  const sy = b.fill > 0 ? surfaceY(b.fill) : FLOOR + 1;
+  let top = -1, end = -1, loose = false;
+  if (t >= 0.49 && t < 2.3) {
+    top = b.ty; end = sy - 1;
+    if (t < 0.6) end = Math.round(lerp(top + 3, FLOOR, Math.pow(seg(t, 0.5, 0.62), 1.3)));
+    if (t > 2.05) { loose = true; top = Math.round(b.ty + 4 + 92 * Math.pow((t - 2.05) / 0.22, 1.7)); }
+    if (top >= end) top = end = -1;
+  }
+  background(b, t, L, bulb, top, end);
+  stack(); lamp(bulb, L); awning(L, bulb); counter(b, t, L); jar(L);
+  glassBack();
+  if (top >= 0) stream(Math.max(top, RIM), Math.min(end, sy - 1), top, t, loose);
+  glassBody(t, f, b.fill, b);
+  splash(t, f, sy);
+  glassFront(b.fill);
+  kettle(b, t, t < 0.49 ? 0 : 1 - seg(t, 2.0, 2.25));
+  if (top >= 0) stream(top, Math.min(end, RIM), top, t, loose);
+  if (t > 2.24 && t < 2.4) {
+    const y = Math.round(lerp(b.ty + 2, sy - 3, Math.pow(seg(t, 2.23, 2.41), 1.7)));
+    rect(CX - 1, y, 3, 3, 12); put(CX, y - 1, 12); put(CX, y - 2, 11); put(CX - 1, y + 1, 13); put(CX + 1, y + 2, 11);
+  }
+  // the drop lands, a small crown for two drawings
+  if (t > 2.4 && t < 2.55) for (const q of t < 2.45 ? [[0, 2], [-2, 2], [2, 2], [0, 3]] : [[-4, 3], [4, 3], [0, 4], [-3, 2], [3, 2]]) put(CX + q[0], sy - q[1], 13);
+  steam(t, b);
+  grunge(t, f, b);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W;) {
+    const c = buf[y * W + x]; let n = 1;
+    while (x + n < W && buf[y * W + x + n] === c) n++;
+    ctx.fillStyle = PAL[c]; ctx.fillRect(x * S, y * S, n * S, S); x += n;
+  }
+}
+window.seek = (t) => draw(clamp(t, 0, 3.9999));
+draw(0);
+if (location.hash === "#play") {
+  const loop = (ms) => { draw((ms / 1000) % 4); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Woodcut print</title>
+<style>html,body{margin:0;padding:0;overflow:hidden;background:#efe3c8}canvas{display:block;width:720px;height:1280px}</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// Two printing blocks, cut in code. K is the black key block, O the chai orange block.
+// Both are drawn as clean shapes, then "printed" pixel by pixel, so ink edges, grain and flecks are real.
+const W = 720, H = 1280, S = 1.5, PW = W * S, PH = H * S, TAU = Math.PI * 2;
+const view = document.getElementById('c'); view.width = PW; view.height = PH;
+const vx = view.getContext('2d', { willReadFrequently: true });
+const layer = () => { const c = document.createElement('canvas'); c.width = PW; c.height = PH; return c.getContext('2d', { willReadFrequently: true }); };
+const K = layer(), O = layer(), B = layer();
+
+// ---------- seeded numbers ----------
+const R = (a, b = 0, c = 0) => {
+  let h = Math.imul(a | 0, 374761393) ^ Math.imul((b | 0) + 911, 668265263) ^ Math.imul((c | 0) + 77, 2147483647 ^ 0x5bd1e995);
+  h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; h = Math.imul(h, 2246822519); h ^= h >>> 13;
+  return (h >>> 0) / 4294967296;
+};
+let DR = 0;                                            // the drawing being printed, 0 to 31
+const fx = (id, k = 0) => R(id, k, 0) * 2 - 1;         // the same on every drawing
+const rc = (id, k = 0) => R(id, k, DR + 1) * 2 - 1;    // recut on every drawing
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const ramp = (t, a, b) => clamp((t - a) / (b - a));
+const ease = (u) => u * u * (3 - 2 * u);
+const ease5 = (u) => u * u * u * (u * (u * 6 - 15) + 10);
+const lerp = (a, b, u) => a + (b - a) * u;
+
+// ---------- cutting tools ----------
+const ink = (c = K) => { c.globalCompositeOperation = 'source-over'; c.fillStyle = c.strokeStyle = '#000'; };
+const cut = (c = K) => { c.globalCompositeOperation = 'destination-out'; c.fillStyle = c.strokeStyle = '#000'; };
+const both = (f) => { f(K); f(O); };
+function poly(c, p) { c.beginPath(); p.forEach((q, i) => i ? c.lineTo(q[0], q[1]) : c.moveTo(q[0], q[1])); c.closePath(); }
+// a smooth curve through points
+function curve(p, n = 10) {
+  const out = [];
+  for (let i = 0; i < p.length - 1; i++) {
+    const a = p[i - 1] || p[i], b = p[i], c = p[i + 1], d = p[i + 2] || c;
+    for (let k = 0; k < n; k++) { const u = k / n, u2 = u * u, u3 = u2 * u;
+      out.push([0, 1].map((j) => .5 * (2 * b[j] + (c[j] - a[j]) * u + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * u2 + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * u3))); }
+  }
+  out.push(p[p.length - 1]); return out;
+}
+// even spacing along a line, with the direction at each point
+function walk(p, step = 5) {
+  const L = [0]; for (let i = 1; i < p.length; i++) L.push(L[i - 1] + Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]));
+  const len = L[L.length - 1], n = Math.max(3, Math.round(len / step)), out = []; let j = 0;
+  for (let i = 0; i <= n; i++) { const d = len * i / n; while (j < p.length - 2 && L[j + 1] < d) j++;
+    const u = (d - L[j]) / (L[j + 1] - L[j] || 1); out.push([lerp(p[j][0], p[j + 1][0], u), lerp(p[j][1], p[j + 1][1], u)]); }
+  out.len = len;
+  return out.map((q, i) => { const a = out[Math.max(0, i - 1)], b = out[Math.min(n, i + 1)], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return { x: q[0], y: q[1], nx: -(b[1] - a[1]) / l, ny: (b[0] - a[0]) / l, s: i / n }; });
+}
+// a band whose width swells and tapers along a line. off moves it sideways
+function band(c, w, width, off = () => 0) {
+  const l = [], r = [];
+  for (const q of w) { const h = width(q.s) / 2, o = off(q.s); l.push([q.x + q.nx * (o + h), q.y + q.ny * (o + h)]); r.push([q.x + q.nx * (o - h), q.y + q.ny * (o - h)]); }
+  poly(c, l.concat(r.reverse())); c.fill();
+}
+// one stroke of the gouge, sharp where it enters, blunter where it lifts out
+function gouge(c, p, w, id, a = .5, b = .25) {
+  const q = walk(p, 6), n = q.length, ww = w * (1 + .1 * rc(id, 1));
+  q.forEach((v, i) => { const j = .45 * rc(id, i + 20) + .5 * fx(id, i + 20); v.x += v.nx * j; v.y += v.ny * j; });
+  band(c, q, (s) => ww * Math.pow(clamp(s / a), .75) * Math.pow(clamp((1 - s) / b), .6) * (1 + .13 * fx(id, 60 + Math.round(s * n)) + .07 * rc(id, 90 + Math.round(s * n))));
+}
+const seg = (x0, y0, x1, y1) => [[x0, y0], [x1, y1]];
+function blob(c, x, y, rx, ry, id, rough = .05) { const p = []; for (let i = 0; i < 26; i++) { const a = i / 26 * TAU, k = 1 + rough * (.6 * fx(id, i) + .5 * rc(id, i)); p.push([x + Math.cos(a) * rx * k, y + Math.sin(a) * ry * k]); } poly(c, p); c.fill(); }
+const arc = (x, y, rx, ry, a0, a1, n = 22) => Array.from({ length: n + 1 }, (_, i) => { const a = lerp(a0, a1, i / n); return [x + Math.cos(a) * rx, y + Math.sin(a) * ry]; });
+
+// ---------- timing, all from t ----------
+const TIPX = 360, LOW = 640, HIGH = 330;
+function pose(t) {
+  const u = ramp(t, 0, .23), far = (1 - u) * (1 - u), after = Math.max(0, t - .16), bounce = t > .16 ? 15 * Math.exp(-after * 11) * Math.cos(after * 24) : 0;
+  const rise = ease5(ramp(t, .68, 1.42));
+  const settle = t > 1.4 ? -7 * Math.exp(-(t - 1.4) * 7) * Math.sin((t - 1.4) * 17) : 0;
+  const idle = ease(ramp(t, 2.3, 2.9));
+  let tilt = 28 * ease(ramp(t, .34, .56)) - 5 * far - 3 * Math.sin(Math.PI * ramp(t, .22, .42));
+  tilt -= 28 * ease(ramp(t, 2.05, 2.27)); if (t > 2.22) tilt -= 4.5 * Math.exp(-(t - 2.22) * 6) * Math.cos((t - 2.22) * 15);
+  tilt += idle * 1.1 * Math.sin((t - 2.3) * 2.6);
+  return { x: TIPX + 235 * far - idle * 2.5 * (1 - Math.cos((t - 2.3) * 2.2)), y: lerp(LOW, HIGH, rise) - 330 * far + bounce + settle + idle * 5 * Math.sin((t - 2.3) * 2.4),
+    tilt, far, speed: Math.sin(Math.PI * ramp(t, .68, 1.42)), lag: 7 * Math.sin(Math.PI * ramp(t, .36, .68)) - 9 * Math.sin(Math.PI * ramp(t, 2.05, 2.5)) + 8 * far, lid: 7 * Math.exp(-after * 14) * (t > .1 ? 1 : 0) };
+}
+const FLOOR = 1021, RIM = 849;
+const half = (y) => 75 - 17 * (y - 840) / 200;          // half the glass, outside
+const fill = (t) => .85 * (1 - Math.pow(1 - ramp(t, .62, 2.1), 1.12));
+const surface = (t) => lerp(FLOOR, RIM, fill(t));
+function stream(t) {
+  if (t < .5 || t > 2.3) return null;
+  const p = pose(Math.min(t, 2.05)), s = surface(t); let top = p.y, bot = s;
+  if (t < .62) bot = lerp(p.y + 24, FLOOR, Math.pow(ramp(t, .5, .625), 1.15));
+  if (t > 2.05) top = p.y + 12 + 8700 * Math.pow(t - 2.05, 2);
+  return top > s - 12 ? null : { top, bot, free: t > 2.05, falling: t < .62 };
+}
+const wob = (y, t, s) => { const u = clamp((y - s.top) / 160) * (1 - .45 * clamp((y - 700) / 170)); return 360 + u * (2.5 * Math.sin(y * .021 - t * 15) + 1.1 * Math.sin(y * .047 - t * 23)); };
+const rot = (x, y, deg) => { const a = -deg * Math.PI / 180; return [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)]; };
+
+// ---------- the block, its border and the night behind the stall ----------
+let EDGEP;                                               // everything else is cut inside this rough edge
+function block() {
+  ink(); const p = [], m = (i) => 13 + 3.2 * fx(1, i) + 1.6 * rc(1, i);
+  for (let i = 0; i < 40; i++) p.push([13 + i * 17.8, m(i)]);
+  for (let i = 0; i < 70; i++) p.push([W - m(100 + i) + 4, 13 + i * 17.9]);
+  for (let i = 0; i < 40; i++) p.push([W - 13 - i * 17.8, H - m(200 + i)]);
+  for (let i = 0; i < 70; i++) p.push([m(300 + i), H - 13 - i * 17.9]);
+  poly(K, p); K.fill(); EDGEP = p;
+  for (let i = 0; i < 44; i++) {                        // ridges the gouge left standing in the cleared margin
+    const v = R(i, 5), side = i % 4, d = 3 + 5 * R(i, 6) + .6 * rc(i, 7), l = 14 + 34 * R(i, 8), a = side < 2 ? v * W : v * H, k = 2.5 * fx(i, 9);
+    gouge(K, side === 0 ? seg(a, d, a + l, d + k) : side === 1 ? seg(a, H - d, a + l, H - d + k) : side === 2 ? seg(d, a, d + k, a + l) : seg(W - d, a, W - d + k, a + l), 2.6, 500 + i);
+  }
+}
+function sky(t) {
+  cut(); const n = 76, o = bulbAt(t);
+  for (let i = 0; i < n; i++) {                         // the bulb throws a burst of rays, wider the further they run, cut in three goes
+    const an = i / n * TAU + .004 * fx(i, 40), c = Math.cos(an), s = Math.sin(an);
+    for (const [j, r0, r1, w] of [[0, 112, 186, 4], [1, 196, 318, 5.6], [2, 330, 480, 6.4], [3, 494, 640, 6]]) {
+      if (i % 2 && !j) continue; let p = r0 + 9 * fx(i, 42 + j) + (i % 2 ? 14 : 0), q = r1 + 10 * fx(i, 50 + j);
+      const clip = (lim, o, k) => { if (k > 1e-3) q = Math.min(q, (lim - o) / k); }; clip(398, o.y, s); clip(704, o.x, c); clip(-139, -o.y, -s); clip(-19, -o.x, -c); if (s > -.1) clip(334, o.x, c);
+      if (q - p > 42) gouge(K, seg(o.x + c * p, o.y + s * p, o.x + c * q, o.y + s * q), w, 1000 + i * 12 + j, .8, .12);
+    }
+  }
+  for (let i = 0; i < 46; i++) {                        // low flat cuts where the wall meets the counter
+    const v = R(i, 11), y = 1032 - 118 * v * v, right = i % 3, x = right ? 446 + 240 * R(i, 12) : 196 + 60 * R(i, 12), l = (right ? 60 : 34) * (.6 + R(i, 13)) * (1 - .4 * v);
+    gouge(K, [[x, y], [x + l / 2, y + 1.6 * fx(i, 14)], [Math.min(702, x + l), y]], 3.2 - 1.6 * v, 2400 + i, .4, .5);
+  }
+}
+const bulbAt = (t) => { const a = .05 * Math.sin(t * 2.3 + .6), l = 222; return { a, x: 130 + Math.sin(a) * l, y: 104 + Math.cos(a) * l }; };
+function bulb(t) {
+  const b = bulbAt(t); ink(); blob(K, b.x, b.y, 112, 100, 31, .02);
+  both((c) => { c.save(); c.translate(b.x, b.y); c.rotate(-b.a); });
+  ink(O); blob(O, 0, 4, 62, 62, 32, .03);
+  cut(); for (let i = 0; i < 46; i++) {                 // the glow, three rings of cuts
+    const an = i / 46 * TAU + .02 * fx(i, 33); if (Math.abs(((an + Math.PI / 2 + 9.42) % TAU) - Math.PI) < -1) continue;
+    const up = Math.sin(an) < -.93; if (up) continue;
+    const c = Math.cos(an), s = Math.sin(an), k = i % 2, r0 = 37 + 3 * R(i, 34), r1 = (k ? 66 : 92) + 5 * rc(i, 35);
+    gouge(K, seg(c * r0, 4 + s * r0, c * r1, 4 + s * Math.min(r1, 84)), k ? 4.6 : 6, 2600 + i, .25, .8);
+  }
+  cut(); gouge(K, [[0, -222], [1.2, -130], [0, -44]], 4.4, 2700, .02, .02);
+  ink(); blob(K, 0, 3, 33, 35, 36, .02);
+  cut(); blob(K, 0, 5, 27, 28, 37, .025); poly(K, [[-12, -16], [12, -16], [10, -30], [-10, -30]]); K.fill();
+  cut(O); blob(O, 0, 4, 29, 30, 38, .01);
+  ink(); poly(K, [[-12, -23], [12, -23], [10, -46], [-10, -46]]); K.fill();
+  cut(); for (let i = 0; i < 3; i++) gouge(K, seg(-10, -27 - i * 6.5, 10, -29 - i * 6.5), 2.6, 2710 + i, .2, .2);
+  ink(); gouge(K, [[-7, -20], [-8, 2], [-4, 9], [0, 0], [4, 9], [8, 2], [7, -20]], 3, 2720, .05, .05); gouge(K, arc(0, 5, 21, 22, .2, 1.5), 3, 2721);
+  both((c) => c.restore());
+}
+function awning(t) {
+  const n = 8, w = W / n, sway = (i) => 2.2 * Math.sin(t * 2 + i * .8);
+  for (let i = 0; i < n; i++) {
+    const x = i * w, b = 128 + sway(i), shape = [[x, 0], [x + w, 0], [x + w, 96]].concat(arc(x + w / 2, 94, w / 2, b - 94, 0, Math.PI, 14));
+    ink(); K.lineWidth = 9; poly(K, shape); K.fill(); K.stroke();
+    cut(); gouge(K, arc(x + w / 2, 94, w / 2 - 3, b - 98, 0, Math.PI), 6, 3000 + i, .04, .04);
+    const inner = [[x + 3, 12], [x + w - 3, 12], [x + w - 5, 92]].concat(arc(x + w / 2, 92, w / 2 - 8, b - 106, 0, Math.PI, 14));
+    if (i % 2 === 0) {
+      ink(O); poly(O, inner); O.fill(); cut(); poly(K, inner); K.fill(); ink();
+      for (let j = 0; j < 9; j++) { const u = (j + .5) / 9, px = x + 5 + u * (w - 10), e = Math.abs(u - .5) * 2; gouge(K, [[px, 10], [px + 2 * fx(i, j), 44], [px + 1, 52 + 26 * e + 8 * fx(j, i)]], 2.6 + 4.4 * e * e, 3020 + i * 20 + j, .01, .9); }
+      for (let j = 0; j < 6; j++) { const px = x + 14 + j * 12.4; gouge(K, seg(px, 100, px + (j - 2.5) * -1, 115 - Math.abs(j - 2.5) * 3), 3, 3200 + i * 8 + j, .1, .8); }
+    } else {
+      cut(); for (let j = 0; j < 8; j++) { const u = (j + .5) / 8, px = x + 5 + u * (w - 10), e = 1 - Math.abs(u - .5) * 2; gouge(K, [[px, 12], [px + 1.5 * fx(i, j), 50], [px, 60 + 24 * e + 6 * fx(j, i)]], 2.2 + 4 * e, 3020 + i * 20 + j, .3, .7); }
+      for (let j = 0; j < 5; j++) { const px = x + 18 + j * 13.5; gouge(K, seg(px, 98, px, 114 - Math.abs(j - 2) * 4), 3, 3200 + i * 8 + j, .4, .5); }
+    }
+  }
+  ink(); gouge(K, curve([[10, 91], [180, 93], [360, 90], [540, 93], [710, 91]]), 5, 3300, .01, .01);
+  cut(); gouge(K, curve([[14, 87], [180, 88], [360, 86], [540, 89], [706, 87]]), 2.6, 3301, .01, .01);
+}
+
+// ---------- the counter ----------
+const KNOTS = [[210, 1135, 1], [560, 1206, 1.15], [30, 1232, .8]];
+const grainY = (x, y) => { let d = 0; for (const [a, b, k] of KNOTS) d += (y >= b ? 1 : -1) * 22 * k * Math.exp(-Math.pow((x - a) / (62 * k), 2)) * Math.exp(-Math.abs(y - b) / (34 * k)); return y + d + 3 * Math.sin(x * .011 + y * .05); };
+function counter() {
+  ink(O); O.fillRect(13, 1042, W - 26, H - 1056);
+  ink(); K.fillRect(13, 1036, W - 26, H - 1050);
+  cut(); gouge(K, curve([[14, 1043], [240, 1042], [480, 1044], [706, 1042]]), 6.5, 4000, .005, .005);
+  for (let r = 0; r < 4; r++) for (let x = 10 - 60 * R(r, 2), i = 0; x < 706; i++) {   // the worn front edge of the top board
+    const l = 70 + 120 * R(r, i, 3); const a = Math.max(14, x), b = Math.min(706, x + l), y = 1053 + r * 7.4; if (b - a > 14) gouge(K, [[a, y + fx(i, r)], [(a + b) / 2, y + 1.4 * fx(i, r + 9)], [b, y]], 5.4, 4010 + r * 30 + i, .16, .16); x += l + 3 + 7 * R(r, i, 4); }
+  for (let i = 0, y = 1096; y < 1262; i++, y += 8.6) for (let x = 14 - 90 * R(i, 5), j = 0; x < 706; j++) {
+    const l = 60 + 190 * R(i, j, 6), a = Math.max(15, x), b = Math.min(705, x + l), p = [];
+    if (Math.abs(y - 1170) > 6 && b - a > 18) { for (let k = 0; k <= 12; k++) { const q = lerp(a, b, k / 12); p.push([q, grainY(q, y)]); } gouge(K, p, 2.4 + 3.4 * R(i, j, 7) + (y < 1110 ? -1 : 0), 4200 + i * 20 + j, .4, .45); }
+    x += l + 8 + 26 * R(i, j, 8);
+  }
+  for (const [x, y, k] of KNOTS) { ink(); blob(K, x, y, 25 * k, 15 * k, 41, .08); cut(); K.lineWidth = 3; for (let r = 0; r < 3; r++) gouge(K, arc(x + r, y, (20 - r * 7) * k, (11.5 - r * 4) * k, r * 2, r * 2 + 5.4), 3, 4900 + r + Math.round(x), .2, .3); }
+}
+
+// ---------- the jar of biscuits, with the one word ----------
+function jar() {
+  const x = 120, b = 1038, shape = curve([[70, 896], [60, 914], [57, 940], [57, 1010], [62, 1034], [76, b], [164, b], [178, 1034], [183, 1010], [183, 940], [180, 914], [170, 896]], 6);
+  ink(); K.lineWidth = 16; poly(K, shape); K.stroke(); K.fill();
+  cut(); K.lineWidth = 5.5; poly(K, shape); K.stroke();
+  K.save(); O.save(); poly(K, shape); K.clip(); poly(O, shape); O.clip();
+  const bis = [[84, 926], [119, 921], [156, 927], [78, 952], [162, 953], [80, 1018], [112, 1022], [146, 1018], [170, 1022], [100, 1006], [134, 1005]];
+  bis.forEach(([bx, by], i) => { ink(); blob(K, bx, by, 23, 18, 45 + i, .03); ink(O); blob(O, bx, by, 18, 13.5, 45 + i, .03); cut(); blob(K, bx, by, 18.5, 14, 45 + i, .04); ink();
+    for (let k = 0; k < 5; k++) blob(K, bx - 9 + k * 4.6, by + (k % 2 ? -4 : 3), 1.7, 1.7, 80 + k, .2); gouge(K, arc(bx, by, 15, 10.5, .1, 1.9), 3.2, 4960 + i); });
+  ink(); gouge(K, seg(62, 914, 61, 1030), 4, 4980, .1, .1); gouge(K, seg(178, 914, 179, 1030), 5, 4981, .1, .1);
+  K.restore(); O.restore();
+  cut(); poly(K, [[69, 869], [171, 869], [174, 893], [66, 893]]); K.fill(); ink(); poly(K, [[73, 873], [167, 873], [169, 889], [71, 889]]); K.fill();
+  cut(); for (let i = 0; i < 12; i++) gouge(K, seg(77 + i * 7.8, 874, 76.5 + i * 7.9, 889), 3.6, 4985 + i, .3, .3);
+  const l = [[49, 943], [121, 940], [192, 944], [191, 997], [120, 1000], [50, 997]];
+  ink(); K.lineWidth = 9; poly(K, l); K.stroke(); cut(); poly(K, l); K.fill(); cut(O); poly(O, l); O.fill();
+  ink(); gouge(K, seg(54, 948, 187, 948), 2.6, 5010, .03, .03); gouge(K, seg(54, 993, 187, 993), 2.6, 5011, .03, .03);
+  const j = (k) => .5 * rc(5020, k), T = 954, Z = 988, let_ = (p, k) => { poly(K, p.map((q, i) => [q[0] + j(k + i), q[1] + j(k + i + 40)])); K.fill(); };   // C H A I, knife cut
+  let_([[89, 955], [89, 965], [82, 962], [74, 962], [70, 967], [70, 976], [74, 981], [82, 981], [89, 977], [89, 986], [82, 989], [71, 988], [62, 981], [61, 971], [62, 961], [70, 954], [81, 953]], 1);
+  let_([[95, T], [105, T], [104, 966], [114, 966], [113, T], [123, T], [122, Z], [123, Z + 1], [113, Z], [114, 974], [104, 974], [105, Z], [95, Z + 1], [96, 970]], 20);
+  let_([[138, T - 1], [147, T], [159, Z + 1], [149, Z], [147, 981], [137, 981], [135, Z], [126, Z + 1]], 40); cut(); poly(K, [[142, 962], [145, 974.5], [139, 974.5]]); K.fill(); ink();
+  let_([[164, T], [175, T], [174, 970], [175, Z], [164, Z + 1], [165, 971]], 60);
+}
+function cups() {                                        // clay cups resting mouth down, kept low and dark
+  [[594, 1038, 1], [655, 1038, 1], [625, 975, 1]].forEach(([x, b, k], n) => {
+    const s = [[x - 27, b], [x + 27, b], [x + 19, b - 56], [x - 19, b - 56]];
+    ink(); K.lineWidth = 11; poly(K, s); K.stroke(); K.fill(); ink(O); poly(O, s); O.fill(); cut(); poly(K, s); K.fill(); ink();
+    for (let i = 0; i < 9; i++) { const u = i / 8, y = b - 5 - u * 48, h = 27 - 8 * (b - y) / 56; gouge(K, curve([[x + h + 1, y], [x + h * .4, y + 3.4], [x - h * (.35 - .3 * R(n, i)), y + 2.6]]), 5.6, 5100 + n * 20 + i, .02, .95); gouge(K, seg(x - h - 1, y, x - h + 9, y + 2), 2.8, 5180 + n * 20 + i, .02, .9); }
+    gouge(K, seg(x - 27, b - 11, x + 27, b - 11), 3.4, 5250 + n, .05, .05);
+  });
+}
+
+// ---------- the kettle. 0,0 is the middle of the spout's mouth ----------
+const CX = 197, PROF = [[-24, 52], [-12, 62], [4, 85], [24, 105], [50, 119], [82, 126], [110, 124], [134, 114], [152, 99], [165, 80], [173, 62]];
+const PC = curve(PROF.map(([y, h]) => [h, y]), 8);
+const hw = (y) => { for (let i = 1; i < PC.length; i++) if (PC[i][1] >= y) { const a = PC[i - 1], b = PC[i]; return lerp(a[0], b[0], clamp((y - a[1]) / (b[1] - a[1]))); } return 62; };
+const BODY = PC.map(([h, y]) => [CX + h, y]).concat([[CX + 48, 176], [CX - 48, 176]], PC.map(([h, y]) => [CX - h, y]).reverse());
+const SPOUT = curve([[118, 100], [88, 93], [63, 68], [50, 36], [38, 11], [20, -5], [0, 0]], 12), MOUTH = [-.956, .292];
+const SW = walk(SPOUT, 4), spoutW = (s) => lerp(56, 25, Math.pow(clamp(s / .62), .8)) + 5 * Math.pow(clamp((s - .84) / .16), 2);
+SW[SW.length - 1].nx = -MOUTH[1]; SW[SW.length - 1].ny = MOUTH[0];
+const lat = (v, q) => [CX + q * hw(v), v + 13 * Math.sqrt(Math.max(0, 1 - q * q)) - 5];
+const latLine = (v, q0, q1, n = 16) => Array.from({ length: n + 1 }, (_, i) => lat(v, lerp(q0, q1, i / n)));
+const BAIL = (deg) => arc(CX, 0, 88, 130, Math.PI, TAU, 40).map(([x, y]) => { const r = rot(x - CX, y, -deg * Math.min(1, -y / 60)); return [CX + r[0], r[1]]; });
+function kettle(p) {
+  K.save(); K.translate(p.x, p.y); K.rotate(-p.tilt * Math.PI / 180); O.save(); O.translate(p.x, p.y); O.rotate(-p.tilt * Math.PI / 180);
+  const bail = walk(BAIL(p.lag), 5), lid = -p.lid;
+  // clear a black bed so the kettle stands off the sky and the awning
+  ink(); K.lineJoin = 'round'; K.lineWidth = 28; poly(K, BODY); K.fill(); K.stroke(); band(K, SW, (s) => spoutW(s) + 26); band(K, bail, () => 44); blob(K, CX, -40 + lid, 76, 58, 51, .01);
+  cut(O); poly(O, BODY); O.fill(); band(O, SW, (s) => spoutW(s) + 14); band(O, bail, () => 30); blob(O, CX, -40, 66, 48, 51, .01);
+  // the far side of the handle first, wire arms then the black grip
+  cut(); band(K, bail, () => 9.5); band(K, bail.slice(9, -9), (s) => 30 * Math.pow(Math.sin(Math.PI * clamp(s * .94 + .03)), .16));
+  ink(); band(K, bail.slice(10, -10), (s) => 21 * Math.pow(Math.sin(Math.PI * clamp(s * .94 + .03)), .16));
+  cut(); const g = bail.slice(14, -14); gouge(K, g.map((q) => [q.x + q.nx * -4.6, q.y + q.ny * -4.6]), 4.2, 6000, .3, .5);
+  for (let i = 0; i < 2; i++) for (let k = 0; k < 3; k++) { const q = bail[i ? bail.length - 13 - k * 2 : 12 + k * 2]; gouge(K, seg(q.x - q.nx * 10, q.y - q.ny * 10, q.x + q.nx * 10, q.y + q.ny * 10), 2.8, 6010 + i * 5 + k, .3, .3); }
+  // body
+  cut(); poly(K, BODY); K.fill();
+  K.save(); poly(K, BODY); K.clip(); ink();
+  for (let i = 0, v = -20; v < 184; i++, v += 8.8) {     // shadow runs in from the right and thins out over the belly
+    const low = clamp((v - 70) / 110), qs = Math.max(-1, (v > 138 ? -1.4 : .02) - .9 * low * low + .1 * fx(i, 60) + .03 * rc(i, 61) + [-.34, .16, 0, .24][i % 4]), w = walk(latLine(v, 1.02, qs, 26), 5);
+    band(K, w, (s) => (v > 138 ? 8 : 10.2 - 1.2 * (1 - low)) * Math.pow(1 - s, v > 138 ? .12 : .8 - .25 * low) * (1 + .1 * fx(i * 40 + Math.round(s * 30), 62) + .06 * rc(i * 40 + Math.round(s * 30), 63)));
+    if (v > 6) gouge(K, latLine(v + 2, -1.02, -.72 + .14 * fx(i, 64) + .34 * low, 8), 5.2 + 3 * low, 6100 + i, .01, .95);
+  }
+  cut(); gouge(K, curve([lat(30, .8), lat(62, .85), lat(98, .86), lat(128, .83)]), 5.5, 6201, .45, .45);                  // light bounced back on the far side
+  ink(); gouge(K, latLine(7, -1.02, 1.02), 4, 6210, .01, .01); cut(); gouge(K, latLine(2, -.97, 1), 3.4, 6211, .02, .3); ink(); gouge(K, latLine(-4, -1, 1.02), 3.4, 6212, .01, .01);
+  cut(); K.lineWidth = 10; poly(K, BODY); K.stroke();    // one clean cut all the way round holds the outline
+  K.restore();
+  // spout, over the body
+  ink(); band(K, SW, (s) => spoutW(s) + 10 * clamp((1 - s) * 8)); const col = [[lerp(SW[0].x, SW[1].x, .5) + 15, SW[0].y + 1]], b0 = SW[0]; for (const e of [1, .7, 0, -.7, -1]) col.push([b0.x - b0.ny * 0 + 13 * (1 - e * e), b0.y + b0.ny * 27 * e]);
+  gouge(K, curve(col.slice(1)), 9, 6280, .02, .02); cut(); band(K, SW, spoutW); gouge(K, curve(col.slice(1).map(([x, y]) => [x - 6, y])), 8, 6281, .05, .05);
+  K.save(); ink(); const up = SW.length - 1;
+  for (let i = 2; i < up - 4; i++) { const q = SW[i], h = spoutW(q.s) / 2, d = 1 + .22 * fx(i, 66) + .08 * rc(i, 67);       // rings of cuts round the pipe, dark underneath
+    if (i % 2 === 0) gouge(K, curve([[q.x - q.nx * -h, q.y - q.ny * -h], [q.x + q.nx * h * .35 - q.ny * 3, q.y + q.ny * h * .35 + q.nx * 3], [q.x - q.nx * h * .25 * d, q.y - q.ny * h * .25 * d]], 5), 5.6, 6300 + i, .01, .95); }
+  const lip = SW[up - 3], lh = spoutW(lip.s) / 2; gouge(K, seg(lip.x + lip.nx * lh, lip.y + lip.ny * lh, lip.x - lip.nx * lh, lip.y - lip.ny * lh), 3.4, 6390, .05, .05);
+  K.restore();
+  // ears, collar, lid and knob
+  for (const s of [-1, 1]) { ink(); blob(K, CX + s * 87, 6, 13, 13, 52, .03); cut(); blob(K, CX + s * 87, 6, 9, 9, 53, .04); ink(); blob(K, CX + s * 87, 6, 3.6, 3.6, 54, .1); }
+  const dome = (g) => arc(CX, -30 + lid, 58 - g, 37 - g, Math.PI, TAU, 24);
+  ink(); poly(K, [[CX - 64, -38 + lid * .4], [CX + 64, -38 + lid * .4], [CX + 64, -16], [CX - 64, -16]]); K.fill();
+  cut(); poly(K, dome(0)); K.fill(); blob(K, CX, -29 + lid, 62, 7, 55, .01); ink();
+  for (let i = 0; i < 9; i++) { const a = -.08 - i * .2, r = 1 - i * .012; gouge(K, curve([[CX + Math.cos(a) * 57 * r, -30 + lid + Math.sin(a) * 36], [CX + Math.cos(a) * 36, -31 + lid + Math.sin(a) * 26], [CX + Math.cos(a) * 14, -33 + lid + Math.sin(a) * 21]], 5), 7.4 - i * .62, 6400 + i, .01, .95); }
+  gouge(K, arc(CX, -34 + lid, 60, 6, 0.02, Math.PI - .02), 4.6, 6420, .03, .03);
+  cut(); blob(K, CX, -20, 57, 5, 56, .01);
+  ink(); blob(K, CX, -76 + lid, 16, 14, 57, .02); cut(); blob(K, CX, -77 + lid, 13.5, 11.5, 58, .03); ink(); blob(K, CX + 1.5, -75.5 + lid, 10, 8.4, 59, .03); cut(); gouge(K, arc(CX, -76 + lid, 6, 5, 3.3, 5), 3, 6430);
+  K.restore(); O.restore();
+}
+function rush(p, t) {                                    // cuts that trail the kettle when it drops in and when it climbs
+  cut();
+  if (p.far > .02) for (let i = 0; i < 7; i++) { const x = p.x + 60 + i * 36, y = p.y - 150 - 12 * R(i, 71) + 8 * i; gouge(K, seg(x, y, x + 150 * p.far + 50, y - 220 * p.far - 70), 8, 6500 + i, .7, .3); }
+  if (p.speed > .25) for (let i = 0; i < 6; i++) { const x = 500 + i * 33, y = p.y + 92 - i * 13 + 16 * R(i, 72); gouge(K, seg(x, y + (42 + 60 * R(i, 73)) * p.speed + 30, x, y + 14), 5.5 * p.speed, 6520 + i, .85, .12); }
+}
+
+// ---------- the chai, falling ----------
+function pour(t, p) {
+  const s = stream(t);
+  if (s) {
+    const L = [], Rr = [], a = [], w = (y) => lerp(20, 16, clamp((y - s.top) / 420)) * (1 + .07 * Math.sin(y * .06 - t * 31)) * (s.falling ? 1 : 1 + .5 * Math.exp((y - s.bot) / 7));
+    const tail = (y) => s.free ? Math.pow(clamp((y - s.top) / 70), .55) : 1, nose = (y) => s.falling ? Math.pow(clamp((s.bot - y) / 22), .5) : 1;
+    const [ux, uy] = rot(-3.6, -11.5, p.tilt), [lx, ly] = rot(3.6, 11.5, p.tilt);
+    const edge = (e) => { const l = [], r = []; for (let y = s.top; y <= s.bot + .01; y += Math.min(6, Math.max(.5, s.bot - y))) { const k = w(y) / 2 * tail(y) * nose(y) + e, x = wob(y, t, s); if (s.free || y > s.top + 13) { l.push([x - k + .5 * rc(700, y | 0), y]); r.push([x + k + .5 * rc(701, y | 0), y]); } if (y >= s.bot) break; }
+      if (!s.free) { l.unshift([p.x + ux - e, p.y + uy]); r.unshift([p.x + lx + e * .6, p.y + ly]); } return l.concat(r.reverse()); };
+    ink(); poly(K, edge(11)); if (s.bot - s.top > 30) K.fill(); cut(O); poly(O, edge(9)); O.fill();
+    cut(); poly(K, edge(3.4)); K.fill(); ink(O); poly(O, edge(0)); O.fill();
+    const len = s.bot - s.top - 20; ink();               // flow lines that run down the ribbon
+    for (let k = 0; k < 3; k++) for (let n = -1; n < len / 150 + 1; n++) {
+      const y0 = s.top + 16 + n * 150 + ((t * 760 + k * 57) % 150), y1 = y0 + [136, 104, 70][k], pts = []; const o = [.25, -.2, .02][k];
+      for (let y = Math.max(s.top + 14, y0); y <= Math.min(s.bot - 3, y1); y += 8) pts.push([wob(y, t, s) + o * w(y) + 1.1 * Math.sin(y * .05 + k), y]);
+      if (pts.length > 3) { if (k === 2) { cut(O); gouge(O, pts.map(([x, y]) => [x - 5.5 + (k - 2), y]), 3, 7050 + n, .5, .5); ink(); } else gouge(K, pts, [5, 4][k], 7000 + k * 20 + n, .3, .7); }
+    }
+  }
+  if (t > 2.25 && t < 2.45) { const y = lerp(p.y + 24, surface(t), Math.pow(ramp(t, 2.25, 2.45), 2)), d = (c, k, id) => { poly(c, [[360, y - 17 - k * 1.5]].concat(arc(360, y, 7 + k, 8 + k, -.5, Math.PI + .5, 14))); c.fill(); }; cut(); d(K, 3); ink(O); d(O, 0); }
+}
+
+// ---------- the cutting chai glass ----------
+function glass(t, p) {
+  const y0 = 840, y1 = 1040, s = surface(t), f = fill(t), inX = (y) => half(y) - 10.5, out = [[360 - 75, RIM], [360 + 75, RIM], [360 + 60, 1030], [360 + 55, y1], [360 - 55, y1], [360 - 60, 1030]];
+  ink(); K.lineWidth = 18; poly(K, out); K.fill(); K.stroke(); blob(K, 360, RIM, 84, 18, 90, .0); cut(O); poly(O, out); O.fill();
+  cut(); gouge(K, arc(360, RIM, 71, 8, Math.PI, TAU), 3.6, 8000, .05, .05);
+  const inner = [[360 - inX(RIM), RIM - 9], [360 + inX(RIM), RIM - 9], [360 + inX(FLOOR), FLOOR], [360 - inX(FLOOR), FLOOR]];
+  const ribs = [-.93, -.74, -.47, -.16, .16, .47, .74, .93];
+  K.save(); O.save(); poly(K, inner); K.clip(); poly(O, inner); O.clip();
+  cut(); ribs.forEach((u, i) => { if (i === 3 || i === 4) return; gouge(K, seg(360 + u * 62, 882, 360 + u * 47, FLOOR), i < 3 ? 4.6 : 3, 8010 + i, .25, .1); });     // ribs of the empty glass
+  K.restore(); O.restore();
+  K.save(); O.save(); poly(K, inner); K.clip(); poly(O, inner); O.clip();
+  if (f > .004) {
+    const h = inX(s), chai = [[360 - h, s], [360 + h, s], [360 + inX(FLOOR), FLOOR], [360 - inX(FLOOR), FLOOR]];
+    ink(O); O.fillRect(270, s - 2, 180, 200); cut(); poly(K, chai); K.fill(); ink();
+    if (FLOOR - s > 14) {
+      for (let i = 0; i < ribs.length; i++) { const u = ribs[i], a = Math.max(s + 14, 880); gouge(K, seg(360 + u * half(a) * .86, a, 360 + u * 48.5, FLOOR + 2), 4.2 + 2.4 * Math.max(0, u), 8040 + i, .3, .08); }
+      for (let i = 0; i < 12; i++) { const y = FLOOR - 4 - i * 11, u = .86 - .04 * R(i, 81); if (y > s + 16) gouge(K, seg(360 + inX(y) + 1, y, 360 + inX(y) * (.5 - .12 * (i % 2)), y + 3), 5, 8060 + i, .01, .95); }
+      cut(O); for (const [u, w] of [[-.6, 6], [-.32, 3.4], [.31, 2.6]]) { const a = Math.max(s + 18, 892); if (FLOOR - a > 12) gouge(O, seg(360 + u * half(a) * .86, a, 360 + u * 48.5, FLOOR - 5), w, 8080 + Math.round(u * 10), .3, .2); }
+    }
+    // froth. a raft of bubbles that never leaves the glass
+    const th = 4 + 9 * ramp(f, 0, .5); ink(); blob(K, 360, s + 3, h + 2, th + 5, 91, .01); cut(); blob(K, 360, s + 1, h - 1.5, th, 92, .02); cut(O); O.fillRect(270, s - 24, 180, 24 + th * .9);
+    ink(); for (let i = 0; i < 15; i++) { const a = i * 2.4 + .3 * fx(i, 82), r = Math.sqrt((i + 5) / 20), q = 2.4 + 3 * R(i, 84), bx = 360 + Math.cos(a) * r * (h - 9), by = s + 1 + Math.sin(a) * r * (th - 4); if (Math.abs(bx - 360) > (t < 2.2 ? 17 : 0)) { K.lineWidth = 1.9; K.beginPath(); K.arc(bx + .6 * rc(i, 85), by, q, 0, TAU); K.stroke(); } }
+    gouge(K, arc(360, s + 1, h - 6, th - 2, .25, 2.9), 2.6, 8100, .2, .2);
+  }
+  K.restore(); O.restore(); pour(t, p); K.save(); O.save(); poly(K, inner); K.clip(); poly(O, inner); O.clip();
+  if (t > .62 && t < 2.2) {                              // where the stream lands
+    const k = ramp(t, .62, .8), first = 1 - ramp(t, .8, .95); ink(); gouge(K, arc(360, s + 1, 15 + 3 * rc(9, 1), 4.5, 0, Math.PI), 3, 8120, .2, .2);
+    if (f > .12) gouge(K, arc(360, s + 2, 27 + 3 * rc(9, 2), 7, .2, Math.PI - .2), 2.4, 8121, .3, .3);
+    if (first > 0) for (let i = 0; i < 8; i++) {   // a crown of chai thrown up off the floor of the glass
+      const e = i % 2 ? 1 : -1, j = i >> 1, dx = 13 + j * 9.5, up = [58, 44, 31, 16][j] * first * (1 + .12 * rc(i, 86)), p = curve([[360 + e * (5 + j * 5), s + 2], [360 + e * (8 + j * 7), s - up * .6], [360 + e * dx, s - up]], 6), z = [4.4, 3, 3.8, 2.6][j];
+      cut(); gouge(K, p.slice().reverse(), 9, 8140 + i, .5, .02); ink(O); gouge(O, p.slice().reverse(), 6, 8140 + i, .5, .02);
+      const x = 360 + e * (dx + 4), y = s - up - 11; cut(); blob(K, x, y, z + 2, z + 3, 93 + i, .1); ink(O); blob(O, x, y, z, z + 1, 93 + i, .1); }
+  }
+  if (t > 2.45 && t < 3) { const k = ramp(t, 2.45, 2.95); ink(); for (let i = 0; i < 2; i++) gouge(K, arc(360, s + 1, 12 + 40 * k + i * 12, 2.5 + 7 * k + i, 0, TAU), 3.4 * (1 - k) + .8, 8130 + i, .05, .05); }
+  K.restore(); O.restore();
+  // walls, foot and front rim, the brightest cuts down here
+  cut(); const wall = (q) => curve([[360 + q * 72, RIM], [360 + q * 67.5, 900], [360 + q * 61.5, 970], [360 + q * 56.5, 1030]]);
+  gouge(K, wall(-1), 9, 8200, .01, .01); gouge(K, wall(1), 7.6, 8201, .01, .01);
+  ink(); poly(K, [[360 - 52, FLOOR], [360 + 52, FLOOR], [360 + 51, 1037], [360 - 51, 1037]]); K.fill(); cut();
+  gouge(K, curve([[360 - 58, 1035], [360, 1038], [360 + 58, 1035]]), 6, 8203, .02, .02); for (let i = 0; i < 8; i++) gouge(K, seg(360 - 44 + i * 12.4, 1032, 360 - 43 + i * 12.4, 1023), 5, 8210 + i, .3, .3);
+  ink(); gouge(K, arc(360, RIM + 1, 71, 8.5, 0, Math.PI), 9, 8220, .03, .03); cut(); gouge(K, arc(360, RIM, 72.5, 8.5, -.1, Math.PI + .1), 5.4, 8221, .02, .02);
+  gouge(K, [[360 - 56, 868], [360 - 54, 892]], 4, 8222); 
+}
+
+// ---------- steam, cut as scrolls ----------
+function scroll(stem, cx, cy, r, dir, a0, turns, wide, grow, t, id) {
+  if (grow <= .04) return; const sw = (y) => 5 * Math.sin(t * 2.1 + y * .012 + id) * clamp((840 - y) / 160);
+  const pts = stem.slice(); for (let i = 0; i <= turns * 10; i++) { const u = i / (turns * 10), a = a0 + dir * u * turns * TAU, q = r * (1 - .84 * Math.pow(u, .85)); pts.push([cx + Math.cos(a) * q, cy + Math.sin(a) * q]); }
+  const size = lerp(.2, 1, grow), [bx, by] = stem[0], shown = clamp(.62 + grow * .5);      // a whole curl from the start, small at the rim, then larger
+  const full = walk(curve(pts.map(([x, y]) => [bx + (x - bx) * size + sw(y) * size, by + (y - by) * size]), 8), 5 * size);
+  for (let k = 0; k < 14; k++) for (let i = 1; i < full.length - 1; i++) for (const c of ['x', 'y', 'nx', 'ny']) full[i][c] = (full[i - 1][c] + full[i][c] * 2 + full[i + 1][c]) / 4;      // no kink where stem meets curl
+  const n = Math.max(5, Math.round(full.length * shown)), w = full.slice(0, n);
+  const wid = (q) => wide * Math.pow(size, .8) * Math.pow(clamp(q.s / .3), .7) * lerp(1, .3, ease(ramp(q.s, .55, 1))) * Math.pow(clamp((shown - q.s) / .1), .6) + .6;
+  const go = (f, o = () => 0) => { const l = [], rr = []; for (const q of w) { const h = f(q) / 2, k = o(q); l.push([q.x + q.nx * (k + h), q.y + q.ny * (k + h)]); rr.push([q.x + q.nx * (k - h), q.y + q.ny * (k - h)]); } poly(K, l.concat(rr.reverse())); K.fill(); };
+  ink(); go((q) => wid(q) + 11); cut(O); cut(); go((q) => wid(q) * (1 + .05 * rc(id, Math.round(q.s * 40))));
+  ink(); for (const [o, k] of [[-.2, .15], [.17, .12]]) go((q) => { const v = wid(q); return v < 13 ? 0 : k * v * Math.pow(Math.abs(Math.sin(q.s * 9 + o * 20 + t * .6)), .35); }, (q) => wid(q) * o);
+}
+function steam(t) {
+  const g = (a, b) => { const u = ramp(t, a, b); return 1 - Math.pow(1 - u, 1.7); };
+  scroll([[334, 846], [318, 808], [292, 806]], 270, 776, 32, 1, 1.2, 1.4, 22, g(2.28, 3.4), t, 3);
+  scroll([[394, 846], [420, 800], [486, 786], [556, 768]], 568, 688, 78, -1, 1.35, 1.65, 44, g(2.44, 3.45), t, 2);
+  scroll([[362, 848], [352, 800], [374, 748], [420, 696], [434, 644]], 404, 566, 47, 1, 1.75, 1.75, 38, g(2.46, 3.4), t, 1);
+}
+
+// ---------- printing ----------
+const lat2 = (x, y, s) => { const xi = Math.floor(x), yi = Math.floor(y); let u = x - xi, v = y - yi; u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v); const a = R(xi, yi, s), b = R(xi + 1, yi, s), c = R(xi, yi + 1, s), d = R(xi + 1, yi + 1, s); return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v; };
+const N = PW * PH, GRAIN = new Float32Array(N), FLECK = new Float32Array(N), EDGE = new Float32Array(N), PAPER = new Float32Array(N);
+for (let j = 0, i = 0; j < PH; j++) for (let k = 0; k < PW; k++, i++) {
+  const x = k / S, y = j / S, warp = lat2(x * .007, y * .0017, 1) * 9 + lat2(x * .02, y * .004, 2) * 1.4, u = x * .085 + warp, f = Math.abs(u - Math.floor(u) - .5) * 2;
+  const on = clamp((lat2(x * .013, y * .0035, 3) - .34) * 3), hair = lat2(x * .8, y * .018, 4);
+  GRAIN[i] = on * clamp((f - .84) * 8) * (.66 + .5 * lat2(x * .3, y * .03, 5)) + clamp((hair - .84) * 5) * .62 * clamp((lat2(x * .01, y * .006, 6) - .35) * 2.5);
+  GRAIN[i] *= clamp((y - 400) / 60, .55, 1) * clamp((1042 - y) / 8) * clamp((y - 128) / 8);   // the awning and the counter have their own cuts
+  const cl = clamp((lat2(x * .018, y * .018, 7) - .38) * 2.2); FLECK[i] = clamp((lat2(x * .46, y * .34, 8) - .925 + .035 * cl) * 14) * (.55 + .45 * cl) * 1.05;
+  EDGE[i] = (lat2(x * .42, y * .42, 9) - .5) * .5 + (lat2(x * .12, y * .12, 10) - .5) * .22;
+  PAPER[i] = (lat2(x * .7, y * .2, 11) - .5) * 4 + (lat2(x * .2, y * .6, 12) - .5) * 4 + (lat2(x * .01, y * .01, 13) - .5) * 9 + (R(k, j, 14) - .5) * 5;
+}
+function press(L) { B.globalCompositeOperation = 'copy'; B.filter = 'blur(' + (.75 * S) + 'px)'; B.drawImage(L.canvas, 0, 0); B.filter = 'none'; return B.getImageData(0, 0, PW, PH).data; }
+function print() {
+  const k = press(K), o = press(O), img = vx.createImageData(PW, PH), q = img.data;
+  const ox = Math.round((2.4 + .5 * rc(901)) * S), oy = Math.round((-2.2 + .6 * rc(902)) * S);      // the second block, never quite in register
+  const ax = R(903, 0, DR) * PW | 0, ay = R(904, 0, DR) * PH | 0, gk = .95 + .12 * rc(905);
+  for (let j = 0, i = 0; j < PH; j++) { const fr = ((j + ay) % PH) * PW, or = j - oy; for (let x = 0; x < PW; x++, i++) {
+    let fxi = x + ax; if (fxi >= PW) fxi -= PW; const fl = FLECK[fr + fxi], ed = EDGE[fr + fxi], gr = GRAIN[i] * gk, m = i * 4;
+    const px = x - ox; let a = k[m + 3] / 255, b = or >= 0 && or < PH && px >= 0 && px < PW ? o[(or * PW + px) * 4 + 3] / 255 : 0;
+    a = a < .02 ? 0 : clamp((a + ed * .8 - fl * .75 - gr * .62 - .4) * 5); b = b < .02 ? 0 : clamp((b + ed - fl * .6 - gr * .6 - .34) * 4) * (.93 + ed * .35);
+    const p = PAPER[i]; let r = 242 + p, g = 230 + p, l = 205 + p * .8;
+    r += (203 + p - r) * b; g += (108 + p - g) * b; l += (41 + p * .6 - l) * b;
+    const tone = 4 + ed * 14; r += (22 + tone - r) * a; g += (18 + tone - g) * a; l += (16 + tone - l) * a;
+    q[m] = r; q[m + 1] = g; q[m + 2] = l; q[m + 3] = 255;
+  } }
+  vx.putImageData(img, 0, 0);
+}
+let shown = -1;
+const timeOf = (t) => Math.floor(clamp(t, 0, 3.999) * 8 + 1e-6) / 8 + .045;       // 8 drawings a second
+window.seek = (t) => {
+  const d = Math.floor(clamp(t, 0, 3.999) * 8 + 1e-6); if (d === shown) return; shown = DR = d; const q = timeOf(t), p = pose(q);
+  for (const c of [K, O]) { c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-over'; c.clearRect(0, 0, PW, PH); c.setTransform(S, 0, 0, S, 0, 0); c.lineJoin = 'round'; }
+  block(); for (const c of [K, O]) { c.save(); poly(c, EDGEP); c.clip(); } sky(q); awning(q); bulb(q); counter(); cups(); jar(); rush(p, q); kettle(p); glass(q, p); steam(q); K.restore(); O.restore(); print();
+};
+window.geo = (t) => { const q = timeOf(t), p = pose(q), s = stream(q), bx = BODY.concat(BAIL(p.lag).map(([x, y]) => [x + 15, y])).map(([x, y]) => p.x + rot(x, y, p.tilt)[0]); return { q, p, s, surf: surface(q), half: half(surface(q)) - 10.5, right: Math.max(...bx), end: s && wob(s.bot, q, s) }; };
+seek(0);
+if (location.hash === '#play') { const t0 = performance.now(), go = (n) => { seek(((n - t0) / 1000) % 4); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script>
+</body>
+</html>

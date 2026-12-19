@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cutting chai, HD pixel sprite 3D</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #0b1224; }
+  canvas { display: block; width: 720px; height: 1280px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="720" height="1280"></canvas>
+<script>
+// Sprites are shaded pixel by pixel on a 240 x 427 grid, each pixel with its own normal, lit by the same lamps.
+// They are scaled three times with hard edges, and the light effects go on top at full size.
+const W = 720, H = 1280, GW = 240, GH = 427, P = 3;
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d', { willReadFrequently: true }); return { c, g, w, h }; };
+const main = document.getElementById('c').getContext('2d', { willReadFrequently: true });
+
+// ---------- small maths ----------
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const mix = (a, b, k) => a + (b - a) * k;
+const ss = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const sss = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * k * (k * (k * 6 - 15) + 10); };
+const hash = (i, j = 0) => { let h = Math.imul(i | 0, 374761393) ^ Math.imul(j | 0, 668265263); h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+const vn = (x, y) => { const i = Math.floor(x), j = Math.floor(y); let u = x - i, v = y - j; u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v); return mix(mix(hash(i, j), hash(i + 1, j), u), mix(hash(i, j + 1), hash(i + 1, j + 1), u), v); };
+const fbm = (x, y) => vn(x, y) * .55 + vn(x * 2.1 + 7, y * 2.1 + 3) * .3 + vn(x * 4.3 + 1, y * 4.3 + 9) * .15;
+const lin = (h) => [1, 3, 5].map((k) => Math.pow(parseInt(h.slice(k, k + 2), 16) / 255, 2.2));
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) => (v + .5) / 16 - .5);
+
+// ---------- motion, everything from t alone ----------
+const TIP_LOW = 640, TIP_HIGH = 330, CX = 360, FLOOR = 1020, FULL = 872;
+function pose(t) {
+  const s = Math.exp(-12 * t) * Math.cos(14.5 * t) * (1 - ss(.36, .48, t));
+  const pull = sss(.70, 1.40, t), hold = ss(1.35, 1.6, t) , drift = ss(2.35, 3.0, t);
+  const y = mix(TIP_LOW, TIP_HIGH, pull) - 430 * s + hold * 3 * Math.sin((t - 1.4) * 5) * (1 - drift) + drift * 8 * Math.sin((t - 2.35) * 2.3);
+  const x = CX + 290 * s + drift * 7 * Math.sin((t - 2.35) * 1.7);
+  let deg = 0;
+  if (t < 2.05) { const k = (t - .35) / .2; if (k > 0) deg = 28 * (k < 1 ? sss(0, 1, k) : 1) + (k > .8 ? 2.4 * Math.sin((k - .8) * 5) * Math.exp(-(k - .8) * 2.2) : 0) + 2.2 * Math.sin(Math.PI * pull); }
+  else { const k = (t - 2.05) / .2; deg = 28 * (1 - sss(0, 1, k)) + (k > .75 ? -4 * Math.sin((k - .75) * 4.6) * Math.exp(-(k - .75) * 1.5) : 0); }
+  deg += -16 * s + drift * .9 * Math.sin((t - 2.35) * 2);
+  const hop = (t0, a) => t < t0 ? 0 : a * Math.abs(Math.sin((t - t0) * 24)) * Math.exp(-(t - t0) * 11);
+  return { x, y, a: deg * Math.PI / 180, wet: t >= .49 && t < LET_GO, lid: hop(.2, 13) + hop(.53, 6) + hop(2.22, 10) };
+}
+const levelAt = (t) => { const k = clamp((t - .62) / 1.5); return k < 1 ? .9 * k + .1 * k * k * (3 - 2 * k) : 1; };
+const LET_GO = 2.085;
+function streamAt(t, tip) {
+  if (t < .5 || t > 2.275) return null;
+  const surf = mix(FLOOR, FULL, levelAt(t));
+  const head = t < .62 ? mix(tip.y, surf, Math.pow((t - .5) / .12, 1.5)) : surf;
+  const top = t < LET_GO ? tip.y : mix(TIP_HIGH + 4, surf + 8, Math.pow((t - LET_GO) / .185, 1.75));
+  return { top, head, free: t >= LET_GO, surf };
+}
+function bulbAt(t) { return { x: 130 + 9 * Math.sin(t * 1.9 + .6), y: 330 + 1.5 * Math.cos(t * 3.8), k: .97 + .03 * Math.sin(t * 9) * Math.sin(t * 5.3) }; }
+
+// ---------- the lamps that fall on every sprite ----------
+let LB, LC, LS, SKY = 1;
+const out = [0, 0, 0];
+function lit(x, y, z, nx, ny, nz, r, g, b, sp = 0, gl = 20) {
+  let cr = 0, cg = 0, cb = 0, sr = 0, sg = 0, sb = 0;
+  const up = clamp(.55 - ny * .4 + nx * .22);
+  cr += .10 * up + .035; cg += .165 * up + .045; cb += .33 * up + .075;                      // dawn sky all round
+  const d = Math.max(0, nx * .80 - ny * .52 - nz * .12);
+  cr += d * .42; cg += d * .56; cb += d * .86;                                                 // dawn from the right
+  for (const L of [LB, LC, LS]) {
+    if (L.i <= 0) continue;
+    let lx = L.x - x, ly = L.y - y, lz = L.z - z; const q = Math.sqrt(lx * lx + ly * ly + lz * lz) + 1e-3; lx /= q; ly /= q; lz /= q;
+    const at = L.i / (1 + (q / L.f) * (q / L.f)), dl = Math.max(0, nx * lx + ny * ly + nz * lz) * at;
+    cr += dl * L.r; cg += dl * L.g; cb += dl * L.b;
+    if (sp) { const hx = lx, hy = ly, hz = lz + 1, hl = Math.hypot(hx, hy, hz), s = Math.pow(Math.max(0, (nx * hx + ny * hy + nz * hz) / hl), gl) * sp * at; sr += s * L.r; sg += s * L.g; sb += s * L.b; }
+  }
+  if (sp) { const s = Math.pow(Math.max(0, nx * .52 - ny * .42 + nz * .74), gl) * sp * .5; sr += s * .7; sg += s * .85; sb += s; }
+  out[0] = r * cr + sr; out[1] = g * cg + sg; out[2] = b * cb + sb;
+}
+
+// ---------- a sprite layer ----------
+class Layer {
+  constructor() { const m = mk(GW, GH); this.c = m.c; this.g = m.g; this.im = m.g.createImageData(GW, GH); this.f = new Float32Array(GW * GH * 4); this.id = new Uint8Array(GW * GH); this.bands = 20; }
+  clear() { this.f.fill(0); this.id.fill(0); }
+  // plain over blend, a is cover
+  put(i, j, r, g, b, a = 1, id = 1) {
+    if (i < 0 || j < 0 || i >= GW || j >= GH || a <= 0) return;
+    const k = (j * GW + i) * 4, f = this.f, o = f[k + 3], na = a + o * (1 - a);
+    f[k] = (r * a + f[k] * o * (1 - a)) / na; f[k + 1] = (g * a + f[k + 1] * o * (1 - a)) / na; f[k + 2] = (b * a + f[k + 2] * o * (1 - a)) / na; f[k + 3] = na;
+    if (a > .5) this.id[k >> 2] = id;
+  }
+  // dark line on the edges that turn away from the light
+  ink(k = .5) {
+    const { f, id } = this, T = [];
+    for (let j = 1; j < GH - 1; j++) for (let i = 1; i < GW - 1; i++) { const n = j * GW + i, me = id[n]; if (!me) continue; const dn = id[n + GW], rt = id[n + 1], lf = id[n - 1]; if (!dn || (dn < me && dn)) T.push(n, k); else if (!rt || !lf) T.push(n, k + .28); }
+    for (let q = 0; q < T.length; q += 2) { const n = T[q] * 4; f[n] *= T[q + 1]; f[n + 1] *= T[q + 1]; f[n + 2] *= T[q + 1] * 1.08; }
+  }
+  flush() {
+    const { f, im } = this, d = im.data, N = this.bands;
+    for (let j = 0, n = 0; j < GH; j++) for (let i = 0; i < GW; i++, n += 4) {
+      const a = f[n + 3]; if (a <= 0) { d[n + 3] = 0; continue; }
+      let r = f[n], g = f[n + 1], b = f[n + 2];
+      r = 1 - Math.exp(-1.25 * r); g = 1 - Math.exp(-1.25 * g); b = 1 - Math.exp(-1.25 * b);
+      const l = Math.pow(r * .3 + g * .59 + b * .11 + 1e-5, .4545), s = Math.max(.4, Math.floor(l * N + .5 + BAYER[(j & 3) * 4 + (i & 3)] * .16)) / N, m = s / l;
+      d[n] = Math.min(255, Math.pow(r, .4545) * m * 255); d[n + 1] = Math.min(255, Math.pow(g, .4545) * m * 255); d[n + 2] = Math.min(255, Math.pow(b, .4545) * m * 255);
+      d[n + 3] = a * 255;
+    }
+    this.g.putImageData(im, 0, 0);
+  }
+  blit(g, x = 0, y = 0) { g.imageSmoothingEnabled = false; g.drawImage(this.c, Math.round(x), Math.round(y), GW * P, GH * P); }
+}
+const props = new Layer(), kettle = new Layer(), glass = new Layer(), roof = new Layer(), lamp = new Layer(), vapour = new Layer();
+kettle.bands = 15; roof.bands = 16; glass.bands = 22;
+
+// ---------- kettle, drawn round its own spout lip at 0, 0 ----------
+const KC = [212, 54];
+const bez = (p, n) => Array.from({ length: n + 1 }, (_, i) => { const t = i / n, u = 1 - t; return [0, 1].map((k) => u * u * u * p[0][k] + 3 * u * u * t * p[1][k] + 3 * u * t * t * p[2][k] + t * t * t * p[3][k]); });
+const SPOUT = bez([[128, 96], [44, 98], [72, 8], [4.4, -12.2]], 30);
+const spoutR = (k) => mix(37, 13, Math.pow(k, .62)) + 1.6 * ss(.94, 1, k);
+const BAIL = Array.from({ length: 37 }, (_, i) => { const a = Math.PI * i / 36, c = Math.cos(a), s = Math.sin(a); return [KC[0] - Math.sign(c) * Math.pow(Math.abs(c), .72) * 106, KC[1] - 48 - Math.pow(s, .8) * 118]; });
+const TB = { d: 0, s: 0, k: 0, tx: 0, ty: 0 };
+function tube(pts, x, y) {
+  let best = 1e9; const n = pts.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i], b = pts[i + 1], ex = b[0] - a[0], ey = b[1] - a[1], q = clamp(((x - a[0]) * ex + (y - a[1]) * ey) / (ex * ex + ey * ey)), px = x - a[0] - ex * q, py = y - a[1] - ey * q, d = px * px + py * py;
+    if (d < best) { best = d; const l = Math.hypot(ex, ey); TB.k = (i + q) / n; TB.tx = ex / l; TB.ty = ey / l; TB.s = px * -TB.ty + py * TB.tx; }
+  }
+  TB.d = Math.sqrt(best); return TB;
+}
+function bodyR(y) { return y < 0 ? 135 * Math.pow(Math.max(0, 1 - Math.pow(-y / 97, 2.3)), .46) : 135 * Math.pow(Math.max(0, 1 - Math.pow(y / 122, 2.7)), .46); }
+// what the polished aluminium sees, sky above, a dark street line, the wooden counter below, the bulb on the left
+function metal(x, y, nx, ny, nz, rough, tint, warm) {
+  const rx = 2 * nz * nx, ry = 2 * nz * ny, rz = 2 * nz * nz - 1;
+  let r, g, b; const h = ry + .12 * rx;
+  const sky = ss(-.10, -.80, h), low = ss(.22, .62, h);
+  r = mix(.030, .34, sky); g = mix(.045, .46, sky); b = mix(.095, .72, sky);
+  r = mix(r, .26, low); g = mix(g, .125, low); b = mix(b, .065, low);
+  const w = Math.exp(-(Math.pow((rx - .72) / .2, 2) + Math.pow((ry + .40) / .34, 2))); r += w * .75; g += w * .85; b += w * 1.05;
+  let lx = LB.x - x, ly = LB.y - y, lz = LB.z; const q = Math.hypot(lx, ly, lz); lx /= q; ly /= q; lz /= q;
+  const c = Math.max(0, rx * lx + ry * ly + rz * lz), at = LB.i / (1 + (q / 620) * (q / 620));
+  const hot = (Math.pow(c, 26) * 2.2 + Math.pow(c, 5) * .42) * at; r += hot * 1.0; g += hot * .66; b += hot * .28;
+  let cx = LC.x - x, cy = LC.y - y, cz = LC.z; const qc = Math.hypot(cx, cy, cz); const cc = Math.max(0, (rx * cx + ry * cy + rz * cz) / qc), ac = LC.i * warm / (1 + (qc / 420) * (qc / 420));
+  const hc = (Math.pow(cc, 3) * 1.5 + Math.pow(cc, 14) * 1.2) * ac; r += hc; g += hc * .47; b += hc * .17;
+  let tx = LS.x - x, ty = LS.y - y, tz = LS.z; const qt = Math.hypot(tx, ty, tz); const tc = Math.max(0, (rx * tx + ry * ty + rz * tz) / qt), ts = Math.pow(tc, 7) * LS.i * 1.1 / (1 + (qt / 150) * (qt / 150)); r += ts; g += ts * .5; b += ts * .2;
+  lit(x, y, 0, nx, ny, nz, .62, .64, .68);
+  r = mix(r, out[0], rough) * tint; g = mix(g, out[1], rough) * tint; b = mix(b, out[2], rough) * tint;
+  out[0] = r; out[1] = g; out[2] = b;
+}
+function drawKettle(p) {
+  const L = kettle; L.clear();
+  const ti = Math.floor(p.x / P), tj = Math.floor(p.y / P), ox = p.x - ti * P, oy = p.y - tj * P, c = Math.cos(p.a), s = Math.sin(p.a);
+  const i0 = Math.max(0, ti - 12), i1 = Math.min(GW - 1, ti + 130), j0 = Math.max(0, tj - 105), j1 = Math.min(GH - 1, tj + 75);
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const wx = (i + .5) * P + ox, wy = (j + .5) * P + oy, dx = wx - p.x, dy = wy - p.y, x = dx * c - dy * s, y = dx * s + dy * c;
+    const world = (nx, ny) => [nx * c + ny * s, -nx * s + ny * c];
+    let hit = false;
+    // spout
+    if (x < 150 && y > -40 && y < 150) {
+      const T = tube(SPOUT, x, y), R = spoutR(T.k), mouth = SPOUT[30];
+      if (T.d < R && !(T.k >= 1 && (x - mouth[0]) * T.tx + (y - mouth[1]) * T.ty > 3)) {
+        const q = T.s / R, nz = Math.sqrt(Math.max(0, 1 - q * q)); let [nx, ny] = world(-T.ty * q, T.tx * q);
+        const ring = T.k > .93 ? 1.12 : T.k > .9 ? .55 : 1;
+        metal(wx, wy, nx, ny, nz, .34, ring, 1.15); L.put(i, j, out[0], out[1], out[2], 1, 2); hit = true;
+      }
+      const mx = x - mouth[0], my = y - mouth[1], ex = mx * .942 * -1 + my * -.336, ey = mx * -.336 + my * .942;
+      if ((ex / 5.5) ** 2 + (ey / 10.5) ** 2 < 1) { const c = p.wet && wy > p.y - 19 ? (wx < p.x - 5 ? CH.hi : wy < p.y - 15 ? CH.c : CH.a) : [.022, .014, .014]; L.put(i, j, c[0], c[1], c[2], 1, 2); hit = true; }
+    }
+    const bx = x - KC[0], by = y - KC[1];
+    // body, a turned shape with its rings curving round the front
+    if (by > -80 && by < 96) {
+      const R = bodyR(by);
+      if (Math.abs(bx) < R) {
+        const u = bx / R, zz = Math.sqrt(1 - u * u), dR = (bodyR(by + 1.5) - bodyR(by - 1.5)) / 3, l = Math.hypot(1, dR), yy = by - zz * 9;
+        let nx = u / l, ny = -dR / l, nz = zz / l;
+        const dent = (vn(bx * .045 + 9, yy * .055) - .5) * .20 + (vn(bx * .12, yy * .13 + 5) - .5) * .07; nx += dent; ny += dent * .6;
+        let tint = 1;
+        if (yy > 14 && yy < 17.5) tint = .55; else if (yy > 17.5 && yy < 21) { tint = 1.18; ny -= .25; }
+        if (yy > -66 && yy < -63) tint *= .62;
+        const soot = ss(48, 92, yy + (vn(bx * .07, 3) - .5) * 26); tint *= 1 - .52 * soot;
+        if (hash(Math.floor(bx / 3), Math.floor(yy / 3)) > .985) tint *= .8;
+        const m = Math.hypot(nx, ny, nz); [nx, ny] = world(nx / m, ny / m); nz /= m;
+        metal(wx, wy, nx, ny, nz, .30 + .25 * soot, tint, 1); L.put(i, j, out[0], out[1], out[2], 1, 3); hit = true;
+      }
+    }
+    // foot ring
+    if (by >= 88 && by < 98 && Math.abs(bx) < 92) { const u = bx / 92, [nx, ny] = world(u, .25); metal(wx, wy, nx, ny, Math.sqrt(1 - u * u) * .95, .5, .42, 1); L.put(i, j, out[0], out[1], out[2], 1, 3); }
+    // lid, which hops on its seat
+    const ly = by + p.lid;
+    if (by > -88 && by < -76 && Math.abs(bx) < 88) { const u = bx / 88, [nx, ny] = world(u * .95, by < -82 ? -.45 : .3); metal(wx, wy, nx, ny, Math.sqrt(1 - u * u) * .9, .3, by < -79 ? 1.1 : .55, 1); L.put(i, j, out[0], out[1], out[2], 1, 4); }
+    if (ly > -110 && ly < -85) {
+      const k = (ly + 110) / 25, R = 82 * Math.sqrt(1 - (1 - k) * (1 - k)) ;
+      if (Math.abs(bx) < R) { const u = bx / R, rim = k > .86; let nx = u * .8, ny = rim ? .1 : -.35 - .6 * (1 - k), nz = Math.sqrt(Math.max(.05, 1 - nx * nx - ny * ny)); const [a, b] = world(nx, ny); metal(wx, wy, a, b, nz, .3, rim ? 1.15 : k > .76 ? .62 : 1, 1); L.put(i, j, out[0], out[1], out[2], 1, 4); }
+    }
+    // knob
+    { const kx = bx, ky = ly + 119, R = ky > 6 ? 7 : 12.5, q = ky > 6 ? Math.abs(kx) / 7 : Math.hypot(kx, ky * 1.1) / 12.5; if (q < 1 && ky < 13 && ky > -13) { const [nx, ny] = world(kx / R, ky > 6 ? 0 : ky / 12); lit(wx, wy, 0, nx, ny, Math.sqrt(Math.max(0, 1 - q * q)), .02, .018, .022, .8, 30); L.put(i, j, out[0], out[1], out[2], 1, 5); } }
+    // bail handle, an iron hoop with a black grip
+    if (by < -34) {
+      const T = tube(BAIL, x, y), grip = T.k > .25 && T.k < .75, R = grip ? 13 - 2.2 * Math.pow(Math.abs(T.k - .5) / .25, 4) : 6.8;
+      if (T.d < R) { const q = T.s / R, nz = Math.sqrt(Math.max(0, 1 - q * q)), [nx, ny] = world(-T.ty * q, T.tx * q), gr = grip && Math.abs(((T.k * 60) % 4) - 2) < .45 ? .5 : 1;
+        if (grip) lit(wx, wy, 0, nx, ny, nz, .022 * gr, .019 * gr, .024 * gr, .5 * gr, 26); else metal(wx, wy, nx, ny, nz, .35, .42, 1);
+        L.put(i, j, out[0], out[1], out[2], 1, 6); }
+      // ears and rivets
+      for (const sx of [-104, 104]) { const ex = bx - sx * .97, ey = by + 48, q = Math.hypot(ex, ey) / 13; if (q < 1) { const [nx, ny] = world(ex / 13, ey / 13); metal(wx, wy, nx, ny, Math.sqrt(1 - q * q), .4, q < .36 ? .3 : .95, 1); L.put(i, j, out[0], out[1], out[2], 1, 7); } }
+    }
+  }
+  L.ink(.30); L.flush();
+  return [ox, oy];
+}
+
+// ---------- props on the counter ----------
+const WOOD = new Float32Array(GW * 100 * 4);
+for (let j = 0; j < 100; j++) for (let i = 0; i < GW; i++) {
+  const n = (j * GW + i) * 4, y = j + 335, front = y >= 351, bd = front ? Math.floor((y - 351) / 19) : 0, v = front ? (y - 351) % 19 : 5;
+  const off = front ? bd * 41 : 0, wob = fbm(i * .03 + off, y * .09) * 9, gr = fbm(i * .035 + off * 3, (y + wob) * .75), fine = vn(i * .25 + off, y * 1.7);
+  let k = .55 + gr * .75 + (fine - .5) * .22;
+  const kx = (hash(bd, 5) * 200 + 20 - i) / 9, ky = (v - 9) / 4, kd = Math.hypot(kx, ky); if (front && kd < 1.3) k *= .55 + .35 * Math.abs(Math.sin(kd * 7));
+  let ny = 0; if (front) { if (v === 0) { ny = -.6; k *= 1.2; } if (v === 1) k *= 1.1; if (v >= 17) { k *= .25; ny = .5; } }
+  if (front && (i === 9 + bd % 2 * 3 || i === 229 - bd % 2 * 4) && (v === 6 || v === 12)) k = .12;
+  const c = bd % 2 ? [.30, .135, .058] : [.27, .118, .05];
+  WOOD[n] = c[0] * k; WOOD[n + 1] = c[1] * k * (.94 + .1 * gr); WOOD[n + 2] = c[2] * k * (.9 + .2 * fine); WOOD[n + 3] = ny;
+}
+const soft = (x, y, cx, cy, rx, ry, k) => 1 - k * Math.exp(-(((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2) * 1.3);
+function drawCounter(p, lv) {
+  const high = clamp((1040 - p.y) / 720), kx = p.x + 205 * Math.cos(p.a), L = props;
+  for (let j = 338; j < GH; j++) for (let i = 0; i < GW; i++) {
+    const n = ((j - 335) * GW + i) * 4, x = (i + .5) * P, y = (j + .5) * P, r = WOOD[n], g = WOOD[n + 1], b = WOOD[n + 2];
+    if (j < 349) {
+      let sh = soft(x, y, 364, 1036, 78, 13, .8) * soft(x, y, 128, 1034, 86, 14, .8) * soft(x, y, 622, 1034, 84, 13, .78) * soft(x, y, 450, 1034, 95, 9, .42 * (1 - .4 * lv)) * soft(x, y, 238, 1032, 90, 9, .45);
+      sh *= soft(x, y, kx, 1030, 120 + 90 * high, 22, .72 - .5 * high);
+      lit(x, y, 0, 0, -.95, .3, r * 1.9, g * 1.9, b * 1.9, .12, 8);
+      const ca = lv * Math.exp(-(((x - 438) / 62) ** 2 + ((y - 1035) / 8) ** 2)) * (.65 + .5 * vn(x * .09, y * .3));
+      L.put(i, j, out[0] * sh + ca * .85, out[1] * sh + ca * .40, out[2] * sh + ca * .12, 1, 1);
+    } else if (j < 351) { lit(x, y, 20, 0, -.7, .7, r * 2.2, g * 2.2, b * 2.2, .3, 6); const e = .86 + .3 * hash(i >> 2, 3); L.put(i, j, out[0] * e, out[1] * e, out[2] * e, 1, 1); }
+    else { const ao = j < 354 ? .42 : 1, fall = 1 - .45 * ss(1080, 1290, y); lit(x, y, 14, 0, WOOD[n + 3], .9, r * 2, g * 1.9, b * 1.75); L.put(i, j, out[0] * ao * fall, out[1] * ao * fall, out[2] * ao * fall, 1, 1); }
+  }
+}
+const ART = {
+  C: ['..#######.', '.#########', '####...###', '###.....##', '###.......', '###.......', '###.......', '###.......', '###.......', '###.....##', '####...###', '.#########', '..#######.'],
+  H: ['###....###', '###....###', '###....###', '###....###', '###....###', '##########', '##########', '##########', '###....###', '###....###', '###....###', '###....###', '###....###'],
+  A: ['....##....', '...####...', '...####...', '..######..', '..##.###..', '..##.###..', '.##...###.', '.########.', '.########.', '###....###', '###....###', '###....###', '###....###'],
+  I: ['######', '######', '..##..', '..##..', '..##..', '..##..', '..##..', '..##..', '..##..', '..##..', '..##..', '######', '######'],
+};
+const SIGN = new Uint8Array(88 * 34);
+for (let j = 0; j < 34; j++) for (let i = 0; i < 88; i++) { const e = Math.min(i, j, 87 - i, 33 - j), corner = (Math.min(i, 87 - i) + Math.min(j, 33 - j)) < 3; SIGN[j * 88 + i] = corner ? 0 : e < 2 ? 2 : e === 4 ? 3 : 1; }
+{ let x = 17; for (const ch of 'CHAI') { const a = ART[ch]; for (const pass of [5, 4]) a.forEach((row, j) => [...row].forEach((v, i) => { if (v === '#') { const o = pass === 5 ? 1 : 0; SIGN[(10 + j + o) * 88 + x + i + o] = pass; } })); x += a[0].length + 5; } }
+function drawSign() {
+  const L = props, x0 = 76, y0 = 369;
+  for (let j = -1; j < 38; j++) for (let i = 0; i < 92; i++) { const q = soft(i, j, 48, 18, 60, 24, .9); L.put(x0 + i, y0 + j, .01, .006, .01, (1 - q) * .55); }
+  for (const cx of [x0 + 12, x0 + 75]) for (let j = 353; j < y0 + 1; j++) { lit(cx * P, j * P, 24, -.5, 0, .8, .2, .2, .22, .8, 8); const o = j % 3 === 0 ? 0 : 1; L.put(cx, j, out[0] * (o ? 1 : .35), out[1] * (o ? 1 : .35), out[2] * (o ? 1 : .35), 1, 2); if (o) L.put(cx + 1, j, out[0] * .4, out[1] * .4, out[2] * .4, 1, 2); }
+  for (let j = 0; j < 34; j++) for (let i = 0; i < 88; i++) {
+    const m = SIGN[j * 88 + i]; if (!m) continue;
+    const x = (x0 + i) * P, y = (y0 + j) * P, chip = fbm(i * .16 + 4, j * .2) > .70 && m < 4 && Math.min(i, j, 87 - i, 33 - j) < 7; let c = m === 2 ? [.30, .15, .06] : m === 3 ? [.55, .40, .18] : m === 4 ? [.95, .52, .14] : m === 5 ? [.30, .05, .03] : [.028, .12, .14];
+    if (chip && m < 4) c = [.16, .09, .06];
+    const w = .85 + .3 * vn(i * .5, j * .12), ny = m === 2 ? (j < 2 ? -.6 : j > 31 ? .6 : 0) : 0;
+    lit(x, y, 26, 0, ny, .9, c[0] * w, c[1] * w, c[2] * w, .12, 10); L.put(x0 + i, y0 + j, out[0] * 2, out[1] * 2, out[2] * 2, 1, 3);
+  }
+}
+const PILE = []; for (let r = 0; r < 7; r++) for (let k = 0; k < 4; k++) PILE.push([-54 + k * 36 + (r % 2) * 15 + (hash(r, k) - .5) * 12, 1016 - r * 17 + (hash(k, r + 9) - .5) * 8, 20 + 3 * hash(r, k + 5), hash(k + 3, r), .62 + .36 * hash(r + 2, k)]);
+function biscuit(x, y) {
+  for (let n = PILE.length - 1; n >= 0; n--) { const [cx, cy, R, tone, sq] = PILE[n], u = (x - cx) / R, v = (y - cy) / (R * sq), q = Math.hypot(u, v); if (q > 1) continue; const s = (.75 + .4 * tone) * (1.06 - v * .30 - u * .12); if (q > .84) return v > .1 ? [.20 * s, .075 * s, .022 * s] : [.50 * s, .24 * s, .08 * s]; const hole = Math.hypot(Math.abs(u) - .36, Math.abs(v) - .34) < .13 || q < .10; return hole ? [.26 * s, .10 * s, .03 * s] : [.74 * s, .40 * s, .15 * s]; }
+  return null;
+}
+function drawJar() {
+  const L = props, X = 120;
+  for (let j = 270; j < 348; j++) for (let i = 14; i < 67; i++) {
+    const x = (i + .5) * P - X, y = (j + .5) * P;
+    const R = y > 884 ? 64 : y > 858 ? mix(50, 64, Math.sin((y - 858) / 26 * Math.PI / 2)) : 0;
+    const bottom = 1032 + 7 * Math.sqrt(Math.max(0, 1 - (x / 64) ** 2));
+    if (R && Math.abs(x) < R && y < bottom) {
+      const u = x / R, zz = Math.sqrt(1 - u * u), c = Math.abs(x) < R - 6 && y < 1030 && y > 890 ? biscuit(x, y) || (y > 930 ? [.06, .025, .01] : null) : null;
+      if (c) { lit(X + x, y, zz * 50, u * .8, -.25, zz * .9 + .1, ...c); L.put(i, j, out[0] * 1.25, out[1] * 1.25, out[2] * 1.25, 1, 4); }
+      else L.put(i, j, .05, .085, .14, .5, 4);
+      const ed = Math.pow(Math.abs(u), 7); lit(X + x, y, zz * 60, u, 0, zz, .25, .3, .36, 1.5, 34);
+      L.put(i, j, out[0] + .03, out[1] + .04, out[2] + .05, clamp(.10 + ed * .75 + Math.min(.8, out[0] * .9) * (u < -.3 && u > -.72 ? 1 : .15)), 4);
+      if (y > 1024) L.put(i, j, .25, .22, .2, .35, 4);
+      if (u > .60 && u < .67 && y > 896 && y < 1010) L.put(i, j, .42, .55, .75, .55, 4);
+    }
+    if (y > 822 && y < 862 && Math.abs(x) < 55) { const u = x / 55, zz = Math.sqrt(1 - u * u), rib = Math.sin(Math.asin(u) * 26) * .2, cap = y < 828; lit(X + x, y, zz * 50, u * .9 + rib, cap ? -.8 : 0, zz, cap ? .17 : .42, cap ? .035 : .062, cap ? .022 : .034, cap ? .05 : .3, 14); const b = y > 854 ? .5 : 1; L.put(i, j, out[0] * b, out[1] * b, out[2] * b, 1, 5); }
+    { const q = Math.hypot(x / 11, (y - 815) / 9); if (q < 1) { lit(X + x, y, 40, x / 11, (y - 815) / 9, Math.sqrt(1 - q * q), .5, .08, .05, 1, 14); L.put(i, j, out[0], out[1], out[2], 1, 5); } }
+  }
+}
+function drawCups() {
+  const L = props;
+  for (const [X, Y, id] of [[586, 1036, 6], [654, 1038, 7], [621, 974, 8]]) for (let j = Math.floor((Y - 66) / P); j <= Math.ceil((Y + 5) / P); j++) for (let i = Math.floor((X - 34) / P); i <= (X + 34) / P; i++) {
+    const x = (i + .5) * P - X, y = (j + .5) * P - Y, k = (y + 64) / 64; if (k < 0) continue;
+    const R = k > .84 ? 32 : mix(20, 29, Math.pow(k, .8)); if (Math.abs(x) >= R || y > 4 * Math.sqrt(1 - (x / R) ** 2) - 1) continue;
+    const u = x / R, zz = Math.sqrt(1 - u * u), yy = y - zz * 3, band = .82 + .35 * vn(3 + id, yy * .28) + (hash(i, j) - .5) * .14;
+    lit(X + x, Y + y, zz * 30, u, k < .07 ? -.8 : -.12, zz, .46 * band, .155 * band, .07 * band); const d = k > .78 && k < .85 ? .45 : 1; L.put(i, j, out[0] * d, out[1] * d, out[2] * d, 1, id);
+  }
+}
+function drawPosts() {
+  for (const X of [16, 704]) for (let j = 30; j < 346; j++) for (let i = Math.floor((X - 13) / P); i < (X + 13) / P; i++) {
+    const x = (i + .5) * P - X, y = (j + .5) * P; if (Math.abs(x) > 12) continue; const u = x / 12.5, seg = (y + X) % 168, node = seg < 6, k = (node ? 1.35 : seg < 10 ? .5 : 1) * (.85 + .3 * vn(x * .4, y * .03));
+    lit(X + x, y, -30, u, 0, Math.sqrt(1 - u * u), .36 * k, .24 * k, .10 * k, .15, 10); props.put(i, j, out[0] * .8, out[1] * .8, out[2] * .8, 1, 9);
+  }
+}
+
+// ---------- awning, with the lemon and chillies that hang on every stall ----------
+function drawRoof(t) {
+  const L = roof; L.clear();
+  for (let j = 0; j < 47; j++) for (let i = 0; i < GW; i++) {
+    const x = (i + .5) * P, y = (j + .5) * P, fl = 2.6 * Math.sin(t * 2.1 + x * .013) + 1.4 * Math.sin(t * 3.3 + x * .031), n = Math.floor(x / 90), u = (x - n * 90 - 45) / 45;
+    const yb = 90 + 40 * Math.pow(1 - Math.abs(u) ** 2.3, .5) + fl * .6, blue = n % 2 === 0, w = .86 + .28 * fbm(x * .03, y * .05); let c = blue ? [.045, .155, .225] : [.66, .54, .38];
+    if (y < 80) { const k = .5 + .5 * (y / 80), fold = Math.sin(u * 3.1) * .25; lit(x, y, 60, fold, -.1, .75, c[0] * w, c[1] * w, c[2] * w); L.put(i, j, out[0] * k, out[1] * k, out[2] * k, 1, 1); }
+    else if (y < yb) {
+      const trim = y > yb - 7; if (trim) c = [.72, .34, .06]; const sh = y < 88 ? .42 : 1, pl = u * .55 + .12 * Math.sin(x * .16 + fl * .3);
+      lit(x, y, 80, pl, .28, .8, c[0] * w, c[1] * w, c[2] * w); L.put(i, j, out[0] * sh, out[1] * sh, out[2] * sh, 1, 2);
+    }
+  }
+  const X = 62 + 3 * Math.sin(t * 1.7 + 2), ball = (cx, cy, rx, ry, a, c, id, sp) => { const ca = Math.cos(a), sa = Math.sin(a), R = Math.max(rx, ry) + 3; for (let j = Math.floor((cy - R) / P); j < (cy + R) / P; j++) for (let i = Math.floor((cx - R) / P); i < (cx + R) / P; i++) { const dx = (i + .5) * P - cx, dy = (j + .5) * P - cy, u = (dx * ca + dy * sa) / rx, v = (-dx * sa + dy * ca) / ry, q = u * u + v * v; if (q < 1) { lit(cx + dx, cy + dy, 40, u * ca - v * sa * .4, u * sa + v * ca * .4, Math.sqrt(1 - q), ...c, sp, 14); L.put(i, j, out[0], out[1], out[2], 1, id); } } };
+  for (let j = 38; j < 72; j++) L.put(Math.floor(mix(62, X, (j - 38) / 34) / P), j, .05, .04, .05, 1, 3);
+  for (let k = 0; k < 5; k++) ball(mix(62, X, .5) + (k % 2 ? 9 : -9), 150 + k * 10, 4.6, 16, k % 2 ? -.95 : .95, k === 2 ? [.42, .04, .02] : [.06, .26, .05], 4 + k, .5);
+  ball(X, 216, 13, 15, 0, [.80, .58, .05], 10, .5);
+  L.ink(.45); L.flush();
+}
+
+// ---------- bulb ----------
+function drawLamp(b) {
+  const L = lamp; L.clear(); const X = 120, Y = 120;
+  for (let j = 18; j < 64; j++) for (let i = 26; i < 54; i++) {
+    const x = (i + .5) * P - X, y = (j + .5) * P - Y;
+    if (y > -46 && y < -20 && Math.abs(x) < (y < -36 ? 9 : 13)) { const R = y < -36 ? 9 : 13, u = x / R; lit(X + x, 300, 30, u, 0, Math.sqrt(1 - u * u), .05, .045, .05, .9, 9); const r = y > -26 ? 2.6 : 1; L.put(i, j, out[0] * r + (y > -26 ? .25 : 0), out[1] * r + (y > -26 ? .14 : 0), out[2] * r, 1, 1); }
+    const R = y < -4 ? mix(11, 24, ss(-22, -2, y)) : 24 * Math.sqrt(Math.max(0, 1 - ((y + 4) / 28) ** 2));
+    if (y > -21 && Math.abs(x) < R) { const q = Math.hypot(x / 24, (y - 1) / 26), hot = Math.exp(-q * q * 2.2), ed = Math.abs(x) > R - 3.2 ? .55 : 1; L.put(i, j, (1.1 + 4 * hot) * ed * b.k, (.55 + 3.1 * hot) * ed * b.k, (.12 + 1.5 * hot) * ed * b.k, 1, 2);
+      if (Math.abs(x) < 10 && Math.abs(y + 2 - 4 * Math.abs(Math.sin(x * .5))) < 2) L.put(i, j, 8, 7, 5, 1, 2); }
+  }
+  L.flush();
+}
+
+// ---------- the pour, the glass and the chai in one pass ----------
+const seen = (h) => lin(h).map((v) => -Math.log(1 - v) / 1.25);
+const CH = { hi: seen('#deae7c'), a: seen('#bd8251'), b: seen('#9a6238'), c: seen('#744324'), d: seen('#542a12'), fr: seen('#e3b988') };
+const rOut = (y) => mix(75, 58, clamp((y - 840) / 200));
+function streamGeom(y, t, S, tip) {
+  const f = y - tip.y, len = Math.max(1, S.head - tip.y), tall = clamp(len / 540);
+  let w = mix(19, mix(15.5, 12.5, tall), Math.pow(clamp(f / len), .55));
+  w += (vn(y * .035 - t * 24, 4) - .5) * 5 * clamp(f / 130);
+  if (t < .62) w *= ss(0, 46, S.head - y) * .5 + .5;
+  if (S.free) w *= clamp(.25 + (y - S.top) / 120);
+  const am = clamp(f / 260) * mix(1.2, 3.0, tall);
+  return [CX + (tip.x - CX) * 0 + am * Math.sin(y * .0165 - t * 13) + am * .45 * Math.sin(y * .037 - t * 21 + 1), w];
+}
+function surfY(x, t, S0) {
+  let y = S0; const r = Math.abs(x - CX);
+  if (t > .6 && t < 2.32) y += 2.2 * Math.sin(r * .16 - t * 34) * Math.exp(-r * .02) * ss(.62, .75, t) + 1.6 * Math.sin((x - CX) * .04 + t * 15);
+  if (t >= 2.26) { const a = Math.exp(-(t - 2.26) * 4.2); y += a * 2.4 * Math.sin((x - CX) * .035 + t * 14); }
+  if (t > 2.43) { const a = Math.exp(-(t - 2.43) * 5); y += a * 4.5 * Math.cos(r * .17 - (t - 2.43) * 30); }
+  return y;
+}
+const drops = [];
+function drawPour(t, tip) {
+  const L = glass; L.clear(); const lv = levelAt(t), S0 = mix(FLOOR, FULL, lv), S = streamAt(t, tip), wet = t > .6, warmth = lv;
+  drops.length = 0;
+  if (t > .6) for (let k = 0; k < 26; k++) { const first = k < 12, born = first ? .605 + hash(k, 1) * .13 : .72 + (k - 12) * .102 + hash(k, 1) * .03, a = t - born, life = first ? .14 + hash(k, 2) * .24 : .13 + hash(k, 2) * .07; if (a < 0 || a > life || born > 2.2) continue; const base = mix(FLOOR, FULL, levelAt(born + life)), hgt = first ? 12 + 70 * hash(k, 3) * hash(k, 3) : 14 + 14 * hash(k, 3), q = a / life, x = CX + (hash(k, 4) < .5 ? -1 : 1) * (9 + (first ? 38 : 24) * (.35 + .65 * hash(k, 5)) * Math.pow(q, first ? .6 : 1)); drops.push([x, base - hgt * 4 * q * (1 - q), first && hash(k, 6) > .4 ? 4.5 : 3]); }
+  const fallK = t < 2.25 ? 0 : (t - 2.25) / .18, last = t > 2.17 && t < 2.43 ? { y: t < 2.25 ? tip.y + 6 * ss(2.17, 2.25, t) : mix(TIP_HIGH + 8, S0, Math.pow(fallK, 1.8)), x: t < 2.25 ? tip.x : CX } : null;
+  const j0 = Math.floor(Math.min(tip.y - 16, 830) / P);
+  for (let j = Math.max(0, j0); j < 350; j++) for (let i = 92; i < 148; i++) {
+    const x = (i + .5) * P, y = (j + .5) * P, dx = x - CX, yt = clamp(y, 846, 1036), R = rOut(y), u = dx / R, inG = Math.abs(u) < 1, arc = inG ? Math.sqrt(1 - u * u) : 0;
+    const gl = inG && y > 850 - 10 * arc && y < 1036 + 5 * arc, Ri = R - 7, ui = dx / Ri, arcI = Math.abs(ui) < 1 ? Math.sqrt(1 - ui * ui) : 0;
+    const th = Math.asin(clamp(u, -.999, .999)), ribs = y > 886 + 7 * arc - 6 * Math.abs(Math.cos(th * 7)), ph = Math.cos(th * 14);
+    if (gl) { const f = Math.pow(Math.abs(u), 4); L.put(i, j, .06 + .10 * f, .10 + .15 * f, .18 + .22 * f, .42 + .25 * f, 1);
+      if (y < 852 && y < 850 - 10 * arc + 3.2) L.put(i, j, .50, .62, .80, .8, 1); }
+    // chai
+    const sy = surfY(x, t, S0);
+    if (wet && arcI && lv > .004) {
+      const front = sy + 6 * arcI, back = sy - 5 * arcI, floor = FLOOR + 5 * arcI;
+      if (y >= front - 1 && y < floor) {
+        const dp = (y - front) / Math.max(1, floor - front), side = Math.abs(ui), fr = 11 * ss(.75, 1.9, t) + 3, isF = y < front + fr + 3 * vn(x * .09, t * 1.2);
+        let c = [0, 1, 2].map((q) => mix(mix(CH.a[q], CH.b[q], clamp(dp * 1.5)), CH.c[q], clamp(side * side * .75 + dp * .25 - (dx < 0 ? .12 : 0))));
+        let m = 1.0 + (ribs ? (ph > .62 ? .28 : ph < -.45 ? -.30 : 0) : .05) + (fbm(x * .03, y * .03 - t * 1.6) - .5) * .45 * (1 - ss(2.3, 3.4, t) * .7);
+        m += .28 * Math.exp(-(((ui + .45) / .3) ** 2)); if (ui > .62) m *= .80;
+        if (isF) { const bb = hash(i + 3 * Math.floor(Math.min(t, 2.3) * 5), j); c = CH.fr.map((q) => q * (bb > .84 ? 1.18 : bb < .14 ? .66 : .95)); m = 1.04 - .3 * side * side + (ribs ? ph * .05 : 0); }
+        L.put(i, j, c[0] * m, c[1] * m, c[2] * m, 1, 3);
+      } else if (y >= back && y < front) {
+        const q = hash(i * 3 + Math.floor(x * .1 + Math.min(t, 2.3) * 2), j * 5), d = Math.abs(ui), ring = t > 2.43 ? Math.cos(Math.abs(dx) * .2 - (t - 2.43) * 26) * Math.exp(-(t - 2.43) * 4) * .4 : 0, m = (q > .8 ? 1.2 : q < .18 ? .74 : 1) * (1.05 - .3 * d) + ring;
+        L.put(i, j, CH.fr[0] * m, CH.fr[1] * m, CH.fr[2] * m, 1, 3);
+      }
+    }
+    // falling chai, lit from the bulb side, darker on its right, with streaks that run down it
+    if (S && y >= S.top - (S.free ? 0 : 12) && y <= Math.max(S.head, 0) + (t < .62 ? 0 : 3)) {
+      const [sx, w0] = streamGeom(Math.max(y, tip.y), t, S, tip), w = y < tip.y ? w0 * clamp(.62 + (y - tip.y + 12) / 30) : w0, v = (x - sx) / (w / 2);
+      if (Math.abs(v) < 1) { const run = vn(v * 1.3 + 5, y * .022 - t * 19), run2 = vn(v * 2 + 9, y * .06 - t * 34); let c = v < -.62 ? CH.b : v < -.12 ? CH.hi : v < .42 ? CH.a : v < .72 ? CH.b : CH.c; let m = 1.05 + (run - .5) * .5 + (run2 > .74 ? .3 : 0); if (y < tip.y + 4) m *= .8; L.put(i, j, c[0] * m, c[1] * m, c[2] * m, 1, 4); }
+    }
+    for (const d of drops) if (Math.abs(x - d[0]) < d[2] * .5 + .6 && Math.abs(y - d[1]) < d[2] * .5 + 1 && Math.abs(dx) < Ri - 4) L.put(i, j, CH.hi[0], CH.hi[1], CH.hi[2], 1, 4);
+    if (last) { const ex = x - last.x, ey = y - last.y, q = Math.hypot(ex / 7.4 * (ey < 0 ? 1 - ey / 26 : 1), (ey < 0 ? ey / (t < 2.25 ? 9 : 21) : ey / 8)); if (q < 1) { const c = ex < 0 && ey > -4 ? CH.hi : CH.b; L.put(i, j, c[0] * 1.15, c[1] * 1.15, c[2] * 1.1, 1, 4); } }
+    // front wall of the glass
+    if (gl) {
+      const inch = y < S0 + 6 ? 0 : warmth, hug = Math.abs(dx) > R - 4.4, fl = y > 1022 + 5 * arc;
+      if (fl) { const k = .5 + .5 * ph; L.put(i, j, mix(.16, .95, inch * (.35 + .55 * k)), mix(.22, .46, inch * (.4 + .5 * k)), mix(.32, .16, inch), .88, 2); if (y > 1036 + 5 * arc - 3.4) L.put(i, j, mix(.6, 1.0, warmth), mix(.7, .68, warmth), mix(.8, .36, warmth), .85, 2); else if (y < 1026 + 5 * arc) L.put(i, j, .75, .78, .8, .5, 2); }
+      else if (ribs) { if (ph > .88) L.put(i, j, u < .1 ? .95 : .6, u < .1 ? .80 : .72, u < .1 ? .55 : .95, (.20 + .28 * Math.abs(u)), 2); else if (ph < -.8) L.put(i, j, .03, .03, .06, .24, 2); }
+      if (hug && y > 850) { const e = .62 + .38 * Math.sin(y * .021 + (dx < 0 ? 1 : 3)), inn = Math.abs(dx) < R - 2.4; if (dx < 0) L.put(i, j, 1.5 * e, 1.12 * e, .66 * e, inn ? .6 : .95, 2); else L.put(i, j, .62 * e, .86 * e, 1.25 * e, inn ? .5 : .92, 2); }
+      const rim = 850 + 10 * arc; if (y > rim - 2.2 && y < rim + 1.6 && Math.abs(dx) < R - 1.5) L.put(i, j, u < 0 ? 2.1 : 1.35, u < 0 ? 1.75 : 1.5, u < 0 ? 1.2 : 1.75, .95, 2);
+      if (u > -.74 && u < -.655 && y > 866 && y < 1004 && !(y > 936 && y < 945)) L.put(i, j, 2.4, 2.0, 1.4, .86, 2);
+      if (u > -.60 && u < -.555 && y > 872 && y < 922) L.put(i, j, 1.8, 1.4, .9, .5, 2);
+      if (u > .70 && u < .765 && y > 872 && y < 990) L.put(i, j, .9, 1.15, 1.5, .6, 2);
+    }
+  }
+  L.flush();
+}
+
+// ---------- steam, curling strands on the same grid ----------
+function drawSteam(t, tip) {
+  const L = vapour; L.clear(); const g = ss(2.28, 3.9, t); if (g <= 0) return;
+  const top = mix(850, 452, Math.pow(g, .8));
+  for (let j = Math.floor(top / P) - 4; j < 290; j++) {
+    const y = (j + .5) * P, k = (866 - y) / (866 - top); if (k < 0 || k > 1.02) continue;
+    const env = Math.pow(1 - k, .75) * ss(0, .10, k) * ss(0, .3, g), up = 866 - y, dy = y + t * 95;
+    for (let i = 76; i < 168; i++) {
+      const x = (i + .5) * P; let d = 0;
+      for (let q = 0; q < 4; q++) {
+        const ph = q * 1.9, sp = 9 + up * .052, cx = CX + (q - 1.5) * 17 * (1 - k * .35) + sp * 1.25 * Math.sin(dy * (.0145 + q * .0015) + ph) + sp * .55 * Math.sin(dy * .034 + ph * 2.3) + up * .03, w = 5.5 + up * .048 + 3.5 * Math.sin(dy * .022 + ph * 3), e = (x - cx) / w;
+        d += Math.exp(-e * e) * (.55 + .6 * vn(dy * .018 + q * 7, 2)) ;
+        const e2 = (x - cx + w * 1.4) / (w * 2.6); d += Math.exp(-e2 * e2) * .10;
+      }
+      d *= .55 + .75 * fbm(x * .022 + 3, dy * .017);
+      let a = clamp(d * env * .62, 0, .72); a = Math.floor(a * 11 + .5 + BAYER[(j & 3) * 4 + (i & 3)] * .22) / 11; if (a < .13) continue; a -= .06;
+      const wm = clamp((CX + 40 - x) / 150 + .35 + .5 * Math.exp(-up / 70)); L.put(i, j, mix(.66, 1.5, wm), mix(.82, 1.12, wm), mix(1.2, .78, wm), a);
+    }
+  }
+  L.flush();
+}
+
+// ---------- the street behind, painted once and thrown out of focus ----------
+const street = (() => {
+  const A = mk(820, 1400), g = A.g, rect = (x, y, w, h, c) => { g.fillStyle = c; g.fillRect(x, y, w, h); };
+  let q = g.createLinearGradient(0, 0, 0, 900); q.addColorStop(0, '#1a3068'); q.addColorStop(.34, '#34599a'); q.addColorStop(.58, '#7396c4'); q.addColorStop(.78, '#e0b0a0'); q.addColorStop(.95, '#ffc68c'); g.fillStyle = q; g.fillRect(0, 0, 820, 1400);
+  const tower = (x, y, w, base, c, win, seed) => { rect(x, y, w, base - y, c); rect(x - 5, y - 8, w + 10, 12, c); if (hash(seed, 1) > .4) rect(x + w * .6, y - 34, 26, 30, c); for (let r = 0; r < (base - y) / 46 - 1; r++) for (let k = 0; k < Math.floor(w / 34); k++) { const h = hash(seed * 31 + r, k); rect(x + 10 + k * 34, y + 20 + r * 46, 15, 23, h > 1 - win ? (h > .95 ? '#ffd18a' : '#d99148') : 'rgba(12,20,46,.45)'); } };
+  for (let k = 0; k < 9; k++) tower(230 + k * 44, 660 - hash(k, 4) * 120, 50, 860, '#4b6590', .08, k + 60);
+  tower(130, 470, 130, 900, '#33496f', .14, 3); tower(520, 520, 120, 900, '#344a70', .12, 4); tower(612, 400, 130, 930, '#263a60', .18, 5); tower(20, 340, 150, 950, '#22345a', .2, 1); tower(700, 270, 140, 960, '#1b2b4f', .14, 2); tower(-40, 210, 96, 990, '#182747', .2, 6);
+  q = g.createLinearGradient(0, 480, 0, 900); q.addColorStop(0, 'rgba(255,176,130,0)'); q.addColorStop(1, 'rgba(255,184,134,.62)'); g.fillStyle = q; g.fillRect(0, 480, 820, 420); q = g.createRadialGradient(560, 800, 10, 560, 800, 280); q.addColorStop(0, 'rgba(255,204,140,.60)'); q.addColorStop(.4, 'rgba(255,170,110,.35)'); q.addColorStop(1, 'rgba(255,160,100,0)'); g.fillStyle = q; g.fillRect(280, 520, 540, 400);
+  rect(0, 800, 260, 14, '#1c2a45'); for (let k = 0; k < 4; k++) { rect(40 + k * 52, 812, 48, 18, ['#7c4a2c', '#31506a', '#8a6a35', '#31506a'][k]); rect(44 + k * 52, 832, 40, 60, '#e2a04e'); }
+  q = g.createLinearGradient(0, 860, 0, 1130); q.addColorStop(0, '#8d7f88'); q.addColorStop(.3, '#4a587a'); q.addColorStop(1, '#1d2947'); g.fillStyle = q; g.fillRect(0, 870, 820, 530);
+  g.fillStyle = 'rgba(255,190,120,.28)'; for (let k = 0; k < 26; k++) { const y = 890 + k * 7; g.fillRect(90 + 120 * hash(k, 9), y, 90 * hash(k, 10) + 20, 4); g.fillRect(500 + 150 * hash(k, 11), y, 70 * hash(k, 12) + 14, 4); }
+  g.strokeStyle = '#101b36'; g.lineWidth = 4; for (let k = 0; k < 4; k++) { g.beginPath(); g.moveTo(-10, 250 + k * 22); g.quadraticCurveTo(330, 440 + k * 16, 830, 200 + k * 30); g.stroke(); }
+  const B = mk(820, 1400); B.g.filter = 'blur(8px)'; B.g.drawImage(A.c, 0, 0); B.g.filter = 'none'; return B.c;
+})();
+// an auto rickshaw waiting across the road
+const auto = (() => {
+  const A = mk(300, 260), g = A.g; g.fillStyle = '#d9a02e'; g.beginPath(); g.moveTo(40, 120); g.quadraticCurveTo(48, 40, 110, 34); g.lineTo(220, 34); g.quadraticCurveTo(256, 40, 258, 120); g.fill();
+  g.fillStyle = '#17294a'; g.beginPath(); g.moveTo(62, 118); g.quadraticCurveTo(66, 66, 104, 60); g.lineTo(130, 60); g.lineTo(130, 150); g.lineTo(60, 150); g.fill(); g.fillRect(144, 62, 84, 70);
+  g.fillStyle = '#1f6a4c'; g.beginPath(); g.moveTo(26, 190); g.quadraticCurveTo(28, 122, 70, 118); g.lineTo(130, 150); g.lineTo(150, 130); g.lineTo(266, 130); g.lineTo(268, 196); g.lineTo(26, 196); g.fill(); g.fillStyle = '#d9a02e'; g.fillRect(34, 166, 232, 7);
+  g.fillStyle = '#0d1428'; for (const x of [66, 228]) { g.beginPath(); g.arc(x, 200, 23, 0, 7); g.fill(); } g.fillStyle = '#d8b878'; g.beginPath(); g.arc(34, 150, 11, 0, 7); g.fill();
+  const B = mk(300, 260); B.g.filter = 'blur(4.5px)'; B.g.drawImage(A.c, 0, 0); return B.c;
+})();
+const BOKEH = Array.from({ length: 20 }, (_, k) => { const left = k % 2, x = left ? 20 + 260 * hash(k, 21) : 450 + 280 * hash(k, 22); return { x, y: 560 + 350 * hash(k, 23), r: 9 + 20 * hash(k, 24), c: ['255,176,80', '255,140,60', '255,204,130', '255,186,98', '240,84,56'][Math.floor(hash(k, 25) * 5)], a: .28 + .34 * hash(k, 26), p: hash(k, 27) * 6 }; });
+const DUST = Array.from({ length: 74 }, (_, k) => ({ x: hash(k, 31) * 760, y: hash(k, 32) * 1200, z: .5 + hash(k, 33) * 1.3, p: hash(k, 34) * 6.28, big: hash(k, 35) > .93 }));
+const halo = (g, x, y, r, c, a) => { const q = g.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, 'rgba(' + c + ',' + a + ')'); q.addColorStop(.35, 'rgba(' + c + ',' + a * .38 + ')'); q.addColorStop(.7, 'rgba(' + c + ',' + a * .09 + ')'); q.addColorStop(1, 'rgba(' + c + ',0)'); g.fillStyle = q; g.fillRect(x - r, y - r, r * 2, r * 2); };
+const small = mk(180, 320), bloom = mk(180, 320), rays = mk(180, 320), tilt = mk(360, 640);
+function shafts(t) {
+  const g = rays.g; g.globalCompositeOperation = 'source-over'; g.filter = 'none'; g.clearRect(0, 0, 180, 320); g.globalCompositeOperation = 'lighter'; g.filter = 'blur(5px)';
+  for (let k = 0; k < 5; k++) { const x = 92 + k * 27 + 2 * Math.sin(t * .5 + k), w = 7 + 9 * hash(k, 41), a = (.12 + .10 * hash(k, 42)) * (1 + .25 * Math.sin(t * .9 + k * 2)); const q = g.createLinearGradient(x, 30, x - 130, 290); q.addColorStop(0, 'rgba(190,212,255,' + a + ')'); q.addColorStop(.6, 'rgba(255,206,170,' + a * .6 + ')'); q.addColorStop(1, 'rgba(255,190,140,0)'); g.fillStyle = q; g.beginPath(); g.moveTo(x, 24); g.lineTo(x + w, 24); g.lineTo(x + w * 2.4 - 135, 300); g.lineTo(x - 150, 300); g.fill(); }
+}
+
+// ---------- one frame ----------
+window.seek = function (t) {
+  t = clamp(+t || 0, 0, 4); const g = main, p = pose(t), lv = levelAt(t), b = bulbAt(t), S = streamAt(t, p), push = t / 4;
+  LB = { x: b.x, y: b.y + 8, z: 170, r: 1.0, g: .62, b: .25, i: 2.7 * b.k, f: 330 };
+  LC = { x: CX, y: mix(1000, 880, lv), z: 70, r: 1.0, g: .46, b: .16, i: 1.5 * ss(0, .9, lv), f: 170 };
+  LS = { x: CX, y: S ? (Math.max(S.top, p.y) + 70) : 0, z: 60, r: 1.0, g: .5, b: .2, i: S && t > .52 ? .9 : 0, f: 110 };
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1; g.filter = 'none';
+  // far street, then the rickshaw, then the lights, each moving by its own amount
+  const z = (k) => { const s = 1 + k * push; g.setTransform(s, 0, 0, s, 360 * (1 - s) + (push - .5) * -90 * k, 720 * (1 - s)); };
+  g.imageSmoothingEnabled = true; z(.05); g.drawImage(street, -50, -60);
+  z(.075); g.drawImage(auto, 468, 742);
+  g.globalCompositeOperation = 'lighter'; halo(g, 502, 892, 80, '255,206,130', .16);
+  z(.10); for (const o of BOKEH) { const a = o.a * (o.y > 640 ? .55 : .9) * (.8 + .2 * Math.sin(t * 2.2 + o.p)); const q = g.createRadialGradient(o.x, o.y, 0, o.x, o.y, o.r); q.addColorStop(0, 'rgba(' + o.c + ',' + a * .7 + ')'); q.addColorStop(.82, 'rgba(' + o.c + ',' + a + ')'); q.addColorStop(1, 'rgba(' + o.c + ',0)'); g.fillStyle = q; g.beginPath(); g.arc(o.x, o.y, o.r, 0, 7); g.fill(); }
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  // hold the middle of the street down so the stream stays clear
+  g.globalCompositeOperation = 'multiply'; let q = g.createLinearGradient(150, 0, 570, 0); q.addColorStop(0, 'rgba(70,90,140,0)'); q.addColorStop(.5, 'rgba(52,80,146,.62)'); q.addColorStop(1, 'rgba(70,90,140,0)'); g.fillStyle = q; g.fillRect(150, 0, 420, 1100);   shafts(t); g.imageSmoothingEnabled = true; g.globalCompositeOperation = 'screen'; g.globalAlpha = .8; g.drawImage(rays.c, 0, 0, W, H); g.globalAlpha = 1;
+  halo(g, b.x, b.y, 330, '255,164,72', .42);
+  g.globalCompositeOperation = 'source-over';
+  // sprites
+  props.clear(); drawPosts(); drawCounter(p, lv); drawSign(); drawJar(); drawCups(); props.ink(.55); props.flush(); props.blit(g);
+  for (let y = 100; y < b.y - 44; y += 3) { const k = (y - 60) / (b.y - 60); g.fillStyle = '#0a0d18'; g.fillRect(Math.round(130 + (b.x - 130) * k) - 1, y, 3, 3); g.fillStyle = 'rgba(255,180,90,' + .5 * k * k + ')'; g.fillRect(Math.round(130 + (b.x - 130) * k) + 1, y, 1, 3); }
+  drawLamp(b); lamp.blit(g, b.x - 120, b.y - 120);
+  drawRoof(t); roof.blit(g, 0, -5 * push);
+  const o = drawKettle(p); kettle.blit(g, o[0], o[1]);
+  drawPour(t, p); glass.blit(g);
+  drawSteam(t, p); if (t > 2.28) { g.imageSmoothingEnabled = true; g.filter = 'blur(5px)'; g.globalAlpha = .55; g.drawImage(vapour.c, 0, 0, GW * P, GH * P); g.filter = 'none'; g.globalAlpha = .9; vapour.blit(g); g.globalAlpha = 1; }
+  // bloom from the bright parts of the picture
+  g.imageSmoothingEnabled = true; small.g.drawImage(g.canvas, 0, 0, 180, 320); const im = small.g.getImageData(0, 0, 180, 320), d = im.data;
+  for (let n = 0; n < d.length; n += 4) { const l = Math.max(d[n], d[n + 1], d[n + 2]), m = clamp((l - 186) / 66); d[n] *= m; d[n + 1] *= m; d[n + 2] *= m; } small.g.putImageData(im, 0, 0);
+  bloom.g.globalCompositeOperation = 'source-over'; bloom.g.filter = 'none'; bloom.g.fillStyle = '#000'; bloom.g.fillRect(0, 0, 180, 320); bloom.g.globalCompositeOperation = 'lighter'; bloom.g.filter = 'blur(2.5px)'; bloom.g.drawImage(small.c, 0, 0); bloom.g.filter = 'blur(9px)'; bloom.g.drawImage(small.c, 0, 0);
+  g.globalCompositeOperation = 'screen'; g.globalAlpha = .55; g.drawImage(bloom.c, 0, 0, W, H); g.globalAlpha = .13; g.drawImage(rays.c, 0, 0, W, H); g.globalAlpha = 1;
+  g.globalCompositeOperation = 'lighter'; halo(g, b.x, b.y, 250, '255,158,62', .34 * b.k); halo(g, b.x, b.y, 80, '255,214,140', .5 * b.k);
+  if (lv > 0) halo(g, CX, mix(1000, 930, lv), 210, '255,128,44', .15 * ss(0, .8, lv));
+  if (S) { const y0 = Math.max(S.top, p.y), y1 = S.head; if (y1 > y0 + 4) { g.filter = 'blur(13px)'; g.fillStyle = 'rgba(255,150,80,.20)'; g.fillRect(CX - 13, y0 + 12, 26, Math.max(0, y1 - y0 - 12)); g.filter = 'none'; } }
+  // dust turning in the light
+  for (const m of DUST) { const x = ((m.x + t * 9 * m.z + 12 * Math.sin(t * .8 + m.p)) % 760) - 20, y = ((m.y - t * 13 * m.z + 8 * Math.sin(t * 1.1 + m.p * 2) + 1200) % 1200), near = Math.exp(-(((x - b.x) / 190) ** 2 + ((y - b.y) / 260) ** 2)), ray = .25 + .3 * ss(200, 560, x), a = clamp((near * 1.0 + ray * .55) * (.6 + .4 * Math.sin(t * 2 + m.p))); if (m.big) halo(g, x, y, 11 * m.z, '255,206,150', a * .5); else { g.fillStyle = near > .25 ? 'rgba(255,208,132,' + a * .9 + ')' : 'rgba(206,220,255,' + a * .7 + ')'; const s = m.z > 1.2 ? 3 : 2; g.fillRect(Math.round(x), Math.round(y), s, s); } }
+  // shallow focus, the very top and the foot of the counter go soft
+  g.globalCompositeOperation = 'source-over'; const T = tilt.g; T.globalCompositeOperation = 'source-over'; T.filter = 'none'; T.clearRect(0, 0, 360, 640); T.filter = 'blur(2.6px)'; T.drawImage(g.canvas, 0, 0, 360, 640); T.filter = 'none'; T.globalCompositeOperation = 'destination-in';
+  q = T.createLinearGradient(0, 0, 0, 640); q.addColorStop(0, '#000'); q.addColorStop(.055, 'rgba(0,0,0,0)'); q.addColorStop(.945, 'rgba(0,0,0,0)'); q.addColorStop(.985, '#000'); T.fillStyle = q; T.fillRect(0, 0, 360, 640); g.drawImage(tilt.c, 0, 0, W, H);
+  // grade, gold to the lamp side, blue to the far corner
+  g.globalCompositeOperation = 'soft-light'; q = g.createLinearGradient(0, 300, 720, 800); q.addColorStop(0, 'rgba(255,170,70,.16)'); q.addColorStop(.5, 'rgba(128,128,128,0)'); q.addColorStop(1, 'rgba(60,100,210,.16)'); g.fillStyle = q; g.fillRect(0, 0, W, H);
+  g.globalCompositeOperation = 'multiply'; q = g.createRadialGradient(360, 660, 400, 360, 660, 860); q.addColorStop(0, 'rgba(255,255,255,1)'); q.addColorStop(1, 'rgba(120,120,158,1)'); g.fillStyle = q; g.fillRect(0, 0, W, H);
+  g.globalCompositeOperation = 'source-over';
+};
+window.seek(0);
+if (location.hash === '#play') { let t0; const loop = (n) => { if (t0 === undefined) t0 = n; window.seek(((n - t0) / 1000) % 4); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+</script>
+</body>
+</html>

@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Stick figure story</title>
+<style>html,body{margin:0;background:#f7f1e4;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style></head>
+<body><canvas id="c" width="720" height="1280"></canvas>
+<script>
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const PAPER = "#f7f1e4", INK = "#1b1815", CHAI = "#c9752d", DARK = "#9c4f18", FROTH = "#f0cb9b", LIGHT = "#e3a262";
+const TAU = Math.PI * 2, D2R = Math.PI / 180;
+
+// ---------- maths, all of it a pure function of its inputs ----------
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, u) => a + (b - a) * u;
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const io = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+const out = (u) => 1 - Math.pow(1 - u, 3);
+const back = (u, c = 1.7) => 1 + (c + 1) * Math.pow(u - 1, 3) + c * Math.pow(u - 1, 2);
+const ring = (t, t0, amp, f, d) => (t < t0 ? 0 : amp * Math.sin((t - t0) * f) * Math.exp(-(t - t0) * d));
+const hash = (n) => { const s = Math.sin(n * 127.1 + 11.7) * 43758.5453; return s - Math.floor(s); };
+const noise = (x, s) => { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(hash(i + s * 57.31), hash(i + 1 + s * 57.31), u) * 2 - 1; };
+
+// ---------- the felt pen ----------
+let boil = 0, sid = 0;
+const group = (n) => { sid = n * 1000; };
+
+// Smooth curve through points
+function curve(p, closed) {
+  const n = p.length, r = []; if (n < 3) return p;
+  const at = (i) => (closed ? p[(i + n) % n] : p[clamp(i, 0, n - 1)]);
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
+    const a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2);
+    for (let k = 0; k < 14; k++) {
+      const t = k / 14, t2 = t * t, t3 = t2 * t;
+      r.push([0, 1].map((j) => 0.5 * (2 * b[j] + (c[j] - a[j]) * t + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * t2 + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * t3)));
+    }
+  }
+  r.push(closed ? p[0] : p[n - 1]); return r;
+}
+function resample(p, step) {
+  const r = [p[0].slice()]; let need = step;
+  for (let i = 1; i < p.length; i++) {
+    let [x0, y0] = p[i - 1]; const [x1, y1] = p[i]; let d = Math.hypot(x1 - x0, y1 - y0);
+    while (d >= need && d > 0) { const k = need / d; x0 += (x1 - x0) * k; y0 += (y1 - y0) * k; r.push([x0, y0]); d -= need; need = step; }
+    need -= d;
+  }
+  const l = p[p.length - 1], q = r[r.length - 1];
+  if (Math.hypot(l[0] - q[0], l[1] - q[1]) > 0.6) r.push(l.slice()); return r;
+}
+// One pen line. Uneven width, a hand wobble that stays, a smaller one that boils, ends that overshoot
+function ink(pts, o = {}) {
+  const id = ++sid, w = o.w ?? 5, j = o.j ?? 1.5, ov = o.over ?? 3, col = o.c ?? INK;
+  let p = resample(pts, 5); if (p.length < 2) return;
+  const bs = id * 3.7 + boil * 919.3 + 5, ss = id * 1.9;
+  if (ov) {
+    const a = p[0], b = p[Math.min(2, p.length - 1)], c = p[p.length - 1], d = p[Math.max(0, p.length - 3)];
+    const e1 = ov * hash(bs + 1), e2 = ov * (0.4 + hash(bs + 2)), l1 = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1, l2 = Math.hypot(c[0] - d[0], c[1] - d[1]) || 1;
+    p.unshift([a[0] + (a[0] - b[0]) / l1 * e1, a[1] + (a[1] - b[1]) / l1 * e1]); p.push([c[0] + (c[0] - d[0]) / l2 * e2, c[1] + (c[1] - d[1]) / l2 * e2]);
+  }
+  if (o.prog !== undefined) { if (o.prog <= 0) return; p = p.slice(0, Math.max(2, Math.ceil(p.length * clamp(o.prog)))); }
+  const n = p.length, L = [], Rr = [], q = p.map((a, i) => {
+    const s = i * 5, pin = o.pin ? clamp(i / 5) : 1;
+    return [a[0] + pin * j * (noise(s / 46, ss) * 0.8 + noise(s / 30, bs) * 0.75), a[1] + pin * j * (noise(s / 46, ss + 40) * 0.8 + noise(s / 30, bs + 40) * 0.75)];
+  });
+  const draw = (col, add) => {
+    L.length = Rr.length = 0; let r0 = 0, r1 = 0;
+    for (let i = 0; i < n; i++) {
+      const a = q[Math.max(0, i - 1)], b = q[Math.min(n - 1, i + 1)], dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1, s = i * 5;
+      const taper = Math.min(1, 0.62 + i * 0.13, 0.5 + (n - 1 - i) * 0.12);
+      const r = w * 0.5 * (o.even ? 1 : taper * (1 + 0.24 * noise(s / 34, bs + 9) + 0.2 * noise(s / 70, ss + 9))) + add;
+      if (!i) r0 = r; r1 = r;
+      L.push([q[i][0] - dy / l * r, q[i][1] + dx / l * r]); Rr.push([q[i][0] + dy / l * r, q[i][1] - dx / l * r]);
+    }
+    g.fillStyle = col; g.beginPath(); L.forEach((a, i) => (i ? g.lineTo(a[0], a[1]) : g.moveTo(a[0], a[1])));
+    for (let i = n - 1; i >= 0; i--) g.lineTo(Rr[i][0], Rr[i][1]); g.closePath(); g.fill();
+    g.beginPath(); g.arc(q[0][0], q[0][1], r0, 0, TAU); g.fill(); g.beginPath(); g.arc(q[n - 1][0], q[n - 1][1], r1, 0, TAU); g.fill();
+  };
+  if (o.halo) draw(PAPER, o.halo); draw(col, 0);
+}
+// A main outline plus a lighter second go at it, the way a sketcher restates a line
+function sketch(pts, o = {}) { ink(pts, o); ink(pts, { ...o, w: (o.w ?? 5) * 0.34, j: (o.j ?? 1.5) * 2.3, over: 7, halo: 0 }); }
+function fill(pts, col) { g.fillStyle = col; g.beginPath(); pts.forEach((a, i) => (i ? g.lineTo(a[0], a[1]) : g.moveTo(a[0], a[1]))); g.closePath(); g.fill(); }
+function clipTo(pts, fn) { g.save(); g.beginPath(); pts.forEach((a, i) => (i ? g.lineTo(a[0], a[1]) : g.moveTo(a[0], a[1]))); g.closePath(); g.clip(); fn(); g.restore(); }
+const oval = (x, y, rx, ry, a0 = 0, a1 = TAU, n = 30) => Array.from({ length: n + 1 }, (_, i) => { const a = lerp(a0, a1, i / n); return [x + Math.cos(a) * rx, y + Math.sin(a) * ry]; });
+// A circle the way a hand closes it, running a little past its own start
+const loop = (x, y, r, ry = r, a = -1.9) => oval(x, y, r, ry, a, a + TAU + 0.35, 34);
+// Scribble hatching inside a shape. Lines stop short or run over by a hair
+function hatch(poly, deg, gap, o = {}) {
+  const a = deg * D2R, c = Math.cos(a), s = Math.sin(a), map = o.map || ((p) => p), q = poly.map(([x, y]) => [x * c + y * s, -x * s + y * c]);
+  let lo = 1e9, hi = -1e9; q.forEach((p) => { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); });
+  let k = 0;
+  for (let y = lo + gap * 0.5; y < hi; y += gap) {
+    const yy = y + (hash(k * 3.3 + deg) - 0.5) * gap * 0.5, xs = []; k++;
+    for (let i = 0; i < q.length; i++) { const A = q[i], B = q[(i + 1) % q.length]; if ((A[1] > yy) !== (B[1] > yy)) xs.push(A[0] + (yy - A[1]) / (B[1] - A[1]) * (B[0] - A[0])); }
+    xs.sort((m, n) => m - n);
+    for (let i = 0; i + 1 < xs.length; i += 2) {
+      const e = o.rag ?? 5, x0 = xs[i] + hash(k + 0.3) * e, x1 = xs[i + 1] - hash(k + 0.7) * e * 2; if (x1 - x0 < 5) { sid++; continue; }
+      ink([[x0, yy], [(x0 + x1) / 2, yy + (hash(k) - 0.5) * 3], [x1, yy]].map(([x, z]) => map([x * c - z * s, x * s + z * c])), { w: o.w ?? 2.4, j: 1.1, over: 1, c: o.c });
+    }
+  }
+}
+
+// ---------- hand lettering, drawn stroke by stroke ----------
+const ABC = {
+  a: [0.98, [[0.74, -0.84], [0.4, -1], [0.06, -0.52], [0.26, -0.02], [0.62, -0.3], [0.78, -0.92]], [[0.78, -0.95], [0.74, -0.3], [0.96, 0]]],
+  c: [0.82, [[0.72, -0.8], [0.42, -1], [0.06, -0.5], [0.35, 0], [0.76, -0.2]]],
+  e: [0.86, [[0.1, -0.46], [0.5, -0.54], [0.7, -0.78], [0.42, -1], [0.08, -0.55], [0.3, -0.02], [0.78, -0.2]]],
+  f: [0.66, [[0.72, -1.66], [0.46, -1.84], [0.28, -1.4], [0.27, 0.05]], [[0, -0.95], [0.6, -1.02]]],
+  g: [0.95, [[0.72, -0.85], [0.4, -1], [0.06, -0.55], [0.3, -0.08], [0.65, -0.35], [0.75, -0.92]], [[0.76, -0.95], [0.72, 0.35], [0.4, 0.72], [0.04, 0.46]]],
+  h: [0.9, [[0.12, -1.85], [0.1, 0]], [[0.1, -0.5], [0.4, -0.98], [0.68, -0.7], [0.72, 0]]],
+  i: [0.42, [[0.12, -0.95], [0.15, 0]], [[0.12, -1.42], [0.18, -1.36]]],
+  k: [0.82, [[0.12, -1.85], [0.1, 0]], [[0.66, -0.98], [0.14, -0.45]], [[0.2, -0.52], [0.74, 0.02]]],
+  l: [0.46, [[0.14, -1.85], [0.1, -0.35], [0.32, 0]]],
+  n: [0.92, [[0.1, -0.95], [0.12, 0]], [[0.12, -0.5], [0.42, -0.98], [0.68, -0.7], [0.74, 0]]],
+  o: [0.94, [[0.46, -1], [0.06, -0.6], [0.24, -0.02], [0.7, -0.15], [0.78, -0.7], [0.38, -1.03]]],
+  p: [0.94, [[0.1, -0.98], [0.12, 0.8]], [[0.1, -0.7], [0.45, -1], [0.8, -0.55], [0.5, -0.02], [0.14, -0.18]]],
+  r: [0.66, [[0.1, -0.95], [0.12, 0]], [[0.12, -0.48], [0.35, -0.92], [0.62, -0.9]]],
+  t: [0.66, [[0.32, -1.62], [0.27, -0.25], [0.56, -0.02]], [[0, -0.98], [0.64, -1.06]]],
+  "!": [0.4, [[0.18, -1.8], [0.12, -0.5]], [[0.1, -0.08], [0.14, -0.03]]],
+  "?": [0.8, [[0.05, -1.42], [0.35, -1.8], [0.7, -1.42], [0.34, -0.92], [0.33, -0.5]], [[0.32, -0.08], [0.36, -0.03]]],
+  C: [1.08, [[0.84, -1.5], [0.5, -1.85], [0.06, -0.95], [0.42, -0.02], [0.9, -0.34]]],
+  H: [1.12, [[0.08, -1.85], [0.1, 0]], [[0.86, -1.88], [0.84, 0]], [[0.1, -0.95], [0.84, -1]]],
+  A: [1.18, [[0.52, -1.88], [0.04, 0]], [[0.5, -1.88], [1.02, 0]], [[0.22, -0.64], [0.84, -0.68]]],
+  I: [0.4, [[0.16, -1.86], [0.18, 0]]], " ": [0.55],
+};
+const textW = (s, z) => [...s].reduce((a, ch) => a + ABC[ch][0] * z, 0);
+function write(str, x, y, z, o = {}) {
+  const rot = (o.rot ?? -3) * D2R, n = [...str].reduce((a, ch) => a + ABC[ch].length - 1, 0); let k = 0, cx = 0;
+  [...str].forEach((ch, i) => {
+    const [w, ...st] = ABC[ch], dy = (hash(i * 7.7 + z) - 0.5) * z * 0.16, r = (hash(i * 3.1 + z) - 0.5) * 0.12;
+    st.forEach((s) => {
+      const p = s.map(([a, b]) => { const u = a * z, v = b * z, uu = cx + u * Math.cos(r) - v * Math.sin(r), vv = dy + u * Math.sin(r) + v * Math.cos(r); return [x + uu * Math.cos(rot) - vv * Math.sin(rot), y + uu * Math.sin(rot) + vv * Math.cos(rot)]; });
+      ink(curve(p), { w: o.w ?? 5, j: 0.9, over: 2, halo: o.halo, prog: o.prog === undefined ? undefined : clamp(o.prog * n - k) }); k++;
+    });
+    cx += w * z;
+  });
+}
+function arrow(pts, o = {}) {
+  const p = curve(pts), e = p[p.length - 1], b = p[p.length - 6], a = Math.atan2(e[1] - b[1], e[0] - b[0]), pr = o.prog ?? 1, h = o.h ?? 15;
+  ink(p, { w: o.w ?? 3.2, j: 1.2, over: 0, prog: pr * 1.4, halo: o.halo });
+  for (const d of [2.6, -2.55]) ink([e, [e[0] + Math.cos(a + d) * h, e[1] + Math.sin(a + d) * h]], { w: o.w ?? 3.2, j: 0.6, over: 1, prog: (pr - 0.7) * 3.4 });
+}
+
+// ---------- the timeline ----------
+const FLOOR = 1021, FULL = 866;
+function pose(t) {
+  const d = back(seg(t, 0, 0.35), 1.25);
+  let x = 360 + 300 * (1 - d), y = 640 - 600 * (1 - d), a = 16 * (1 - d);
+  y += 9 * Math.sin(Math.PI * seg(t, 0.58, 0.78)) - 310 * io(seg(t, 0.7, 1.4)) - ring(t, 1.4, 8, 17, 7);
+  a += -28 * back(seg(t, 0.35, 0.55), 1.1) + 28 * back(seg(t, 2.05, 2.25), 1.2) + ring(t, 2.25, 2.6, 12, 4);
+  x += 1.1 * Math.sin(t * 31) * seg(t, 1, 1.3) * (1 - seg(t, 1.95, 2.05));
+  const w = seg(t, 2.25, 3), s = t - 2.25; x += 4 * w * Math.sin(1.7 * s); y += 6 * w * Math.sin(2.3 * s); a += 1.3 * w * Math.sin(1.9 * s);
+  const c = Math.cos(a * D2R), n = Math.sin(a * D2R);
+  return { x, y, a, K: ([u, v]) => [x + u * c - v * n, y + u * n + v * c] };
+}
+const level = (t) => { const u = seg(t, 0.62, 2.1); return lerp(FLOOR, FULL, lerp(u, u * u * (3 - 2 * u), 0.5)); };
+const half = (y) => lerp(75, 58, (y - 840) / 200);
+
+// ---------- paper, made once, always the same ----------
+const paper = document.createElement("canvas"); paper.width = 720; paper.height = 1280;
+{
+  const p = paper.getContext("2d"); p.fillStyle = PAPER; p.fillRect(0, 0, 720, 1280);
+  for (let i = 0; i < 5200; i++) { p.fillStyle = hash(i + 0.1) > 0.5 ? "rgba(120,92,50,.07)" : "rgba(255,255,255,.35)"; p.fillRect(hash(i * 1.3) * 720, hash(i * 2.7) * 1280, 1 + hash(i) * 1.6, 1 + hash(i + 5) * 1.6); }
+  for (let i = 0; i < 150; i++) { const x = hash(i * 5.1) * 720, y = hash(i * 8.3) * 1280, a = hash(i * 2.2) * 6; p.strokeStyle = "rgba(120,92,50,.10)"; p.beginPath(); p.moveTo(x, y); p.quadraticCurveTo(x + 8 * Math.cos(a), y + 8 * Math.sin(a), x + 16 * Math.cos(a + 0.6), y + 16 * Math.sin(a + 0.6)); p.stroke(); }
+  const v = p.createRadialGradient(360, 600, 420, 360, 640, 860); v.addColorStop(0, "rgba(160,120,60,0)"); v.addColorStop(1, "rgba(160,120,60,.13)"); p.fillStyle = v; p.fillRect(0, 0, 720, 1280);
+}
+
+// ---------- the stall ----------
+function awning() {
+  group(1); const n = 8, w = 748 / n, x0 = -14;
+  for (let i = 0; i < n; i++) {
+    const a = x0 + i * w, b = a + w, ta = 360 + (a - 360) * 0.9, tb = 360 + (b - 360) * 0.9;
+    const sc = oval((a + b) / 2, 84, w / 2, 38, Math.PI, 0, 16);
+    if (i % 2) hatch([[ta, -6], [tb, -6], [b, 84], ...sc.slice().reverse()], -58, 9.5, { w: 3 });
+    ink([[ta, -6], [a, 84]], { w: 4 }); ink(oval((a + b) / 2, 84, w / 2, 38, Math.PI, 0, 16), { w: 5.5, over: 4 });
+  }
+  ink([[-6, 82], [240, 85], [480, 82], [726, 84]], { w: 3.4 });
+}
+function bulb(t) {
+  group(2); const a = 0.075 * Math.sin(t * 2.4 + 0.4) + 0.02 * Math.sin(t * 5.1), M = ([u, v]) => [130 + u * Math.cos(a) - v * Math.sin(a), 112 + u * Math.sin(a) + v * Math.cos(a)];
+  ink(curve([[0, 0], [3, 70], [0, 162]].map(M)), { w: 3.6 });
+  fill([[-13, 160], [13, 160], [12, 190], [-12, 190]].map(M), INK);
+  const gl = curve([[-11, 188], [-16, 204], [-32, 226], [-24, 258], [0, 268], [24, 258], [32, 226], [16, 204], [11, 188]].map(M)); fill(gl, PAPER); ink(gl, { w: 5 });
+  ink(curve([[-6, 192], [-9, 222], [-3, 212], [0, 226], [4, 212], [9, 222], [6, 192]].map(M)), { w: 2.4, j: 0.8 });
+  ink(curve([[-20, 226], [-15, 246], [-4, 254]].map(M)), { w: 2.6 });
+  for (let i = 0; i < 9; i++) { const r = (i - 1) * 0.448 - 0.1, l = 50 + 5 * hash(i + boil * 7), m = l + (i % 2 ? 12 : 20); ink([M([Math.cos(r) * l, 232 + Math.sin(r) * l]), M([Math.cos(r) * m, 232 + Math.sin(r) * m])], { w: 3.2, over: 2 }); }
+}
+function jar() {
+  group(3); const b = curve([[50, 902], [42, 922], [42, 1010], [52, 1037], [96, 1040], [140, 1037], [150, 1010], [150, 922], [142, 902]]);
+  fill(b, PAPER);
+  const bis = [[68, 1018], [100, 1020], [128, 1014], [80, 990], [114, 988], [66, 964], [98, 960], [130, 962], [84, 934]];
+  bis.forEach(([x, y], i) => { fill(oval(x, y, 17, 14), PAPER); ink(loop(x, y, 17, 14, i), { w: 3, j: 1 }); [[-7, -2], [1, -6], [7, 1], [-2, 2], [3, 7]].forEach(([u, v]) => ink([[x + u, y + v], [x + u + 1.5, y + v + 1]], { w: 2.8, j: 0, over: 0 })); });
+  hatch([[134, 920], [148, 920], [148, 1030], [128, 1036]], -50, 7, { w: 2.2 });
+  sketch(b, { w: 5 });
+  const lid = [[46, 878], [146, 876], [148, 902], [44, 903]]; fill(lid, PAPER); hatch([[100, 878], [146, 877], [147, 901], [96, 902]], 90, 6.5, { w: 2.4, rag: 3 });
+  for (let i = 0; i < 4; i++) ink([lid[i], lid[(i + 1) % 4]], { w: 5, over: 5 });
+  fill(oval(96, 868, 13, 10), PAPER); ink(loop(96, 868, 13, 10), { w: 4.5 });
+  ink([[56, 930], [55, 990]], { w: 2.6 });
+}
+function counter() {
+  group(4); fill([[0, 1040], [720, 1040], [720, 1280], [0, 1280]], PAPER); g.drawImage(paper, 0, 1040, 720, 240, 0, 1040, 720, 240);
+  [98, 214, 338, 452, 566, 664].forEach((x, i) => { ink([[x, 1070], [x + 3, 1170], [x - 2, 1290]], { w: 3.8 }); ink([[x + 4, 1082 + i * 7], [x + 6, 1160 + i * 9]], { w: 1.8 }); });
+  [[40, 1150], [600, 1200], [160, 1225], [690, 1130]].forEach(([x, y], i) => { ink(loop(x, y, 9, 14), { w: 2.8 }); ink(curve([[x - 18, y - 46], [x - 20, y], [x - 12, y + 44]]), { w: 2.2 }); ink(curve([[x + 16, y - 50], [x + 20, y], [x + 12, y + 50]]), { w: 2.2 }); });
+  [[0, 1068], [724, 1068]].length && hatch([[0, 1068], [722, 1068], [722, 1088], [0, 1092]], -62, 9, { w: 2.6, rag: 4 });
+  ink([[-8, 1066], [200, 1068], [460, 1065], [728, 1067]], { w: 4.4 }); sketch([[-8, 1041], [180, 1040], [420, 1041], [728, 1040]], { w: 7.5, j: 1.2 });
+  // cast shadows, all to the right, away from the bulb
+  [[152, 46], [424, 70]].forEach(([x, w]) => hatch([[x, 1045], [x + w, 1045], [x + w - 14, 1062], [x - 18, 1062]], -24, 5, { w: 2.4, rag: 4 }));
+}
+function sign() {
+  group(5); const r = -1.8 * D2R, M = ([u, v]) => [360 + u * Math.cos(r) - v * Math.sin(r), 1182 + u * Math.sin(r) + v * Math.cos(r)];
+  const b = [[-136, -56], [136, -56], [136, 56], [-136, 56]].map(M), sh = [[136, -44], [149, -42], [149, 70], [-122, 70], [-122, 56], [136, 56]].map(M);
+  fill(sh, PAPER); ink([M([-96, -54]), [300, 1086]], { w: 3 }); ink([M([96, -54]), [420, 1084]], { w: 3 }); hatch(sh, -50, 6, { w: 2.8, rag: 2 }); fill(b, PAPER);
+  for (let i = 0; i < 4; i++) sketch([b[i], b[(i + 1) % 4]], { w: 6, over: 8 });
+  [[-122, -42], [122, -42], [-122, 42], [122, 42]].forEach((p) => { const [x, y] = M(p); ink(loop(x, y, 3.5), { w: 2.6, j: 0.5 }); });
+  write("CHAI", 360 - textW("CHAI", 45) / 2 + 2, 1226, 45, { w: 14, rot: -1.8 });
+}
+
+// ---------- the glass, the chai and the stream ----------
+const inside = (y0, y1, m) => [[360 - half(y0) + m, y0], [360 + half(y0) - m, y0], [360 + half(y1) - m, y1], [360 - half(y1) + m, y1]];
+function chai(t, P) {
+  group(6); fill(inside(842, 1038, 3), PAPER);
+  ink(oval(360, 842, 74, 11, Math.PI, TAU), { w: 3.6, over: 0, j: 0.8 });
+  const s = level(t), on = t >= 0.6, pour = seg(t, 0.615, 0.67) * (1 - seg(t, 2.2, 2.27)), slosh = ring(t, 2.22, 4, 15, 3.2);
+  clipTo(inside(820, FLOOR + 3, 6), () => {
+    if (on && s < FLOOR - 1) {
+      const top = Array.from({ length: 25 }, (_, i) => { const u = i / 24 * 2 - 1; return [360 + u * 78, s + slosh * u + pour * 2.4 * Math.sin(u * 9 - t * 26) * (1 - Math.abs(u) * 0.4)]; });
+      const body = [...top, [440, 1030], [280, 1030]];
+      fill(body, LIGHT);
+      clipTo(body, () => { // two layers of marker scribble, sitting still while the level rises past them
+        hatch([[276, 850], [444, 850], [444, 1034], [276, 1034]], -38, 8.4, { w: 7.6, c: CHAI, rag: 10 }); hatch([[276, 900], [444, 880], [444, 1034], [276, 1034]], -24, 15, { w: 5, c: CHAI, rag: 30 });
+        hatch([[396, 862], [440, 862], [440, 1034], [372, 1034]], -42, 11, { w: 3.4, c: DARK, rag: 12 }); hatch([[290, 1000], [430, 992], [430, 1030], [290, 1030]], -12, 8, { w: 3.2, c: DARK, rag: 24 });
+      });
+      // froth, a band of bubbles that thickens as it fills
+      const f = seg(t, 0.75, 2.1), h = 3 + 9 * f; fill([...top.map(([x, y]) => [x, y - 3]), ...top.slice().reverse().map(([x, y], i) => [x, y + h + 2.5 * Math.sin(i * 1.4)])], FROTH);
+      for (let i = 0; i < 13; i++) { const u = (i + 0.5) / 13 * 2 - 1, x = 360 + u * half(s), r = (4 + 4.5 * hash(i * 4.4)) * (0.45 + 0.55 * f), y = s + slosh * u + 2 + 3 * hash(i * 9.1); fill(oval(x, y, r, r), FROTH); ink(loop(x, y, r, r, i), { w: 2, j: 0.5, c: DARK }); }
+      ink(top, { w: 2.4, c: DARK, over: 0 });
+    }
+  });
+  stream(t, P, s);
+  clipTo(inside(790, FLOOR + 4, 5), () => splash(t, s, pour));
+}
+function stream(t, P, s) {
+  if (t < 0.5 || t > 2.26) return; group(7);
+  const [tx, ty] = [P.x, P.y], lead = lerp(ty, s, Math.pow(seg(t, 0.5, 0.615), 1.6)), let0 = 2.075, u = seg(t, let0, 2.25);
+  const free = t > let0, y0 = free ? lerp(ty + 6, s, u * u) : ty, y1 = t < 0.615 ? lead : s + 3; if (y1 - y0 < 10) return;
+  const N = 30, L = [], Rr = [], mid = [], amp = 2 + 3.5 * seg(t, 0.8, 1.3), A = P.K([0, -9]), B = P.K([0, 9]);
+  for (let i = 0; i <= N; i++) {
+    const k = i / N, y = lerp(y0, y1, k), f = clamp((y - ty) / (s - ty)), env = Math.sin(Math.PI * f) * (1 - 0.35 * f);
+    const x = tx + amp * env * (Math.sin(y / 62 - t * 15) + 0.45 * Math.sin(y / 27 - t * 24));
+    let w = 0.5 * lerp(18.5, 13, Math.pow(f, 0.6)) * (1 + 0.11 * noise(y / 34 - t * 13, 77) * Math.min(1, f * 8));
+    if (free) w *= Math.min(1, 0.12 + Math.sqrt((y - y0) / 110)); if (t < 0.615) w *= Math.sqrt(clamp((y1 - y) / 16, 0.12, 1));
+    L.push([x - w, y]); Rr.push([x + w, y]); mid.push([x, y]);
+  }
+  let left = L, right = Rr;
+  if (!free) { left = curve([A, [A[0] - 5.5, A[1] + 9], ...L.filter((p) => p[1] > ty + 14)]); right = curve([B, ...Rr.filter((p) => p[1] > ty + 22)]); }
+  fill([...left, ...right.slice().reverse()], CHAI);
+  ink(mid.slice(2).map(([x, y]) => [x + 2.5, y]), { w: 3.6, c: DARK, j: 1.6 }); ink(mid.slice(1, -2).map(([x, y]) => [x - 4, y]), { w: 2.2, c: FROTH, j: 1 });
+  ink(left, { w: 2.9, j: 0.7, over: 0, pin: 1 }); ink(right, { w: 3.4, j: 0.7, over: 0, pin: 1 });
+}
+function splash(t, s, pour) {
+  group(8);
+  const burst = (t0, n, v, sp, seed) => { const a = t - t0; if (a < 0 || a > 0.34) return; for (let i = 0; i < n; i++) { const k = (i + 0.5) / n * 2 - 1, vy = v * (0.65 + 0.5 * hash(seed + i)), x = 360 + k * (15 + a * sp * 7), y = s - vy * a + 1500 * a * a; if (y > s - 5) continue; const r = 3.2 + 2.6 * hash(seed + i * 3); fill(oval(x, y, r, r * 1.25), CHAI); ink(loop(x, y, r, r * 1.25), { w: 1.9, j: 0.4 }); } };
+  burst(0.612, 7, 430, 26, 3); for (let k = 0; k < 8; k++) burst(0.78 + k * 0.16, 3, 290 - k * 9, 22, 20 + k * 9); burst(2.445, 2, 250, 26, 99);
+  if (pour > 0.2) { ink(oval(360, s + 1, 19 + 3 * Math.sin(t * 22), 5, Math.PI * 0.95, TAU * 1.02), { w: 2.6, j: 0.8, over: 0 }); ink(oval(360, s + 5, 30 + 3 * Math.sin(t * 22 + 2), 6, 0.15, Math.PI - 0.15), { w: 2.2, j: 0.8, over: 0, c: DARK }); }
+  for (const d of [0, 0.1, 0.2]) { const a = seg(t, 2.45 + d, 2.95 + d); if (a > 0 && a < 1) ink(oval(360, s + 3, 8 + 52 * out(a), 2 + 6 * out(a), 0, TAU), { w: 3.4 * (1 - a) + 0.8, j: 0.6, over: 0, c: DARK }); }
+}
+function drop(t, P) {
+  if (t < 2.17 || t > 2.45) return; group(9); const s = level(t), g0 = seg(t, 2.17, 2.26), u = seg(t, 2.26, 2.45), [x0, y0] = P.K([0, 8]), y = lerp(y0 + 7 * g0, s - 6, u * u), x = lerp(x0, 360, u), r = 8 * (0.4 + 0.6 * g0), k = 1 + 0.5 * u;
+  const p = curve([[x, y - r * 1.9 * k], [x + r * 0.75, y], [x, y + r], [x - r * 0.75, y], [x, y - r * 1.9 * k]]); fill(p, CHAI); ink(p, { w: 3, j: 0.4, over: 0 });
+}
+function glass() {
+  group(10); const X = (u, y) => 360 + u * half(y);
+  // fluted sides with arched tops, the mark of a cutting chai glass
+  const e = [-0.93, -0.62, -0.22, 0.22, 0.62, 0.93];
+  for (let i = 0; i < 5; i++) { const a = e[i], b = e[i + 1], m = (a + b) / 2; ink(curve([[X(a, 1016), 1016], [X(a, 960), 960], [X(a, 922), 922], [X(lerp(a, m, 0.45), 905), 905], [X(m, 899), 899], [X(lerp(b, m, 0.45), 905), 905], [X(b, 922), 922]]), { w: 2.9, j: 0.9, over: 0 }); }
+  ink([[X(0.93, 922), 922], [X(0.93, 1016), 1016]], { w: 2.9, j: 0.9 });
+  [[-0.78, 925, 1006, 6], [-0.5, 928, 985, 4.5], [0.34, 926, 960, 4]].forEach(([u, a, b, w]) => ink([[X(u, a), a], [X(u, b), b]], { w, c: "#fffdf6", j: 0.7 }));
+  hatch([[X(0.66, 925), 925], [X(0.9, 925), 925], [X(0.9, 1014), 1014], [X(0.66, 1014), 1014]], -48, 7, { w: 2, rag: 2 });
+  ink(curve([[303, 1020], [330, 1025], [360, 1026], [392, 1025], [417, 1020]]), { w: 3, over: 0 });
+  sketch(curve([[285, 842], [291, 900], [297, 970], [302, 1036]]), { w: 6.4, j: 1.1 }); sketch(curve([[435, 842], [429, 900], [423, 970], [418, 1036]]), { w: 7, j: 1.1 });
+  ink([[300, 1037], [360, 1039], [420, 1037]], { w: 6.5 });
+  ink(oval(360, 842, 75, 11, Math.PI, 0), { w: 5, over: 0, j: 0.9 });
+  ink([[296, 862], [299, 893]], { w: 4.5, c: "#fffdf6", j: 0.5 });
+  [[452, 866, 474, 856], [453, 884, 478, 886]].forEach(([a, b, c, d]) => ink([[a, b], [c, d]], { w: 3, prog: t01 }));
+}
+let t01 = 0;
+
+// ---------- the kettle, drawn from its spout tip outward ----------
+function kettle(t, P) {
+  group(11); const K = P.K, m = (p) => p.map(K);
+  // bail handle, the wire behind the lid
+  const arch = curve([[92, 4], [86, -50], [112, -104], [178, -126], [244, -104], [270, -50], [264, 4]]);
+  ink(m(arch), { w: 12, halo: 5, over: 0, j: 1 }); ink(m(arch), { w: 4, c: PAPER, over: 0, j: 1, even: 1 });
+  const grip = curve([[118, -108], [146, -121], [178, -126], [210, -121], [238, -108]]); ink(m(grip), { w: 23, over: 0, j: 0.8, even: 1 });
+  // spout, a gooseneck with a flared lip, the tip is the origin
+  const up = curve([[94, 22], [66, 20], [55, -4], [38, -17], [16, -13], [0, -10]]), lo = curve([[0, 10], [14, 8], [25, 14], [31, 40], [44, 78], [84, 104]]);
+  fill(m([...up, ...lo]), PAPER);
+  hatch([[26, 16], [36, 14], [52, 46], [80, 70], [84, 102], [46, 78], [33, 44]], 20, 6.5, { map: K, w: 2.3, rag: 2 });
+  ink(m(up), { w: 6, over: 0, j: 0.8 }); ink(m(lo), { w: 6.6, over: 0, j: 0.8 });
+  const mouth = oval(0, 0, 4.6, 11.5); fill(m(mouth), t > 0.45 && t < 2.2 ? CHAI : INK); ink(m(oval(0, 0, 4.6, 11.5, -2, TAU - 1.8)), { w: 4, over: 0, j: 0.3 });
+  // body
+  const body = curve([[112, -26], [72, 8], [53, 62], [66, 114], [108, 147], [178, 152], [248, 147], [290, 114], [303, 62], [284, 8], [244, -26]]);
+  fill(m(body), PAPER);
+  hatch(curve([[262, 0], [284, 10], [300, 62], [288, 112], [246, 144], [178, 149], [116, 146], [180, 134], [230, 112], [258, 66]], true), -52, 8.5, { map: K, w: 3 });
+  hatch(curve([[284, 24], [299, 62], [287, 110], [248, 142], [262, 110], [278, 66]], true), 34, 8, { map: K, w: 2.4 });
+  ink(m(curve([[62, 92], [112, 108], [178, 112], [244, 108], [294, 92]])), { w: 2.8, over: 0 }); ink(m(curve([[84, 128], [130, 138], [178, 140], [226, 138], [272, 128]])), { w: 2.4, over: 0 });
+  ink(m(curve([[84, 66], [84, 40], [98, 14], [116, 0]])), { w: 3.4 }); ink(m([[101, 60], [102, 44]]), { w: 3.2 });
+  ink(m(curve([[122, 92], [112, 62], [118, 28], [130, 8]])), { w: 2.4 }); ink(m(curve([[140, 60], [140, 34], [148, 14]])), { w: 2 }); // light sliding over the metal
+  sketch(m(body), { w: 7.6, j: 1.4 }); ink(m([[104, 154], [178, 159], [252, 154]]), { w: 6 });
+  // lid and knob
+  const lid = curve([[108, -27], [124, -50], [178, -62], [232, -50], [248, -27]]); fill(m(lid), PAPER);
+  hatch([[206, -54], [232, -48], [244, -29], [200, -29]], -60, 7, { map: K, w: 2.5 }); ink(m(lid), { w: 6.4 });
+  ink(m([[102, -27], [178, -23], [254, -27]]), { w: 7, over: 5 }); ink(m(curve([[130, -38], [142, -47], [158, -51]])), { w: 2.6 });
+  fill(m(oval(178, -73, 13, 11)), INK); ink(m(loop(178, -73, 12, 10)), { w: 4 }); ink(m(oval(174, -76, 5, 4, 3.2, 4.8, 8)), { w: 2.4, c: PAPER, j: 0.2, over: 0 });
+  // ears where the handle hooks on
+  [[92, 3], [264, 3]].forEach(([x, y]) => { fill(m(oval(x, y, 9, 9)), PAPER); ink(m(loop(x, y, 9)), { w: 4, j: 0.6 }); ink(m([[x - 1, y], [x + 1, y + 1]]), { w: 4.5, j: 0, over: 0 }); });
+}
+
+// ---------- the two of them ----------
+const GRIP = [226, -115];
+function seller(t, P) {
+  group(12); const pull = io(seg(t, 0.7, 1.4)) * (1 - io(seg(t, 2.05, 2.4))), shake = pull * Math.sin(t * 31) * 1.3, x = 596 + shake, bob = -9 * pull + 5 * Math.sin(Math.PI * seg(t, 0.28, 0.5)) + 1.6 * Math.sin(t * 2.6), y = 900 + bob;
+  const up = clamp((700 - P.y) / 370), smile = seg(t, 2.3, 2.5), lean = -0.1 * pull + 0.05 * Math.sin(t * 2.6) * smile, c = Math.cos(lean), s = Math.sin(lean), H = ([u, v]) => [x + u * c - v * s, y + u * s + v * c], m = (p) => p.map(H);
+  // body, hip hand, towel
+  ink(curve([[x + 2, y + 40], [x + 5, y + 80], [600, 1050]]), { w: 8 });
+  ink(curve([[x + 3, y + 62], [x - 42, y + 84], [x - 50, y + 102], [x - 6, y + 122]]), { w: 7 });
+  const tw = [[x - 20, y + 50], [x - 2, y + 54], [x - 4, y + 112], [x - 24, y + 108]]; fill(tw, PAPER); for (let i = 0; i < 4; i++) ink([tw[i], tw[(i + 1) % 4]], { w: 3.6 }); hatch([[x - 22, y + 84], [x - 3, y + 88], [x - 4, y + 104], [x - 23, y + 101]], 4, 5, { w: 2.6, rag: 1 });
+  ink(curve([[x - 18, y + 50], [x + 2, y + 44], [x + 26, y + 54]]), { w: 8 });
+  // head
+  fill(m(oval(0, 0, 41, 41)), PAPER); hatch(oval(0, 0, 36, 36, -0.9, 1.5).concat(oval(8, 2, 22, 26, 1.3, -0.8)), -50, 7, { map: H, w: 2.2, rag: 2 }); sketch(m(loop(0, 0, 41, 40)), { w: 6 });
+  ink(m(curve([[40, -4], [51, -8], [50, 10], [39, 10]])), { w: 4.5 });
+  // eyes climb with the kettle, then close happily
+  const ex = -2.4 - 1.2 * up, ey = -2.5 - 3 * up;
+  if (smile < 0.5) [[-20, -8], [8, -8]].forEach(([u, v]) => { const e = oval(u, v, 8.5, 10.5); fill(m(e), PAPER); ink(m(loop(u, v, 8.5, 10.5)), { w: 3, j: 0.5 }); fill(m(oval(u + ex, v + ey, 4.2, 4.6)), INK); });
+  else [[-20, -8], [8, -8]].forEach(([u, v]) => ink(m(oval(u, v + 4, 9, 9, Math.PI + 0.2, TAU - 0.2, 10)), { w: 4.4, j: 0.5 }));
+  ink(m(curve([[-7, -2], [-14, 8], [-5, 10]])), { w: 3.4, j: 0.6 });
+  // moustache, two fat commas with curled ends
+  for (const d of [-1, 1]) { const q = ([u, v]) => H([-5 + d * u, v]); fill(curve([[0, 12], [12, 10], [26, 17], [34, 10], [35, 18], [24, 26], [9, 22], [0, 17]]).map(q), INK); ink(curve([[22, 21], [34, 17], [37, 7], [30, 5]]).map(q), { w: 4, j: 0.6 }); }
+  if (smile > 0) ink(m(oval(-5, 22, 10, 9, 0.3, 2.84, 10)), { w: 3.6, j: 0.5 }); else ink(m([[-11, 30], [1, 30 - 2 * pull]]), { w: 3.4, j: 0.6 });
+  // turban
+  const tb = curve([[-43, -16], [-51, -38], [-34, -64], [2, -74], [38, -62], [50, -36], [42, -14], [2, -25], [-43, -16]]); fill(m(tb), PAPER);
+  hatch(curve([[22, -24], [42, -17], [49, -36], [38, -60], [20, -67], [30, -44]], true), -56, 7, { map: H, w: 2.6, rag: 2 });
+  [[[-46, -26], [-14, -44], [26, -68]], [[-48, -44], [-16, -58], [10, -72]], [[-20, -22], [14, -38], [47, -50]], [[16, -24], [34, -28], [48, -36]]].forEach((p) => ink(m(curve(p)), { w: 3.4 }));
+  sketch(m(tb), { w: 6 }); fill(m(curve([[44, -22], [64, -14], [68, 8], [58, 4], [54, 10], [42, -12]])), PAPER); ink(m(curve([[44, -24], [64, -14], [68, 8], [58, 3], [53, 10], [42, -12]])), { w: 4 });
+  // sweat flies while he holds it up there
+  const sw = seg(t, 1.1, 1.2) * (1 - seg(t, 2.05, 2.15)); if (sw) for (let i = 0; i < 3; i++) { const a = (t * 2.2 + i / 3) % 1, px = x - 62 - 30 * a, py = y - 36 + i * 22 - 18 * a + 34 * a * a, r = 7 * (1 - 0.4 * a); ink(curve([[px + r * 1.7, py - r * 1.4], [px - r * 0.2, py + r], [px - r, py], [px + r * 1.7, py - r * 1.4]]), { w: 2.6, j: 0.4, over: 0 }); }
+  return [x + 8, y + 52];
+}
+function arm(t, P, S, under) {
+  group(13); const G = P.K(GRIP), tip = clamp(-P.a / 28), w = 5 * Math.sin(t * 9) * seg(t, 0.7, 0.9) * Math.exp(-Math.max(0, t - 2.25) * 2.5), right = Math.max(...[[303, 62], [290, 114], [284, 8], [270, -50]].map((p) => P.K(p)[0])), X = Math.max(694, Math.min(right + 34, 900));
+  const C = [S, [lerp(S[0], X, 0.72), S[1] - 26], [X + w * 0.6, lerp(S[1], G[1], 0.28)], [X + 4 - w, lerp(S[1], G[1], 0.6)], [X - 4 + w, lerp(S[1], G[1], 0.84)], [lerp(G[0], X, 0.6), G[1] - 10 + 27 * tip], [G[0] + 14, G[1] - 4 + 6 * tip]];
+  // a paper gap behind the arm keeps it clear of the awning, drawn before the kettle so it never bites into it
+  if (under) { g.save(); g.beginPath(); g.rect(0, 0, 720, 700); g.clip(); ink(curve(C), { w: 15, c: PAPER, over: 0, j: 1.8, even: 1 }); g.restore(); return; }
+  ink(curve(C), { w: 8.5, over: 0, j: 1.8 });
+  // the fist, four fingers wrapped over the grip
+  const M = ([u, v]) => P.K([GRIP[0] + u * 0.92 - v * 0.39, GRIP[1] + u * 0.39 + v * 0.92]), m = (p) => p.map(M);
+  const f = curve([[-24, -10], [-14, -21], [10, -22], [25, -12], [26, 4], [18, 15], [-16, 16], [-26, 6], [-24, -10]]); fill(m(f), PAPER); ink(m(f), { w: 5, j: 0.8 });
+  [-12, 0, 12].forEach((u) => ink(m([[u, -4], [u - 1, 15]]), { w: 3.2, j: 0.5, over: 1 })); ink(m(curve([[24, -4], [10, -8], [-14, -6]])), { w: 3, j: 0.5 });
+  // stretch ticks beside the arm in the pull
+  const k = seg(t, 0.85, 1.0) * (1 - seg(t, 1.06, 1.12)); if (k) for (let i = 0; i < 3; i++) { const y = lerp(S[1], G[1], 0.34 + i * 0.1); ink(curve([[X - 22, y + 12], [X - 27, y], [X - 22, y - 12]]), { w: 3, prog: k }); }
+}
+function customer(t, P) {
+  group(14); const j = seg(t, 2.36, 2.56), yay = back(j, 2), hop = t > 2.4 ? 20 * Math.abs(Math.sin((t - 2.4) * 8)) * Math.exp(-(t - 2.4) * 2.2) : 0, crouch = 10 * Math.sin(Math.PI * seg(t, 2.26, 2.44)), up = clamp((640 - P.y) / 310);
+  const x = 218, y = 806 - hop + crouch - 12 * up + 1.5 * Math.sin(t * 3.1), tilt = 0.16 * up * (1 - 0.5 * j), c = Math.cos(tilt), s = Math.sin(tilt), H = ([u, v]) => [x + u * c - v * s, y + u * s + v * c], m = (p) => p.map(H);
+  ink(curve([[x, y + 36], [x - 4, y + 120], [x, 1056]]), { w: 8 });
+  const sh = [x - 1, y + 66], wv = 7 * Math.sin(t * 13) * j * Math.exp(-Math.max(0, t - 2.5) * 0.9);
+  const hand = (d) => { const r = d < 0 ? [x - 4, y + 152] : [x + 7, y + 144], re = d < 0 ? [x - 42, y + 124] : [x + 42, y + 120], u = [x + d * 60 + wv, y - 92 + d * wv], ue = [x + d * 52, y + 12], L = (a, b) => [lerp(a[0], b[0], yay), lerp(a[1], b[1], yay)]; const h = L(r, u), e = L(re, ue); ink(curve([sh, e, h]), { w: 7 }); if (j <= 0.3) { fill(oval(h[0], h[1], 8, 7), PAPER); ink(loop(h[0], h[1], 8, 7), { w: 4, j: 0.6 }); } else for (const a of [-0.6, 0, 0.6]) ink([h, [h[0] + Math.sin(a + d * 0.15) * 17, h[1] - Math.cos(a) * 17]], { w: 4.4, j: 0.6 }); };
+  hand(-1); hand(1);
+  fill(m(oval(0, 0, 38, 38)), PAPER); hatch(oval(0, 0, 34, 34, 1.2, 3).concat(oval(4, -2, 26, 24, 2.9, 1.3)), -50, 7, { map: H, w: 2.2, rag: 1 }); sketch(m(loop(0, 0, 38, 37)), { w: 6 });
+  [[-20, -34, -30, -54], [-8, -38, -10, -62], [6, -38, 12, -58], [18, -34, 32, -48]].forEach(([a, b, e, f]) => ink(m(curve([[a, b], [(a + e) / 2 - 3, (b + f) / 2], [e, f]])), { w: 4.6 }));
+  const big = 1 + 0.3 * up, E = [P.x - x, P.y - y], l = Math.hypot(...E), dx = E[0] / l, dy = E[1] / l;
+  [[-8, -7], [17, -7]].forEach(([u, v]) => { fill(m(oval(u, v, 10 * big, 11.5 * big)), PAPER); ink(m(loop(u, v, 10 * big, 11.5 * big)), { w: 3.2, j: 0.5 }); const [ox, oy] = H([u, v]); fill(oval(ox + dx * 5.4 * big, oy + dy * 6 * big, 4.6, 5), INK); });
+  if (j > 0.2) { const mo = curve([[-14, 12], [5, 15], [24, 11], [18, 27], [5, 31], [-8, 26], [-14, 12]]); fill(m(mo), INK); ink(m(mo), { w: 3.4, j: 0.5 }); fill(m(oval(6, 26, 8, 3.5)), PAPER); }
+  else if (up > 0.15) { const r = 4 + 4 * up; ink(m(loop(7, 20, r, r * 1.2)), { w: 3.6, j: 0.5 }); } else ink(m(curve([[-4, 18], [6, 20], [17, 16]])), { w: 3.6, j: 0.5 });
+}
+function bubble(t) {
+  const u = seg(t, 2.42, 2.64); if (!u) return; group(15); const s = back(u, 2.2), bx = 196, by = 690, M = ([x, y]) => [bx + (x - bx) * s, by + (y - by) * s + 2 * Math.sin(t * 3)];
+  const b = curve([[214, 606], [268, 590], [292, 548], [258, 502], [160, 489], [66, 503], [32, 550], [78, 598], [178, 609]]).concat([[200, 668], [214, 606]]).map(M);
+  fill(b, PAPER); sketch(b, { w: 5.6 });
+  if (s > 0.7) write("one chai!!", 160 - textW("one chai!!", 27) / 2, 573 + 2 * Math.sin(t * 3), 27, { w: 5.4, prog: seg(t, 2.5, 2.72) * 1.02 });
+}
+function steam(t) {
+  group(16); const a = seg(t, 2.3, 3.7); if (!a) return;
+  [[332, 150, 0, 0], [362, 225, 0.12, 2], [392, 170, 0.22, 4]].forEach(([x0, h, d, ph], i) => {
+    const g0 = out(seg(a, d * 0.8, 0.75 + d)); if (!g0) { sid++; return; } const H = h * (0.25 + 0.75 * g0) , p = [];
+    for (let k = 0; k <= 26; k++) { const u = k / 26; p.push([x0 + (6 + 13 * u) * Math.sin(u * 6.4 + ph - t * 2.4), 822 - u * H - 12 * a]); }
+    const e = p[p.length - 1], q = p[p.length - 3], an = Math.atan2(e[1] - q[1], e[0] - q[0]), dir = i % 2 ? -1 : 1;
+    let cx = e[0], cy = e[1], r = an; for (let k = 0; k < 20; k++) { r += dir * (0.2 + k * 0.013); const st = 5.2 - k * 0.14; cx += Math.cos(r) * st; cy += Math.sin(r) * st; p.push([cx, cy]); }
+    ink(p, { w: 4.6, halo: 3, over: 0, j: 1.6, prog: 0.12 + 0.88 * g0 });
+  });
+}
+function notes(t, P) {
+  group(17); const lag = pose(Math.max(0.36, t - 0.07)), k = seg(t, 0.2, 0.4);
+  const sx = 20 * Math.exp(-Math.pow((lag.y - 462) / 70, 2)); // the note leans away as it passes the bulb
+  if (k && !window.CLEAN) { write("kettle", 196 + sx, lag.y - 118, 24, { w: 4.6, prog: k * 1.2, rot: -5 }); const e = P.K([72, -18]); arrow([[306 + sx, lag.y - 136], [338 + sx * 0.5, lag.y - 140], [lerp(338, e[0], 0.62), lerp(lag.y - 140, e[1], 0.42)], e], { halo: 3, prog: seg(t, 0.32, 0.46) }); }
+  group(18); const h = seg(t, 1.0, 1.22), gone = seg(t, 2.08, 2.2);
+  if (h && gone < 1) { const y0 = P.y + 178, y1 = 800, q = h * (1 - gone); arrow([[452, (y0 + y1) / 2 + 10], [455, y0 + 70], [452, y0]], { prog: q, w: 3.4 }); arrow([[452, (y0 + y1) / 2 - 10], [449, y1 - 60], [452, y1]], { prog: q, w: 3.4 }); write("too high?", 478, 660, 27, { w: 5.2, prog: q * 1.1 }); }
+  group(19); const p = seg(t, 2.72, 2.98); if (p) { write("perfect", 476, 690, 30, { w: 5.6, prog: p * 1.1, rot: -5 }); arrow([[520, 722], [512, 772], [478, 806], [446, 826]], { prog: seg(t, 2.95, 3.12), w: 3.6 }); }
+}
+
+window.seek = (t) => {
+  boil = Math.floor(t * 8 + 1e-6) % 3; sid = 0; t01 = seg(t, 2.95, 3.1); const P = pose(t);
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.drawImage(paper, 0, 0);
+  awning(); bulb(t); customer(t, P); const S = seller(t, P); counter(); jar(); sign();
+  chai(t, P); glass(); steam(t); if (!window.CLEAN) bubble(t); arm(t, P, S, true); kettle(t, P); notes(t, P); drop(t, P); arm(t, P, S);
+};
+seek(0);
+if (location.hash === "#play") { let a = 0; const f = (n) => { a = a || n; seek(((n - a) / 1000) % 4); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+</script></body></html>

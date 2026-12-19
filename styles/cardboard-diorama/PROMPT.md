@@ -1,0 +1,5 @@
+# Cardboard diorama
+
+Build the scene in examples/chai/SCENE.md as one animated page in this style.
+
+A real 3D shoebox diorama, built in three.js. The frame is an open cardboard box seen from the front, its brown side walls, floor and top visible around the edges, with corrugated cut edges and strips of masking tape at the corners. Inside stand flat cardboard cutouts on several depths, the awning, the jar, the hanging bulb on a thread, the kettle and the glass, each painted by hand with visible brush marks and with its brown corrugated thickness showing at the edge. Use real shadows from one warm lamp. The kettle hangs from two threads. The stream is a strip of painted cardboard or twisted brown paper that grows longer through a slot, and the chai level is a painted card that slides up inside a glass made of clear plastic film. The steam is cotton wool on a wire that rises. The camera drifts a few degrees side to side so the depth is obvious. Textures are drawn on canvases in code. Enough light that nothing goes muddy. The scene positions in pixels are a guide here, match the composition from the front.

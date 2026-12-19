@@ -1,0 +1,5 @@
+# Minimal counter story
+
+Build the scene in examples/chai/SCENE.md as one animated page in this style.
+
+Almost nothing on screen. A pure black ground, the kettle, stream and glass in elegant smooth grey and white with soft light on one side, and one large number that counts. No awning, no jar, no bulb, only a thin line of light for the counter. Top left at x 56, y 90, a large light number in Inter or Helvetica Neue with fixed width figures (font-variant-numeric tabular-nums), never a monospace font, counting the millilitres poured from 0 to 90 in step with the chai level, with a small quiet label under it, "ml poured", and a hairline that fills with it. Bottom left a short line of white text that changes, "Pouring." then at the pull "From a height, for the froth." then "Ready." from 2.5 seconds. The chai is the only colour in the frame, a glowing amber that lights the inside of the glass and reflects softly in the black counter. Premium, calm, precise, like a product film. The word CHAI is left out in this style.

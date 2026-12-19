@@ -42,7 +42,8 @@ const server = http.createServer((q, r) => {
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = "http://127.0.0.1:" + server.address().port, t0 = Date.now();
-const browser = await puppeteer.launch({ headless: "shell", args: ["--hide-scrollbars"] });
+// Software WebGL (SwiftShader), so the pages that draw with WebGL or three.js render the same on any machine, with or without a GPU.
+const browser = await puppeteer.launch({ headless: "shell", protocolTimeout: 900000, args: ["--hide-scrollbars", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
 let bad = 0;
 try {
   // For full screen use a Short puts its own label on the left, so a page may drop a note that would sit there when CLEAN is set.
@@ -52,8 +53,9 @@ try {
   page.on("request", (q) => q.url().startsWith(base) || /^(data|blob):/.test(q.url()) ? q.continue() : (bad++, console.error("BLOCKED network " + q.url()), q.abort()));
   page.on("pageerror", (e) => { bad++; console.error("PAGE ERROR " + e.message); });
   page.on("console", (m) => { if (m.type() === "error" && !/favicon/.test(m.location()?.url || "")) { bad++; console.error("CONSOLE " + m.text()); } });
-  await page.goto(base + PAGE, { waitUntil: "load" });
-  await page.waitForFunction("typeof window.seek === 'function'", { timeout: 20000 });
+  page.setDefaultTimeout(600000);
+  await page.goto(base + PAGE, { waitUntil: "load", timeout: 600000 });
+  await page.waitForFunction("typeof window.seek === 'function'", { timeout: 600000 });
 
   const meta = await page.evaluate(() => ({ d: window.DURATION, s: window.SHEET }));
   const DUR = Number(meta.d) > 0 ? Number(meta.d) : 4;

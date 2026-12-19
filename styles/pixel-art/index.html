@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pixel art</title>
+<style>
+html,body{margin:0;background:#3d8fe8;overflow:hidden}
+canvas{display:block;width:720px;height:1280px;image-rendering:pixelated}
+</style>
+</head>
+<body>
+<canvas id="c" width="180" height="320"></canvas>
+<script>
+"use strict";
+// One buffer pixel is 4 screen pixels. Every pixel is an index into one small palette.
+// Positions move in whole pixels at full rate, drawings change 12 times a second, like a console sprite.
+const W = 180, H = 320;
+const HEX = {
+  ink: "#1d1b3a",
+  s1: "#3284e3", s4: "#489bee", s2: "#62b4f7", s3: "#9adcff",
+  wh: "#ffffff", m1: "#d8eafc", m2: "#a6bee6", m3: "#6d84c4", m4: "#434d8e",
+  c0: "#fff0c9", c1: "#f3cb8d", c2: "#de934f", c3: "#b76539", c4: "#7c4233", c5: "#4a2433",
+  r1: "#fb5548", r2: "#cf2d4b", r3: "#861d4a",
+  y1: "#ffd744", o1: "#ff9a2e",
+  g1: "#a4dd4e", g2: "#43ad50", g3: "#1c755e",
+  t1: "#3fc0b2", t2: "#238b98", t3: "#1b587a",
+  p1: "#ffc3a6", p2: "#ea9088"
+};
+const NAMES = Object.keys(HEX), C = {}; NAMES.forEach((n, i) => C[n] = i);
+const RGB = NAMES.map((n) => [1, 3, 5].map((k) => parseInt(HEX[n].slice(k, k + 2), 16)));
+const { ink, s1, s4, s2, s3, wh, m1, m2, m3, m4, c0, c1, c2, c3, c4, c5, r1, r2, r3, y1, o1, g1, g2, g3, t1, t2, t3, p1, p2 } = C;
+// Each colour carries its own outline, the dark end of its own family.
+const OUT = {}; NAMES.forEach((n) => OUT[C[n]] = ({ m: ink, w: ink, c: c5, r: r3, y: c4, o: c4, g: t3, t: ink, p: c4, s: m4, i: ink })[n[0]]);
+const near = (r, g, b) => { let best = 1e9, k = 0; RGB.forEach((q, i) => { const d = (q[0] - r) ** 2 * 2 + (q[1] - g) ** 2 * 4 + (q[2] - b) ** 2 * 3; if (d < best) { best = d; k = i; } }); return k; };
+// Looking through the empty glass swaps each colour for a cooler, paler one.
+const THRU = RGB.map((q) => near(q[0] * 0.5 + 100, q[1] * 0.5 + 112, q[2] * 0.5 + 124));
+
+const NONE = 255, buf = new Uint8Array(W * H), lay = new Uint8Array(W * H), part = new Uint8Array(W * H);
+let dst = buf;
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v, lerp = (a, b, p) => a + (b - a) * p;
+const ease = (p) => { p = clamp(p); return p * p * (3 - 2 * p); }, seg = (t, a, b) => clamp((t - a) / (b - a));
+const R = Math.round, F = Math.floor, S = Math.sin, PI = Math.PI;
+function hash(a, b = 0) { let h = Math.imul(a | 0, 374761393) ^ Math.imul((b | 0) + 77, 668265263); h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; h = Math.imul(h, 2246822519); h ^= h >>> 15; return (h >>> 0) / 4294967296; }
+const put = (x, y, c) => { if (x >= 0 && x < W && y >= 0 && y < H) dst[y * W + x] = c; };
+const get = (x, y) => x >= 0 && x < W && y >= 0 && y < H ? dst[y * W + x] : NONE;
+const rect = (x, y, w, h, c) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) put(i, j, c); };
+const disk = (cx, cy, r, c) => { for (let y = F(cy - r); y <= cy + r; y++) for (let x = F(cx - r); x <= cx + r; x++) if ((x + 0.5 - cx) ** 2 + (y + 0.5 - cy) ** 2 <= r * r) put(x, y, c); };
+const oval = (cx, cy, a, b, c) => { for (let y = F(cy - b); y <= cy + b; y++) for (let x = F(cx - a); x <= cx + a; x++) if (((x + 0.5 - cx) / a) ** 2 + ((y + 0.5 - cy) / b) ** 2 <= 1) put(x, y, c); };
+// A drawing in letters, one letter per pixel.
+const stamp = (x, y, rows, key) => rows.forEach((r, j) => [...r].forEach((ch, i) => { if (ch !== "." && ch !== " ") put(x + i, y + j, key[ch]); }));
+// A sprite is drawn on its own layer, then laid down with a one pixel outline in its own dark colour.
+function sprite(draw, outline = -1) {
+  const keep = dst; lay.fill(NONE); dst = lay; draw(); dst = keep;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, c = lay[i];
+    if (c !== NONE) { dst[i] = c; continue; }
+    if (outline === NONE) continue;
+    const n = y > 0 && lay[i - W] !== NONE ? lay[i - W] : x > 0 && lay[i - 1] !== NONE ? lay[i - 1] : x < W - 1 && lay[i + 1] !== NONE ? lay[i + 1] : y < H - 1 ? lay[i + W] : NONE;
+    if (n !== NONE) dst[i] = outline >= 0 ? outline : OUT[n];
+  }
+}
+
+// ---------------------------------------------------------------- timing
+const CX = 90, COUNTER = 260, LOW = 160, HIGH = 83;
+function beats(t) {
+  const T = F(t * 12 + 1e-6) / 12, M = T + 1 / 24, b = { t, T, f: R(T * 12) };
+  // Drop in, dip under the mark, come back up to it.
+  const p = seg(t, 0, 0.21), q = seg(t, 0.21, 0.35);
+  let ox = 66 * (1 - p) * (1 - p), oy = t < 0.21 ? lerp(-104, 5, p * p * 0.6 + p * 0.4) : 5 * (1 - ease(q)) - 2 * S(q * PI);
+  oy -= (LOW - HIGH) * ease(seg(t, 0.7, 1.4));
+  if (t > 1.4) oy -= 2 * S(seg(t, 1.4, 1.62) * PI);
+  if (t > 2.05) oy += 2 * S(seg(t, 2.05, 2.4) * PI);
+  if (t > 2.5) { const w = ease(seg(t, 2.5, 3)); oy += 2 * w * S((t - 2.5) * 3.1); ox += 1.4 * w * S((t - 2.5) * 2.1); }
+  b.tx = CX + R(ox); b.ty = R(LOW + oy);
+  let a = lerp(-14, 0, ease(seg(M, 0, 0.25)));
+  a = lerp(a, 28, ease(seg(M, 0.35, 0.54)));
+  if (M > 0.54 && M < 0.8) a += 3 * S(seg(M, 0.54, 0.8) * PI);
+  if (M > 0.8 && M < 1.5) a -= 3 * S(seg(M, 0.8, 1.5) * PI);
+  a = lerp(a, -5, ease(seg(M, 2.05, 2.22))); a = lerp(a, 0, ease(seg(M, 2.27, 2.5)));
+  b.tilt = a * PI / 180;
+  // Squash on landing, a light stretch on the pull. Always about the spout tip, so the tip never moves.
+  let q1 = 0; if (M > 0.2 && M < 0.5) q1 = 0.1 * Math.cos((M - 0.2) * 21) * (1 - seg(M, 0.2, 0.5));
+  q1 -= 0.035 * S(seg(M, 0.75, 1.35) * PI);
+  b.sx = 1 + q1 * 0.5; b.sy = 1 - q1;
+  // The bail handle and the lid lag behind the body.
+  b.swing = (M < 0.6 ? -7 * S(seg(M, 0.15, 0.6) * PI * 2) : M < 1.6 ? 5 * S(seg(M, 0.75, 1.6) * PI * 2) : M > 2.05 ? -6 * S(seg(M, 2.05, 2.7) * PI * 2) : 0) * PI / 180;
+  b.lid = (M > 0.24 && M < 0.36) || (M > 1.36 && M < 1.5) || (M > 2.22 && M < 2.32) ? 2 : 0;
+  b.fill = t < 0.62 ? 0 : 0.85 * Math.pow(seg(t, 0.6, 2.1), 0.92);
+  // The glass squashes when the chai lands, then gives a small bounce as it fills.
+  let g = 0; if (M > 0.6 && M < 1) g = [-2, 1, -1, 1, 0][F((M - 0.6) * 12)] || 0;
+  else if (M >= 1 && M < 2.05) g = b.f % 4 === 0 ? -1 : 0; else if (M > 2.08 && M < 2.2) g = 1; else if (M > 2.44 && M < 2.54) g = -1;
+  b.gh = g; b.rim = 210 - g; return b;
+}
+
+// ---------------------------------------------------------------- street behind
+function cloud(x, y, list, big) {
+  sprite(() => {
+    for (const q of list) disk(x + q[0], y + q[1], q[2], wh);
+    for (let j = y; j < y + 20; j++) for (let i = 0; i < W; i++) if (get(i, j) !== NONE) put(i, j, NONE);
+    for (let j = y - 50; j < y; j++) for (let i = 0; i < W; i++) if (get(i, j) !== NONE) {
+      const e = (a, b) => i + a < W && i + a >= 0 && get(i + a, j + b) === NONE;
+      if (j >= y - 2 || e(2, 3) && j > y - (big ? 16 : 9)) put(i, j, m2); else if (j >= y - (big ? 7 : 4) || e(3, 5) || e(4, 2)) put(i, j, m1);
+    }
+  }, NONE);
+}
+function sky(b) {
+  const t = b.T;
+  for (let y = 0; y < COUNTER; y++) for (let x = 0; x < W; x++) {
+    let k = y < 76 ? 0 : y < 122 ? 1 : y < 168 ? 2 : 3;
+    // A short dither at each step, thin dots, then a checker.
+    for (const e of [76, 122, 168]) { const d = e - y; if (d > 0 && d <= 3 && (x + y) % 2 || d === 5 && x % 4 === 0) k++; }
+    put(x, y, [s1, s4, s2, s3][k]);
+  }
+  cloud(48 + F(t * 2.6), 62, [[0, -3, 6], [9, -7, 8], [19, -5, 7], [27, -2, 5]], 0);
+  cloud(112 + F(t * 2), 158, [[0, -4, 8], [12, -11, 12], [28, -16, 15], [44, -9, 12], [58, -4, 9]], 1);
+  cloud(-6 + F(t * 1.5), 206, [[0, -8, 11], [16, -11, 12], [32, -7, 10], [46, -5, 8], [60, -3, 6]], 1);
+}
+function windowAt(x, y, w, h, lit, frame) { rect(x - 1, y - 1, w + 2, h + 2, frame); rect(x, y, w, h, t2); rect(x, y, w, 1, t3); rect(x, y + 1, 1, h - 1, lit); rect(x - 2, y + h + 1, w + 4, 1, c0); }
+function town(b) {
+  // Far roofs, hazy and flat, so the stream and the glass stay clear of detail.
+  for (let x = 0; x < W; x++) { const h = [226, 221, 221, 229, 224, 224, 219, 227, 223][F((x + 4) / 21) % 9]; rect(x, h, 1, COUNTER - h, m2); put(x, h, m1); }  // Left, a pink house with a roof tank, and a yellow one next to it.
+  sprite(() => {
+    rect(0, 191, 46, 70, p1); rect(38, 191, 8, 70, p2); rect(0, 191, 48, 4, c0); rect(0, 195, 47, 1, p2);
+    rect(0, 224, 46, 2, c0); windowAt(6, 202, 8, 12, t1, c0); windowAt(25, 202, 8, 12, t1, c0);
+  }, p2);
+  sprite(() => { rect(8, 181, 14, 9, m4); rect(9, 181, 3, 9, m3); rect(8, 184, 14, 1, ink); rect(10, 179, 10, 2, m4); }, ink);
+  sprite(() => {
+    rect(48, 212, 21, 49, y1); rect(63, 212, 6, 49, o1); rect(47, 211, 23, 3, c0); windowAt(53, 221, 6, 9, t1, c0);
+    rect(47, 237, 23, 2, r1); for (let x = 47; x < 70; x += 4) rect(x, 239, 2, 2, r1); rect(52, 244, 10, 16, t3); rect(52, 244, 10, 1, ink);
+  }, c3);
+  // Right, the temple tower, lit from the left.
+  sprite(() => {
+    const cx = 134;
+    for (let y = 168; y < 226; y++) {
+      const p = (y - 168) / 58, hw = R(4 + 15 * Math.pow(p, 0.62)), k = (y - 168) % 7;
+      for (let x = -hw; x < hw; x++) { const n = x / hw; put(cx + x, y, k === 6 ? p2 : k === 0 ? wh : n < -0.4 ? wh : n < 0.3 ? c0 : n < 0.72 ? p1 : p2); }
+      if (k !== 6 && k !== 0) { put(cx - 4, y, p1); put(cx + 3, y, p1); if (hw > 12) { put(cx - R(hw * 0.64), y, p1); put(cx + R(hw * 0.62), y, p2); } }
+      if (k === 6) { put(cx - hw - 1, y, p1); put(cx + hw, y, p2); }
+    }
+    rect(cx - 6, 164, 12, 4, c0); rect(cx - 6, 164, 4, 4, wh); rect(cx + 2, 164, 4, 4, p2); rect(cx - 4, 162, 8, 2, p1);
+    rect(cx - 2, 158, 4, 4, y1); rect(cx + 1, 158, 1, 4, o1); rect(cx - 1, 155, 2, 3, y1);
+    rect(cx - 21, 226, 42, 5, c0); rect(cx - 21, 226, 42, 1, wh); rect(cx - 21, 230, 42, 1, p2);
+    rect(cx - 19, 231, 38, 30, p1); rect(cx - 19, 231, 4, 30, c0); rect(cx + 11, 231, 8, 30, p2);
+    for (const x of [-13, -1, 11]) { rect(cx + x, 238, 7, 23, m3); rect(cx + x + 1, 237, 5, 1, m3); rect(cx + x + 2, 236, 3, 1, m3); rect(cx + x, 240, 2, 21, m4); }
+  }, c3);
+  sprite(() => { const f = F(b.f / 2) % 4; rect(135, 142, 1, 14, c4); for (let i = 0; i < 12; i++) { const d = R(S(i * 0.7 - f * PI / 2) * (i / 9)), h = R(7 * (1 - i / 13)); rect(136 + i, 143 + d + R(i * 0.25), 1, h, i % 6 > 3 ? r2 : r1); } }, r3);
+  // Far right, a low teal shop.
+  sprite(() => { rect(154, 214, 26, 47, t1); rect(152, 213, 28, 3, c0); rect(154, 217, 26, 1, t2); }, t2);
+}
+function palm(b) {
+  const sway = S(b.T * 1.9) * 1.6, top = [164 + sway * 0.6, 152];
+  sprite(() => { for (let y = 152; y < 262; y++) { const p = (y - 152) / 108, x = R(lerp(top[0], 157, p) + 5 * S(p * PI)); rect(x - 2, y, 4, 1, y % 5 === 0 ? c5 : c4); if (y % 5) put(x - 2, y, c3); put(x + 1, y, c5); } });
+  const fronds = [[-2.8, 27, 13], [-2.35, 26, 8], [-0.5, 24, 9], [0.0, 24, 14], [-1.85, 20, 7], [-1.2, 20, 7], [2.75, 19, 16], [0.45, 18, 16]];
+  fronds.forEach((q, k) => sprite(() => {
+    const n = 22, sw = sway * (k % 2 ? 1 : 0.6);
+    for (let i = 0; i <= n; i++) {
+      const u = i / n, x = top[0] + Math.cos(q[0]) * q[1] * u + sw * u, y = top[1] + S(q[0]) * q[1] * u + q[2] * u * u * 1.2, l = R(7 * S(PI * Math.min(1, u * 0.86 + 0.13)));
+      for (let j = 0; j < l; j++) if (j < 3 || i % 3) put(R(x) + (Math.cos(q[0]) < 0 ? -1 : 1) * (j >> 2), R(y) + j, j < 1 ? g1 : j < 3 ? g2 : g3);
+    }
+  }, k < 4 ? t3 : g3));
+  sprite(() => { disk(top[0] - 3, 158, 3, c3); disk(top[0] + 3, 159, 3, c3); put(R(top[0]) - 4, 156, c2); put(R(top[0]) + 2, 157, c2); });
+}
+
+// ---------------------------------------------------------------- the stall
+function stall(b) {
+  for (const x of [0, 176]) { rect(x, 20, 4, 241, c3); rect(x, 20, 1, 241, x ? c2 : c3); rect(x + (x ? 1 : 2), 20, 1, 241, x ? c3 : c2); rect(x ? 175 : 4, 20, 1, 241, c5); for (let y = 52; y < 258; y += 46) rect(x, y, 4, 2, c4); rect(x, 33, 4, 5, c4); }
+  // Awning, striped, with a hanging scalloped edge that ripples.
+  const edge = (x) => { const k = F(x / 22.5), u = (x + 0.5 - k * 22.5) / 11.25 - 1; return 26 + R(6.4 * Math.sqrt(Math.max(0, 1 - u * u))) + R(S(b.T * 2.6 + k * 1.1) * 0.8); };
+  sprite(() => {
+    for (let x = 0; x < W; x++) {
+      const k = F(x / 22.5), red = k % 2 === 0, u = x - k * 22.5, e = edge(x), l = red ? r1 : c0, d = red ? r2 : c1, dd = red ? r3 : c2;
+      for (let y = 0; y < e; y++) {
+        let c = y < 3 ? d : u > 18.5 ? d : l;
+        if (y === 19) c = dd; if (y === 20) c = d; if (y > 20 && y >= e - 2) c = d;
+        put(x, y, c);
+      }
+      if (red && u > 3 && u < 6) rect(x, 5, 1, 11, p2);
+      if (!red && u > 3 && u < 6) rect(x, 5, 1, 11, wh);
+    }
+  }, ink);
+}
+function bulb(b) {
+  const a = 0.085 * S(b.t * 2.5 + 0.4), n = 40;
+  for (let i = 0; i < n; i++) put(R(32 + S(a) * i), 33 + i, ink);
+  const x = R(32 + S(a) * 46), y = 73;
+  sprite(() => { rect(x - 2, y - 2, 5, 6, m4); rect(x - 2, y - 2, 2, 6, m3); rect(x - 2, y + 1, 5, 1, ink); }, ink);
+  sprite(() => { disk(x + 0.5, y + 10.5, 5.6, y1); rect(x - 2, y + 4, 5, 3, y1); disk(x - 0.5, y + 9.5, 3.4, c0); rect(x - 2, y + 8, 2, 3, wh); put(x + 4, y + 13, o1); put(x + 3, y + 14, o1); put(x + 2, y + 15, o1); put(x + 1, y + 15, o1); }, c4);
+  const g = b.f % 8 < 4 ? 0 : 1;
+  for (const d of [[-1, 0], [1, 0]]) rect(d[0] < 0 ? x - 10 - g : x + 9 + g, y + 10, 2, 1, y1);
+  for (const d of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) { put(x + d[0] * (7 + g), y + 10 + d[1] * (7 + g), y1); put(x + d[0] * (8 + g), y + 10 + d[1] * (8 + g), y1); }
+  rect(x, y + 18 + g, 1, 2, y1);
+}
+const FONT = { C: [".#####.", "#######", "###.###", "###....", "###....", "###....", "###....", "###....", "###.###", "#######", ".#####."], H: ["###.###", "###.###", "###.###", "###.###", "#######", "#######", "###.###", "###.###", "###.###", "###.###", "###.###"], A: ["..###..", ".#####.", "#######", "###.###", "###.###", "###.###", "#######", "#######", "###.###", "###.###", "###.###"], I: ["#####", "#####", ".###.", ".###.", ".###.", ".###.", ".###.", ".###.", ".###.", "#####", "#####"] };
+function counter(b) {
+  // Top board, honey wood in the sun.
+  rect(0, COUNTER, W, 8, c1); rect(0, COUNTER, W, 1, c0);
+  for (let x = 0; x < W; x++) { if (hash(x >> 3, 5) > 0.6) put(x, 263, c2); if (hash(x >> 4, 6) > 0.55) put(x, 265, c2); }
+  rect(0, 268, W, 4, c2); rect(0, 268, W, 1, c0); rect(0, 271, W, 1, c3); rect(0, 272, W, 1, c5);
+  // Painted planks below.
+  for (let y = 273; y < H; y++) for (let x = 0; x < W; x++) {
+    const r = F((y - 273) / 16), k = (y - 273) % 16, j = (x + r * 67) % 118;
+    let c = k === 0 ? t1 : k === 15 ? t3 : t2;
+    if (k > 2 && k < 14 && hash((x + r * 31) >> 3, y) > 0.9) c = k % 2 ? t3 : t1;
+    if (j === 0 && k) c = t3; if ((j === 4 || j === 114) && (k === 4 || k === 11)) c = ink;
+    if (y < 277) c = t3; put(x, y, c);
+  }
+  // Marigolds strung along the front, either side of the sign.
+  const string = (x0, x1, dip, sh) => { const n = F(Math.abs(x1 - x0) / 5); for (let i = 0; i <= n; i++) { const u = i / n, x = lerp(x0, x1, u), y = 275 + dip * 4 * u * (1 - u) + (S(b.T * 2.2 + i * 0.5 + sh) > 0.75 ? 1 : 0), o = i % 2; sprite(() => { disk(R(x) + 0.5, R(y) + 0.5, 3.1, o ? o1 : y1); put(R(x) - 1, R(y) - 1, o ? y1 : c0); put(R(x), R(y) + 1, o ? r1 : o1); put(R(x) + 1, R(y), o ? r1 : o1); }, c4); } };
+  string(2, 50, 15, 0); string(129, 177, 15, 2);
+  // The sign.
+  rect(66, 272, 1, 8, ink); rect(113, 272, 1, 8, ink);
+  sprite(() => { rect(57, 280, 66, 27, r2); rect(57, 280, 66, 1, r1); rect(57, 280, 1, 27, r1); rect(60, 283, 60, 21, c0); rect(60, 302, 60, 2, c1); rect(118, 283, 2, 21, c1); for (const x of [58, 121]) for (const y of [281, 305]) put(x, y, y1); }, r3);
+  for (let i = 58; i < 124; i++) if (dst[309 * W + i] !== undefined) put(i, 308, t3);
+  let x = 70; for (const ch of "CHAI") { const g = FONT[ch]; for (const s of [1, 0]) g.forEach((r, j) => [...r].forEach((q, i) => { if (q === "#") put(x + i + s, 288 + j + s, s ? c2 : j > 7 ? r3 : r2); })); x += g[0].length + 4; }
+}
+// Shadows fall right and a little forward on the board.
+const shadow = (x, w, y) => { for (let j = 0; j < 4; j++) for (let i = x + j * 2; i < x + w + j * 3; i++) if (get(i, y + j) === c1 || get(i, y + j) === c0 || get(i, y + j) === c2) put(i, y + j, j === 3 && i % 2 ? c2 : c3); };
+function props() {
+  shadow(14, 40, 261); shadow(138, 36, 261);
+  // Biscuit jar.
+  sprite(() => {
+    rect(13, 212, 34, 50, m2); rect(15, 210, 30, 2, m2); rect(17, 208, 26, 2, m1);
+    for (let r = 0; r < 7; r++) for (let k = -1; k < 4; k++) {
+      const x = 13 + k * 12 + (r % 2 ? 6 : 0), y = 256 - r * 6;
+      for (let j = -3; j <= 3; j++) for (let i = -6; i <= 6; i++) { const d = (i / 6.3) ** 2 + (j / 3.5) ** 2; if (d > 1 || x + i < 15 || x + i > 44) continue; put(x + i, y + j, d > 0.7 ? (j > 0 || i > 3 ? c4 : c3) : j > 0 ? c2 : i < 0 && j < 0 ? c0 : c1); }
+      for (const q of [[-2, 0], [2, -1], [1, 1]]) if (x + q[0] > 17 && x + q[0] < 44) put(x + q[0], y + q[1], c3);
+    }
+    rect(13, 259, 34, 3, m2); rect(15, 260, 30, 1, m1);
+    rect(16, 214, 2, 34, wh); rect(16, 251, 2, 4, wh); rect(44, 216, 1, 40, m1); rect(13, 212, 1, 48, m1); rect(46, 212, 1, 50, m3);
+  }, m4);
+  sprite(() => { rect(14, 200, 32, 7, r1); rect(38, 200, 8, 7, r2); rect(14, 205, 32, 2, r2); rect(17, 201, 2, 4, p1); for (let x = 22; x < 46; x += 4) rect(x, 201, 1, 5, r2); rect(16, 198, 28, 2, r1); rect(17, 198, 12, 1, p1); rect(26, 194, 8, 4, r1); rect(26, 194, 3, 2, p1); rect(32, 194, 2, 4, r2); });
+  // Clay cups, stacked.
+  const cup = (x, y) => sprite(() => { for (let j = 0; j < 15; j++) { const hw = R(5.4 + j * 0.2) ; for (let i = -hw; i < hw; i++) { const n = i / hw; put(x + i, y + 14 - j, j > 11 ? (j === 14 ? c1 : n < -0.2 ? p1 : c2) : j === 11 ? c4 : n < -0.55 ? p1 : n < 0.3 ? c2 : n < 0.75 ? c3 : c4); } } rect(x - 5, y, 10, 2, c4); rect(x - 7, y, 14, 1, p1); });
+  cup(146, 247); cup(163, 247); cup(155, 231);
+}
+
+// ---------------------------------------------------------------- the glass
+const FLOOR = 256;
+const gHW = (y, b) => 14.5 + 4.5 * (FLOOR + 5 - y) / (FLOOR + 5 - b.rim) - b.gh * 0.5;
+const surface = (b) => R(FLOOR - b.fill * (FLOOR - b.rim));
+const ribs = [-0.93, -0.7, -0.36, 0.02, 0.4, 0.72, 0.94];
+function ring(y, a, h, c, side) { for (let x = -F(a); x < F(a); x++) { const u = (x + 0.5) / a, d = h * Math.sqrt(Math.max(0, 1 - u * u)); put(CX + x, R(y + side * d), c); } }
+function glassBack(b) {
+  const keep = b.fill, sy = surface(b);
+  for (let y = b.rim - 1; y < 262; y++) { const hw = R(gHW(y, b)); for (let x = -hw; x < hw; x++) { const q = get(CX + x, y); if (q !== NONE) put(CX + x, y, THRU[q]); } }
+  ring(b.rim, gHW(b.rim, b), 2.4, m3, -1);
+  if (keep > 0) {
+    for (let y = sy; y <= FLOOR; y++) {
+      const hw = R(gHW(y, b)) - 2;
+      for (let x = -hw; x < hw; x++) {
+        const n = (x + 0.5) / hw, depth = y - sy; // Milky near the froth, deeper toward the base and the far side.
+        let v = n * 1.05 + depth / 95 + (depth < 7 ? -0.5 : 0); if (y > FLOOR - 2) v += 0.5;
+        const c = v < -0.42 ? c1 : v < 0.78 ? c2 : c3;
+        put(CX + x, y, c);
+      }
+    }
+    // Milky clouds turning over in the chai, 12 drawings a second, quieter once the pour stops.
+    if (b.t < 2.2) for (let k = 0; k < 11; k++) { const u = (b.T * 1.7 + hash(k, 1)) % 1, y = sy + 4 + F(u * 24), x = R((hash(k, 2) - 0.5) * (6 + u * 18)); if (y < FLOOR - 2) rect(CX + x, y, u < 0.5 ? 2 : 1, u < 0.25 ? 2 : 1, c1); }
+  }
+}
+function froth(b) {
+  if (b.fill <= 0) return; const sy = surface(b), hw = R(gHW(sy, b)) - 2, live = b.t > 0.6 && b.t < 2.25, f = live ? b.f : 27;
+  for (let y = -3; y <= 2; y++) for (let x = -hw; x < hw; x++) { const u = (x + 0.5) / hw, v = (y + 0.5) / 3; if (u * u + v * v <= 1.02) put(CX + x, sy + y, y < -1 ? c1 : c0); }
+  for (let x = -hw; x < hw; x++) { const d = 2.2 * Math.sqrt(Math.max(0, 1 - ((x + 0.5) / hw) ** 2)); const y = sy + R(d); put(CX + x, y + 1, hash((x + 40) >> 1, 8) > 0.45 ? c1 : c2); if (hash((x + 40) >> 1, 9 + F(f / 3)) > 0.55) put(CX + x, y, c1); }
+  for (let k = 0; k < 6; k++) { const x = R((hash(k, 40 + F(f / 2)) - 0.5) * 2 * (hw - 6)), y = k % 3 - 1; put(CX + x, sy + y, c2); put(CX + x + 1, sy + y, wh); put(CX + x, sy + y - 1, wh); }
+  // Rings from the last drop.
+  const r = b.t - 2.45; if (r > 0 && r < 0.38) { const a = 3 + r * 26; for (let i = 0; i < 60; i++) { const g = i / 60 * PI * 2, x = R(Math.cos(g) * a), y = R(S(g) * a * 0.17); if (Math.abs(x) < hw - 1) put(CX + x, sy + y, c2); } }
+}
+function glassFront(b) {
+  const top = b.rim, sy = surface(b), wet = (y) => b.fill > 0 && y > sy + 2;
+  for (let y = top; y < 262; y++) {
+    const e = gHW(y, b), hw = R(e);
+    put(CX - hw - 1, y, m4); put(CX + hw, y, m4); put(CX - hw, y, wh); put(CX + hw - 1, y, y < top + 10 ? wh : m1);
+    if (y > top + 13 && y < FLOOR - 1) ribs.forEach((r, i) => { const x = R(CX + r * (hw - 1.5)); if (i === 0 || i === 6) return; const k = y - top - 14; if (wet(y)) { if (i < 3 ? k < 18 || k > 20 && k < 24 : k < 9 - i) put(x, y, i === 2 ? c1 : c0); if (i > 2 && k > 10 - i) put(x, y, i === 3 ? c1 : c3); } else { put(x, y, wh); if (k < 9 || k > 20) put(x + 1, y, m2); } });
+    if (y > FLOOR) for (let x = -hw + 1; x < hw - 1; x++) put(CX + x, y, y === FLOOR + 1 ? wh : (x + 30) % 5 === 0 ? m2 : y > 259 ? m2 : m1);
+  }
+  // The smooth band under the rim ends in a ledge where the ribs begin.
+  const ly = top + 13, lw = R(gHW(ly, b)); for (let x = -lw + 1; x < lw - 1; x++) put(CX + x, ly, wet(ly) ? ((x + 40) % 6 < 3 ? c0 : c1) : (x + 40) % 6 < 3 ? wh : m1);
+  const bw = R(gHW(261, b)); rect(CX - bw, 262, bw * 2, 1, m4);
+  // Hand placed highlights.
+  const hx = CX - R(gHW(top + 20, b)) + 4; rect(hx, top + 16, 2, 14, wh); rect(hx, top + 33, 2, 3, wh); rect(hx - 1, top + 4, 2, 6, wh);
+  const gx = CX + R(gHW(top + 20, b)) - 5; rect(gx, top + 17, 1, 9, m1);
+  ring(top, gHW(top, b), 2.4, wh, 1); ring(top + 1, gHW(top, b), 2.4, wet(top + 4) ? c2 : m2, 1);
+  const a = R(gHW(top, b)); put(CX - a - 1, top, m4); put(CX + a, top, m4); put(CX - a, top - 1, wh); put(CX + a - 1, top - 1, wh);
+}
+
+// ---------------------------------------------------------------- the kettle, in its own space, turned by inverse mapping
+const TIP = [-49, -12];
+const PROFILE = [[-20, 18], [-17, 21.5], [-13, 25.8], [-8, 29.6], [-3, 32], [2, 33], [7, 32.8], [12, 31], [16, 28.4], [19, 25.8], [22, 24.5], [24, 24.5]];
+function bodyHW(y) { for (let i = 1; i < PROFILE.length; i++) if (y <= PROFILE[i][0]) { const a = PROFILE[i - 1], b = PROFILE[i]; return lerp(a[1], b[1], (y - a[0]) / (b[0] - a[0])); } return PROFILE[PROFILE.length - 1][1]; }
+function curve(pts, n) {
+  const o = []; for (let i = 0; i < pts.length - 1; i++) { const p = [pts[Math.max(0, i - 1)], pts[i], pts[i + 1], pts[Math.min(pts.length - 1, i + 2)]]; for (let k = 0; k < n; k++) { const u = k / n; o.push([0, 1, 2].map((d) => 0.5 * (2 * p[1][d] + (p[2][d] - p[0][d]) * u + (2 * p[0][d] - 5 * p[1][d] + 4 * p[2][d] - p[3][d]) * u * u + (3 * p[1][d] - p[0][d] - 3 * p[2][d] + p[3][d]) * u * u * u))); } }
+  o.push(pts[pts.length - 1]); return o;
+}
+const SPOUT = curve([[-23, 12, 9], [-31, 8.5, 7], [-37, 1.5, 5], [-40.5, -6, 4], [-44, -10.5, 3.4], [-49, -12, 3]], 40);
+const BAIL = []; for (let i = 0; i <= 300; i++) { const a = PI * i / 300, c = Math.cos(a), s = S(a), g = Math.abs(i - 150) < 75; BAIL.push([-21 * Math.sign(c) * Math.pow(Math.abs(c), 0.8), -15 - 28 * Math.pow(s, 0.8), g ? 2.9 : 1.35, g ? 1 : 0]); }
+function tube(pts, x, y) { let d = 1e9, h = pts[0]; for (const p of pts) { const q = Math.hypot(x - p[0], y - p[1]) / p[2]; if (q < d) { d = q; h = p; } } return { d, x: (x - h[0]) / h[2], y: (y - h[1]) / h[2], g: h[3] }; }
+const METAL = [m4, m3, m2, m1, wh];
+// Polished aluminium as a pixel artist bands it, pale sky above, a dark street line across the belly, warm board light below.
+function metal(nx, ny, nz) {
+  const l = -nx * 0.6 - ny * 0.62 + nz * 0.5;
+  if (l > 0.94) return wh; if (l > 0.7) return m1; if (l > 0.36) return m2;
+  if (ny > 0.5 && nx > -0.6 && nx < 0.6 - ny * 0.2) return l > -0.1 ? m1 : m2;
+  if (l > -0.16) return m3; return nx > 0.86 + Math.abs(ny - 0.05) * 0.3 ? m2 : m4;
+}
+function toScreen(b, x, y) { const ca = Math.cos(b.tilt), sa = S(b.tilt), X = x - TIP[0], Y = y - TIP[1]; return [b.tx + (X * ca + Y * sa) * b.sx, b.ty + (-X * sa + Y * ca) * b.sy]; }
+function kettle(b) {
+  const ca = Math.cos(b.tilt), sa = S(b.tilt), cs = Math.cos(b.swing), ss = S(b.swing);
+  part.fill(0);
+  sprite(() => {
+    for (let y = Math.max(0, b.ty - 75); y < Math.min(H, b.ty + 48); y++) for (let x = Math.max(0, b.tx - 8); x < W; x++) {
+      const X = (x + 0.5 - b.tx) / b.sx, Y = (y + 0.5 - b.ty) / b.sy, lx = X * ca - Y * sa + TIP[0], ly = X * sa + Y * ca + TIP[1];
+      const turn = (nx, ny) => [nx * ca + ny * sa, -nx * sa + ny * ca];
+      let id = 0, c = NONE;
+      // Handle.
+      const hx = lx * cs - (ly + 15) * ss, hy = lx * ss + (ly + 15) * cs - 15, h = hy < -11 ? tube(BAIL, hx, hy) : { d: 9 };
+      const ear = Math.min(Math.hypot(lx - 21, ly + 14), Math.hypot(lx + 21, ly + 14));
+      if (h.d <= 1) { const s = turn(h.x, h.y); id = h.g ? 5 : 4; c = h.g ? (s[1] < -0.42 && s[0] < 0.55 ? m3 : s[1] < -0.05 ? m4 : ink) : s[0] < 0.25 ? m1 : m3; }
+      else if (ear < 2.7) { id = 4; c = ear < 1 ? ink : lx + ly < (lx > 0 ? 6 : -36) ? m1 : m3; }
+      // Spout, cut square at the mouth.
+      if (!id && lx < -14 && lx >= TIP[0] - 0.2) { const q = tube(SPOUT, lx, ly); if (q.d <= 1) { const s = turn(q.x, q.y); id = 3; c = metal(s[0], s[1], Math.sqrt(Math.max(0, 1 - q.d * q.d))); if (lx < TIP[0] + 2) c = q.y < 0 ? wh : m2; } }
+      // Lid and knob, which hop together.
+      const ky = ly + b.lid, kd = Math.hypot(lx, ky + 30.5);
+      if (!id && kd < 3.6) { id = 6; const s = turn(lx, ky + 30.5); c = s[0] + s[1] < -2.2 ? m2 : s[0] + s[1] < 0 ? m4 : ink; }
+      if (!id && ky < -19.5 && ky > -28) { const u = (-19.5 - ky) / 8, w = ky > -21.2 ? 20 : 18.5 * Math.sqrt(1 - u * u); if (Math.abs(lx) < w) { id = 2; const n = lx / w, s = turn(n * 0.75, -0.75); c = ky > -21.2 ? (n < 0.3 ? wh : m2) : metal(s[0], s[1], 0.6 * Math.sqrt(1 - n * n)); } }
+      // Body, a surface of revolution.
+      if (!id && ly >= -20 && ly <= 24) {
+        const w = bodyHW(ly), n = lx / w;
+        if (Math.abs(n) <= 1) {
+          id = 1; const sl = (bodyHW(Math.min(24, ly + 2.5)) - bodyHW(Math.max(-20, ly - 2.5))) / 5, k = 1 / Math.hypot(1, sl), s = turn(n * k, -sl * k), z = Math.sqrt(1 - n * n) * k;
+          c = metal(s[0], s[1], z);
+          const bow = 2.4 * Math.sqrt(1 - n * n);
+          // Two rolled seams and the foot ring.
+          const a1 = ly - (-13.5 + bow), a2 = ly - (14.5 + bow * 0.9);
+          if (a1 > 0 && a1 <= 1.1) c = c === wh ? m2 : c === m1 ? m2 : c === m2 ? m3 : m4; else if (a1 > 1.1 && a1 <= 2.1) c = c === m2 ? m1 : c === m3 ? m2 : c;
+          if (a2 > 0 && a2 <= 1.1) c = m4;
+          if (ly > 21.4) c = n < -0.35 ? m2 : n < 0.5 ? m3 : m4; else if (ly > 20.2) c = m4;
+        }
+      }
+      if (id) { put(x, y, c); part[y * W + x] = id; }
+    }
+    // Inner lines where one part crosses another.
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x, p = part[i]; if (!p) continue; const nb = [part[i - 1], part[i + 1], part[i - W], part[i + W]], has = (k) => nb.includes(k);
+      if (p === 1 && (has(3) || has(2))) lay[i] = m4; if ((p === 1 || p === 2) && (has(4) || has(5))) lay[i] = m4; if (p === 2 && has(6)) lay[i] = ink;
+    }
+  }, ink);
+  // A four point sparkle that opens and shuts.
+  const tw = (t0, lx, ly, big) => { const k = b.f - R(t0 * 12); if (k < 0 || k > 5) return; const r = [1, 3, big ? 6 : 4, big ? 5 : 3, 2, 1][k], s = toScreen(b, lx, ly), x = R(s[0]), y = R(s[1]); for (let i = -r; i <= r; i++) { put(x + i, y, wh); put(x, y + i, wh); } if (r > 2) { rect(x - 1, y - 1, 3, 3, wh); if (r > 4) for (const d of [[-2, -2], [2, -2], [-2, 2], [2, 2]]) put(x + d[0], y + d[1], m1); } };
+  tw(0.33, -25, -12, 1); tw(1.42, -27, -8, 1); tw(1.75, 14, -24, 0); tw(2.75, -26, -11, 1); tw(3.25, 15, -23, 0); tw(3.58, -26, -11, 1);
+}
+
+// ---------------------------------------------------------------- chai in the air
+const fall = (t, t0, t1, a, z) => lerp(a, z, Math.pow(seg(t, t0, t1), 1.7));
+function stream(b) {
+  const sy = surface(b), t = b.t; if (t < 0.5 || t > 2.27) return;
+  const end = t < 0.62 ? R(fall(t, 0.5, 0.62, b.ty + 2, FLOOR)) : b.fill > 0 ? sy : FLOOR, start = t < 2.07 ? b.ty : R(fall(t, 2.07, 2.25, b.ty, sy + 2));
+  const L = Math.max(1, end - b.ty);
+  for (let y = start - (t < 2.07 ? 1 : 0); y < end; y++) {
+    // The two edges wander on their own, so the stream swells and narrows like liquid and never steps like a stick.
+    const u = (y - b.ty) / L, hold = S(clamp(u) * PI) * clamp(L / 70), q = y * 0.11 - b.T * 22;
+    const sway = (v) => S(v * 0.05 - b.T * 9) * 0.8 * hold, round = start !== b.ty && y < start + 3 || t < 0.62 && y > end - 3 ? 0.9 : 0;
+    const half = 2.1 - 0.5 * u - round, l = R(CX - half + sway(y) - 0.2 * S(q) * hold), r = Math.max(l + 2, R(CX + half + sway(y + 11) + 0.2 * S(q * 1.3 + 1.9) * hold));
+    put(l - 1, y, c3); put(r, y, c3);
+    const z = y - F(t * 190), band = ((z % 34) + 34) % 34, b2 = ((z % 21) + 21) % 21;
+    for (let x = l; x < r; x++) put(x, y, x === l ? (band < 19 ? c0 : c1) : x === l + 1 && (band > 2 && band < 16 || b2 < 5) ? c1 : c2);
+  }
+  if (start !== b.ty) rect(CX - 1, start - 1, 2, 1, c4);
+}
+function drops(b) {
+  const t = b.t, sy = surface(b), drop = (x, y, s) => sprite(() => { if (s) { rect(x - 1, y, 3, 3, c2); put(x, y - 1, c2); put(x, y - 2, c2); put(x - 1, y, c0); put(x + 1, y + 2, c3); } else { rect(x, y, 2, 2, c2); put(x, y, c0); } }, c4);
+  const hop = (t0, vx, vy, s) => { const u = t - t0; if (u < 0) return; const x = CX + vx * u, y = (t0 < 0.7 ? FLOOR - 3 : sy - 3) - vy * u + 260 * u * u; if (u > 0.04 && y > (t0 < 0.7 ? FLOOR - 2 : sy - 1)) return; if (Math.abs(x - CX) < 12 && u < 0.6) drop(R(x), R(y), s); };
+  // First contact, a small crown that opens toward the walls, with beads thrown off it.
+  const c = seg(b.T, 0.58, 0.84); if (t >= 0.62 && c > 0 && c < 1) for (let x = -11; x <= 11; x++) { const h = R(13 * S(c * PI) * Math.exp(-(((Math.abs(x) - 3 - 7 * c) / 2.1) ** 2))); for (let j = 0; j < h; j++) put(CX + x + (x < 0 ? 0 : -1), FLOOR - 2 - j, j > h - 3 ? c0 : j > h - 6 ? c1 : c2); }
+  hop(0.62, -62, 112, 0); hop(0.62, 58, 120, 0); hop(0.63, -42, 138, 0); hop(0.63, 40, 144, 0);
+  for (let k = 0; k < 11; k++) hop(0.84 + k * 0.12, (k % 2 ? 1 : -1) * (18 + hash(k, 5) * 16), 42 + hash(k, 6) * 26, 0);
+  hop(2.45, -30, 62, 0); hop(2.45, 30, 66, 0); hop(2.46, 4, 82, 0);
+  // The last drop swells at the lip, then lets go.
+  if (t >= 2.14 && t < 2.45) { const y = t < 2.25 ? b.ty + 2 + R(2 * seg(t, 2.14, 2.25)) : R(fall(t, 2.25, 2.45, b.ty + 4, sy - 2)); drop(CX, y, t > 2.19); }
+}
+function steam(b) {
+  if (b.T < 2.3) return;
+  // Puffs with a round head and a trailing tail, in two lanes so they never run together.
+  const puffs = []; for (let k = 0; k < 8; k++) {
+    const u = (b.T - 2.28 - k * 0.3) / 1.55; if (u <= 0 || u >= 1) continue;
+    const head = 211 - 84 * Math.pow(u, 0.9), len = 6 + 24 * ease(u * 1.6), fat = 4.7 * ease(u * 3.2) * (1 - ease((u - 0.62) / 0.38)), side = k % 2 ? -1 : 1, lane = side < 0 ? 93 : 106;
+    for (let i = 0; i <= 40; i++) { const v = i / 40, y = head + len * v, r = fat * Math.pow(1 - v, 0.62) * (0.9 + 0.16 * S(v * 12)); if (y < 216 && r > 0.6) puffs.push([CX + 6 + (lane - CX - 6) * ease((212 - y) / 42) + S(v * 5.2 + b.T * 1.5 + k) * (1 + 2.2 * u), y, r]); if (i === 0 && fat > 2) puffs.push([puffs[puffs.length - 1][0] + side * fat * 0.95, y + fat * 0.75, fat * 0.5]); }
+  }
+  sprite(() => { for (const q of puffs) disk(q[0], q[1], q[2], m1); for (const q of puffs) if (q[2] > 1.2) disk(q[0] - 0.5, q[1] - 0.6, q[2] - 0.6, wh); }, m2);
+}
+
+// ---------------------------------------------------------------- draw
+const cv = document.getElementById("c"), cx = cv.getContext("2d"), im = cx.createImageData(W, H);
+window.seek = (t) => {
+  const b = beats(t); dst = buf;
+  sky(b); town(b); palm(b); stall(b); bulb(b); counter(b); props(); shadow(CX - 15, 34, 261);
+  glassBack(b); froth(b); drops(b); kettle(b); stream(b); if (t > 2.12 && t < 2.45) drops(b); glassFront(b); steam(b);
+  for (let i = 0; i < W * H; i++) { const c = RGB[buf[i]] || RGB[0]; im.data[i * 4] = c[0]; im.data[i * 4 + 1] = c[1]; im.data[i * 4 + 2] = c[2]; im.data[i * 4 + 3] = 255; }
+  cx.putImageData(im, 0, 0);
+};
+window.seek(0);
+if (location.hash === "#play") { let t0; const loop = (n) => { t0 = t0 ?? n; window.seek(((n - t0) / 1000) % 4); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+</script>
+</body>
+</html>

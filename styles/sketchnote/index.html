@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sketchnote, cutting chai</title>
+<style>html,body{margin:0;overflow:hidden;background:#fefefb}canvas{display:block;width:720px;height:1280px}</style></head>
+<body><canvas id="c"></canvas><script>
+"use strict";
+// A notebook page drawn live. Every picture is a function of t alone.
+const cv = document.getElementById("c"), DPR = Math.max(1.5, window.devicePixelRatio || 1);
+cv.width = 720 * DPR; cv.height = 1280 * DPR;
+const c = cv.getContext("2d");
+const PAPER = "#fefefb", INK = "#1d1f24", SOFT = "#6d7480", BLUE = "#bfe0f4", BLUE2 = "#a5d0ec", ORANGE = "#fbc48a", DEEP = "#f58a32", CHAI = "#dd9a5c", CREAM = "#fff1da";
+
+// ---------- maths ----------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x)), lerp = (a, b, u) => a + (b - a) * u;
+const ramp = (t, a, b) => clamp((t - a) / (b - a));
+const out = (u) => 1 - Math.pow(1 - u, 3), smooth = (u) => u * u * u * (u * (6 * u - 15) + 10), soft = (u) => u * u * (3 - 2 * u);
+const back = (u, s = 1.2) => 1 + (s + 1) * Math.pow(u - 1, 3) + s * Math.pow(u - 1, 2);
+const hash = (n) => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise = (x, seed) => { const i = Math.floor(x), f = x - i; return lerp(hash(i + seed * 57.3), hash(i + 1 + seed * 57.3), f * f * (3 - 2 * f)) * 2 - 1; };
+
+// ---------- paths, sampled once ----------
+const SVG = "http://www.w3.org/2000/svg", cache = new Map();
+const P = (d, step = 3) => {
+  const k = d + step; if (cache.has(k)) return cache.get(k);
+  const subs = d.trim().split(/(?=M)/).map((s) => { const e = document.createElementNS(SVG, "path"); e.setAttribute("d", s); const L = e.getTotalLength(), n = Math.max(2, Math.ceil(L / step)), a = []; for (let i = 0; i <= n; i++) { const p = e.getPointAtLength(L * i / n); a.push([p.x, p.y]); } return a; });
+  cache.set(k, subs); return subs;
+};
+const one = (d) => P(d)[0];
+const move = (pts, x, y, s = 1, r = 0) => { const C = Math.cos(r) * s, S = Math.sin(r) * s; return pts.map(([a, b]) => [x + a * C - b * S, y + a * S + b * C]); };
+const oval = (x, y, rx, ry, a0 = 0, a1 = Math.PI * 2) => { const n = Math.max(10, Math.ceil(Math.abs(a1 - a0) * Math.max(rx, ry) / 3)), a = []; for (let i = 0; i <= n; i++) { const q = lerp(a0, a1, i / n); a.push([x + Math.cos(q) * rx, y + Math.sin(q) * ry]); } return a; };
+
+// ---------- the two pens ----------
+let boil = 0;
+// Fineliner. A steady hand, slight swell in the line, tapered ends.
+function pen(pts, w = 3, o = {}) {
+  const u = o.p === undefined ? 1 : o.p; if (u <= 0 || pts.length < 2) return;
+  const seed = (o.s || 1) + (o.boil ? boil * 13 : 0), amp = o.j === undefined ? 0.9 : o.j, N = pts.length - 1, end = N * u, K = Math.ceil(end);
+  c.strokeStyle = o.c || INK; c.lineCap = "round"; c.lineJoin = "round";
+  const at = (i) => { const k = Math.min(i, end), f = Math.floor(k), g = Math.min(N, f + 1), q = k - f, z = k * 0.085; return [lerp(pts[f][0], pts[g][0], q) + noise(z, seed) * amp, lerp(pts[f][1], pts[g][1], q) + noise(z, seed + 9) * amp]; };
+  // a thin core holds the corners, then one filled ribbon gives the swelling edge
+  const L = [], R = [], M = []; for (let i = 0; i <= K; i++) M.push(at(i));
+  const wd = (i) => w / 2 * (o.flat ? 1 : 0.6 + 0.4 * Math.min(1, i / 4, (N - i) / 4)) * (1 + 0.15 * noise(i * 0.11, seed + 4));
+  M.forEach((m, i) => { const a = M[Math.max(0, i - 1)], b = M[Math.min(K, i + 1)], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, h = wd(i), x = -(b[1] - a[1]) / l * h, y = (b[0] - a[0]) / l * h; L.push([m[0] + x, m[1] + y]); R.push([m[0] - x, m[1] - y]); });
+  c.lineWidth = w * (o.flat ? 0.86 : 0.58); trace(M); c.stroke(); fill([...L, ...R.reverse()], o.c || INK);
+  if (o.flat) for (const i of [0, K]) { c.beginPath(); c.arc(M[i][0], M[i][1], wd(i), 0, 7); c.fill(); }
+}
+const trace = (pts) => { c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); };
+const fill = (pts, col) => { trace(pts); c.closePath(); c.fillStyle = col; c.fill(); };
+// Highlighter, one pass of a chisel tip. Passes darken where they cross.
+function mark(pts, w, col, p = 1, al = 1) {
+  if (p <= 0) return; const n = Math.max(2, Math.ceil(pts.length * p));
+  c.save(); c.globalCompositeOperation = "multiply"; c.globalAlpha *= al; c.strokeStyle = col; c.lineWidth = w; c.lineCap = "butt"; c.lineJoin = "round"; trace(pts.slice(0, n)); c.stroke(); c.restore();
+}
+// A shape coloured in with side by side passes, set a little off the line.
+function shade(poly, col, o = {}) {
+  const p = o.p === undefined ? 1 : o.p; if (p <= 0) return;
+  const w = o.w || 24, a = o.a === undefined ? -0.5 : o.a, ca = Math.cos(a), sa = Math.sin(a);
+  let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+  for (const [x, y] of poly) { const u = x * ca + y * sa, v = -x * sa + y * ca; u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+  c.save(); c.translate(o.dx === undefined ? 5 : o.dx, o.dy === undefined ? 4 : o.dy); trace(poly); c.closePath(); c.clip();
+  c.globalCompositeOperation = "multiply"; c.globalAlpha *= o.al || 1; c.strokeStyle = col; c.lineCap = "butt"; c.lineWidth = w;
+  const n = Math.ceil((v1 - v0) / (w - 3));
+  for (let i = 0; i < n; i++) {
+    const q = clamp(p * n - i); if (q <= 0) break;
+    const v = v0 + (i + 0.5) * (w - 3), t0 = noise(i, 3 + (o.s || 0)) * 2; let A = u0 - 4, B = u1 + 4; if (i % 2) [A, B] = [B, A]; B = lerp(A, B, q);
+    c.beginPath(); c.moveTo(A * ca - (v + t0) * sa, A * sa + (v + t0) * ca); c.lineTo(B * ca - (v - t0) * sa, B * sa + (v - t0) * ca); c.stroke();
+  }
+  c.restore();
+}
+
+// ---------- hand lettering, every letter is pen strokes ----------
+const ABC = {
+  C: [70, "M66,20 C54,-4 7,-8 6,50 C5,106 54,106 69,80"], U: [70, "M6,2 C4,50 2,100 36,99 C70,98 66,50 66,1"], T: [66, "M1,6 C22,2 44,5 66,2M35,4 C34,40 36,70 34,100"],
+  I: [18, "M9,1 C10,40 8,70 9,100"], N: [70, "M8,100 C9,60 7,30 8,2 C26,34 44,66 62,98 C63,60 62,30 63,0"], G: [78, "M68,20 C55,-5 7,-8 6,50 C5,108 73,110 71,57 C62,58 52,57 43,58"],
+  H: [68, "M8,1 C9,34 7,70 8,100M62,0 C61,34 63,70 61,100M8,51 C28,47 44,51 62,48"], A: [74, "M4,100 C16,66 28,30 37,0 C46,32 58,66 71,100M17,67 C30,64 44,66 59,64"],
+  P: [60, "M8,2 C9,34 7,70 9,100M8,5 C62,-10 70,54 10,55"], L: [54, "M8,0 C9,34 7,66 8,98 C24,100 38,96 53,97"], F: [56, "M8,2 C9,34 7,70 9,100M8,4 C24,2 40,4 56,1M9,49 C22,46 32,49 45,46"],
+  R: [64, "M8,2 C9,34 7,70 9,100M8,5 C62,-10 66,50 11,53 C28,58 46,80 63,100"], O: [78, "M42,1 C-7,-2 -5,102 38,99 C84,97 84,0 36,2"], "!": [18, "M11,0 C11,24 9,46 8,68M8,92 C9,94 8,97 9,98"],
+  1: [40, "M8,22 C16,16 24,8 29,1 C30,34 28,70 29,100"], 2: [66, "M7,24 C14,-8 66,-8 60,32 C56,58 22,78 6,97 C26,94 44,98 64,95"], 3: [64, "M8,13 C24,-10 62,0 56,26 C52,44 34,47 24,47 C48,46 68,56 62,78 C54,108 16,106 4,84"],
+};
+const wide = (s, h, gap = 0.2) => [...s].reduce((a, ch) => a + (ch === " " ? 0.42 : ABC[ch][0] / 100 + gap) * h, -gap * h);
+function letter(s, x, y, h, w, o = {}) {
+  const p = o.p === undefined ? 1 : o.p, n = [...s].length; let X = x;
+  [...s].forEach((ch, i) => {
+    if (ch === " ") { X += 0.42 * h; return; }
+    const g = ABC[ch], subs = P(g[1], 4), q = clamp(p * n - i), bob = o.bob ? o.bob(X) : [0, 0], r = bob[1] + noise(i * 3.1, 5 + h) * 0.025;
+    subs.forEach((st, k) => pen(move(st, X, y + bob[0] + noise(i * 2.3, h) * h * 0.02, h / 100, r), w, { p: clamp(q * subs.length - k), c: o.c, j: 0.35, s: i + k, flat: true }));
+    X += (g[0] / 100 + (o.gap || 0.2)) * h;
+  });
+}
+function star(x, y, r, p, col = DEEP, rot = 0) {
+  if (p <= 0) return; const a = []; for (let i = 0; i <= 10; i++) { const q = rot - Math.PI / 2 + i * Math.PI / 5, R = i % 2 ? r * 0.45 : r; a.push([Math.cos(q) * R, Math.sin(q) * R]); }
+  const d = "M" + a.map((v) => v.map((n) => n.toFixed(1)).join(",")).join(" L"), k = back(clamp(p), 2), pts = move(one(d), x, y, k);
+  c.save(); c.translate(2.5, 2); c.globalCompositeOperation = "multiply"; fill(pts, col === DEEP ? ORANGE : BLUE); c.restore(); pen(pts, 2.2, { s: r });
+}
+// A dashed arrow that runs along its path, head last.
+function arrow(d, p, o = {}) {
+  if (p <= 0) return; const pts = one(d), n = pts.length - 1, q = clamp(p / 0.85), dash = 5, gap = 4;
+  for (let i = 0; i < n * q; i += dash + gap) pen(pts.slice(i, Math.min(n, Math.floor(n * q), i + dash) + 1), 2.8, { j: 0.2, s: i, flat: true, c: o.c });
+  const h = ramp(p, 0.8, 1); if (h > 0) { const [x, y] = pts[n], [a, b] = pts[n - 4], r = Math.atan2(y - b, x - a); for (const s of [-1, 1]) pen([[x, y], [x - Math.cos(r + s * 0.55) * 15 * h, y - Math.sin(r + s * 0.55) * 15 * h]], 3, { j: 0, flat: true, c: o.c }); }
+}
+function badge(n, x, y, p) {
+  if (p <= 0) return; const k = back(clamp(p / 0.6), 2.2), r = 21;
+  c.save(); c.translate(x, y); c.scale(k, k); fill(oval(0, 0, r + 1, r + 1), PAPER); fill(oval(2.5, 2, r, r), "#f7974a"); pen(oval(0, 0, r, r, -1.9, 4.6), 2.8, { s: n * 5 }); c.restore();
+  letter(String(n), x - ABC[n][0] * 0.115 - (n === 1 ? -0.5 : 0), y - 11.5, 23, 3.6, { p: ramp(p, 0.4, 1) });
+}
+
+// ---------- what the action does at t ----------
+const GX = 360, RIM = 850, FLOOR = 1017, inner = (y) => lerp(69, 53.5, (y - RIM) / (1040 - RIM)), outer = (y) => lerp(75, 58, (y - RIM) / (1040 - RIM));
+function state(t) {
+  const s = {}, d = ramp(t, 0, 0.35), e = back(d, 1.15);
+  s.x = 360 + 300 * (1 - out(d)); s.y = 640 - 620 * (1 - e);
+  let a = 9 * (1 - out(d)) + 2.2 * Math.sin(Math.PI * ramp(t, 0.27, 0.4));
+  const tip = back(ramp(t, 0.37, 0.55), 1.1), un = back(ramp(t, 2.05, 2.25), 1.5);
+  if (t > 0.37) a -= 28 * tip; if (t > 2.05) a += 28 * un;
+  const r = smooth(ramp(t, 0.7, 1.4)); s.y -= 310 * r; a -= 2 * Math.sin(Math.PI * ramp(t, 0.7, 1.4));  const hold = ramp(t, 1.4, 1.6) * (1 - ramp(t, 2.0, 2.1)); a += 0.5 * Math.sin((t - 1.4) * 9) * hold;
+  const dr = soft(ramp(t, 2.3, 2.9)); s.x += dr * 2.5 * Math.sin((t - 2.3) * 2.1); s.y += dr * 5 * Math.sin((t - 2.3) * 2.6); a += dr * 1.1 * Math.sin((t - 2.3) * 2.6 + 0.8);
+  s.a = a * Math.PI / 180; s.deg = a;
+  s.lid = 5 * Math.sin(Math.PI * ramp(t, 0.22, 0.36)) + 3 * Math.sin(Math.PI * ramp(t, 0.5, 0.62)) + 3 * Math.sin(Math.PI * ramp(t, 2.2, 2.34));
+  const f = ramp(t, 0.62, 2.1); s.level = lerp(FLOOR, FLOOR - (FLOOR - RIM) * 0.85, 0.35 * f + 0.65 * Math.sin(f * Math.PI / 2)); s.f = f;
+  s.froth = 13 * out(ramp(t, 0.75, 2.0));
+  // the stream, its top and bottom
+  const bottom = Math.min(s.level, lerp(s.y, FLOOR, Math.pow(ramp(t, 0.5, 0.62), 1.5))), cut = ramp(t, 2.1, 2.25);
+  s.top = cut > 0 ? lerp(s.y, s.level, cut * cut * 0.92 + cut * 0.08) : s.y; s.bot = bottom; s.cut = cut; s.on = t > 0.5 && t < 2.25;
+  s.sway = 0.085 * Math.sin(t * 2.5 + 0.6);
+  return s;
+}
+
+// ---------- the page ----------
+function paper() {
+  c.fillStyle = PAPER; c.fillRect(0, 0, 720, 1280); c.fillStyle = "#cbd4dd";
+  for (let y = 20; y < 1280; y += 28) for (let x = 24; x < 720; x += 28) { c.beginPath(); c.arc(x, y, 1.45, 0, 7); c.fill(); }
+}
+function awning(t) {
+  const p = ramp(t, -0.45, 0.2), h = ramp(t, -0.12, 0.4), n = 9, W = 84;
+  const edge = []; for (let i = 0; i < n; i++) edge.push(...oval(i * W - 18 + W / 2, 84, W / 2, 37, Math.PI, 0));
+  fill([[-18, -8], ...edge, [740, -8]], PAPER);
+  for (let i = 0; i < n; i += 2) { const x = i * W - 18, q = clamp(h * 5 - i / 2); shade([[x, -6], [x + W, -6], [x + W, 84], ...oval(x + W / 2, 84, W / 2, 36, 0, Math.PI), [x, 84]], BLUE, { a: Math.PI / 2, w: 24, p: q, dx: 4, dy: 3, s: i }); }
+  for (let i = 1; i < n; i++) pen(one("M" + (i * W - 18) + ",-4 C" + (i * W - 16) + ",30 " + (i * W - 20) + ",60 " + (i * W - 18) + ",84"), 2.4, { p: clamp(p * 9 - i), s: i });
+  pen(one("M-6,83 C200,86 500,81 728,84"), 2.8, { p, s: 2 }); 
+  for (let i = 0; i < n; i++) { pen(oval(i * W - 18 + W / 2, 84, W / 2, 37, Math.PI, 0), 3.4, { p: clamp(p * 9 - i), s: i + 20 }); pen(oval(i * W - 18 + W / 2, 86, W / 2 - 8, 27, Math.PI * 0.86, Math.PI * 0.14), 1.3, { p: clamp(p * 9 - i), s: i + 40, c: SOFT }); }
+}
+function banner(t) {
+  const p = ramp(t, 0.02, 0.3), h = ramp(t, 0.26, 0.52); if (p <= 0) return; const part = (d) => one(d).slice(0, 2 + Math.floor(one(d).length * p));
+  c.save(); c.translate(540, 66); c.rotate(-0.025);
+  const body = "M-148,-27 C-60,-41 60,-41 148,-27 L146,33 C60,19 -60,19 -146,33 Z", L = "M-122,20 L-122,42 C-140,46 -156,50 -172,55 L-159,30 L-176,4 C-166,1 -156,-1 -147,-3", R = "M122,20 L122,42 C140,46 156,50 172,55 L159,30 L176,4 C166,1 156,-1 147,-3";
+  for (const [d, s] of [[L, 1], [R, 2]]) { fill(part(d), PAPER); shade(one(d), ORANGE, { p: h, a: 0.2, w: 18, dx: 3, dy: 3 }); pen(one(d), 3, { p, s }); }
+  for (const s of [-1, 1]) { const f = [[s * 122, 22], [s * 122, 42], [s * 146, 33]]; if (p > 0.8) fill(f, INK); }
+  fill(part(body), PAPER); shade(one("M-146,14 C-60,0 60,0 146,14 L146,33 C60,19 -60,19 -146,33 Z"), ORANGE, { p: h, a: 0, w: 20, dx: 3, dy: 3 }); pen(one(body), 3.4, { p, s: 4 });
+  const s = "CUTTING CHAI", H = 30, w = wide(s, H, 0.17), arc = (X) => { const u = (X + 11) / 148; return [13 * (u * u - 1) + 0, 0.17 * u]; };
+  letter(s, -w / 2, -9, H, 5.2, { p: ramp(t, 0.16, 0.6), gap: 0.17, bob: arc });
+  c.restore();
+}
+function bulb(t, s) {
+  const p = ramp(t, -0.45, 0.15), g = ramp(t, 0.1, 0.4);
+  c.save(); c.translate(130, 126); c.rotate(s.sway);
+  pen(one("M0,-8 C2,50 -2,100 0,142"), 2.6, { p });
+  c.translate(0, 142); c.rotate(s.sway * 0.5);
+  const glass = one("M-12,26 C-14,40 -33,48 -33,72 C-33,92 -18,106 0,106 C18,106 33,92 33,72 C33,48 14,40 12,26");
+  if (p > 0.4) { fill(glass, PAPER); c.save(); c.globalCompositeOperation = "multiply"; c.globalAlpha = g; c.translate(4, 4); fill(glass, "#ffdfa6"); c.restore(); }
+  const cap = one("M-13,0 L13,0 L12,27 L-12,27 Z"); fill(cap, p > 0.3 ? "#3a3d45" : PAPER); pen(cap, 2.6, { p }); pen([[-12, 9], [12, 12]], 2, { p, c: PAPER, j: 0 }); pen([[-12, 17], [12, 20]], 2, { p, c: PAPER, j: 0 });
+  pen(glass, 3.2, { p, s: 3 }); pen(one("M-6,28 L-9,60 C-9,50 -3,50 -3,60 C-3,50 3,50 3,60 C3,50 9,50 9,60 L6,28"), 1.8, { p: ramp(t, 0.05, 0.35), c: "#d9701c", j: 0.2 });
+  pen(one("M-23,68 C-23,58 -19,54 -15,50"), 2.4, { p: g, c: "#fff" });
+  const pulse = 1 + 0.08 * Math.sin(t * 5);
+  for (let i = 0; i < 9; i++) { const q = -0.35 + i * (Math.PI + 0.7) / 8, r0 = 44, r1 = (i % 2 ? 54 : 60) * pulse, C = Math.cos(q), S = Math.sin(q); pen([[C * r0, 71 + S * r0], [C * lerp(r0, r1, 0.5), 71 + S * lerp(r0, r1, 0.5)], [C * r1, 71 + S * r1]], 3, { p: clamp(g * 3 - i / 4.5), c: DEEP, j: 0.3 }); }
+  c.restore();
+}
+function counter(t) {
+  const p = ramp(t, -0.5, 0.15), h = ramp(t, -0.1, 0.42);
+  const slab = [[-10, 1040], [730, 1040], [730, 1078], [-10, 1078]];
+  fill(slab, PAPER); shade(slab, ORANGE, { a: 0, w: 22, p: h, dx: 0, dy: 5, al: 0.9 });
+  pen(one("M-6,1041 C200,1039 500,1042 728,1040"), 4, { p, s: 7 }); pen(one("M728,1079 C500,1077 200,1080 -6,1078"), 3, { p: ramp(t, -0.3, 0.22), s: 8 });
+  const g = ["M22,1053 C70,1050 110,1056 170,1053", "M196,1066 C230,1062 250,1070 282,1066", "M44,1067 C66,1065 88,1069 120,1067", "M300,1055 C320,1053 330,1057 352,1055", "M492,1054 C520,1051 560,1057 600,1054", "M520,1067 C560,1064 610,1070 668,1066", "M622,1052 C650,1050 680,1054 704,1052", "M388,1068 C400,1066 420,1070 440,1068"];
+  g.forEach((d, i) => pen(one(d), 1.5, { p: ramp(t, 0.1 + i * 0.03, 0.3 + i * 0.03), s: i, c: "#8a5a34" }));
+  pen(oval(236, 1055, 13, 4, 0, 6.6), 1.5, { p: ramp(t, 0.2, 0.4), c: "#8a5a34" }); pen(oval(236, 1055, 5, 1.6, 0, 6.2), 1.4, { p: ramp(t, 0.3, 0.4), c: "#8a5a34" });
+  for (let i = 0; i < 24; i++) pen([[8 + i * 31, 1086], [1 + i * 31, 1097]], 1.6, { p: ramp(t, 0.1 + i * 0.012, 0.2 + i * 0.012), c: SOFT, s: i });
+}
+function jar(t) {
+  const p = ramp(t, -0.4, 0.2), h = ramp(t, 0.1, 0.5);
+  mark([[62, 1046], [214, 1048]], 12, "#dba678", h);
+  const body = one("M74,884 C58,892 56,902 56,916 L58,1022 C58,1036 66,1039 78,1039 L162,1039 C174,1039 182,1036 182,1022 L184,916 C184,902 182,892 166,884 Z");
+  fill(body, PAPER);
+  const bis = [[86, 1018, -0.1], [130, 1021, 0.07], [160, 1004, -1.2], [101, 988, 0.22], [143, 981, -0.28], [84, 958, -0.42], [122, 953, 0.1], [158, 948, 0.5]];
+  c.save(); trace(body); c.clip();
+  bis.forEach(([x, y, r], i) => {
+    const q = ramp(t, -0.08 + i * 0.035, 0.08 + i * 0.035); if (q <= 0) return; c.save(); c.translate(x, y); c.rotate(r);
+    const b = one("M-20,-13 C-14,-15 -7,-12 0,-14 C7,-12 14,-15 20,-13 C23,-7 20,0 22,6 C21,10 21,13 19,14 C12,12 7,15 0,13 C-7,15 -13,12 -20,14 C-23,8 -20,0 -22,-5 Z");
+    fill(b, PAPER); shade(b, ORANGE, { w: 14, a: 0.1, dx: 2, dy: 2, p: ramp(t, 0.16 + i * 0.03, 0.3 + i * 0.03) }); pen(b, 2, { p: q, s: i, j: 0.4 });
+    for (const a of [-11, 0, 11]) for (const k of [-5, 5]) { c.fillStyle = "#8a5a34"; c.globalAlpha = q; c.beginPath(); c.arc(a, k, 1.35, 0, 7); c.fill(); c.globalAlpha = 1; } c.restore();
+  });
+  c.restore();
+  shade(one("M152,886 C176,888 182,900 182,916 L181,1026 C178,1038 166,1038 156,1038 C166,1000 166,930 152,886 Z"), BLUE, { p: h, w: 18, a: 1.4 });
+  pen(body, 3.2, { p, s: 11 }); pen(one("M70,910 C68,940 70,965 69,990"), 3.4, { p: h, c: "#fff" }); pen(one("M71,908 C69,920 70,930 70,938"), 1.5, { p: h, c: SOFT });
+  const lid = one("M66,884 C64,876 65,868 68,862 C100,856 140,856 172,862 C175,868 176,876 174,884 C140,889 100,889 66,884 Z");
+  fill(lid, PAPER); shade(lid, ORANGE, { p: h, w: 15, a: 0.02, dx: 4, dy: 3 }); pen(lid, 3.2, { p, s: 12 }); pen(one("M70,873 C100,877 140,877 171,873"), 1.5, { p, c: SOFT });
+  const k = oval(120, 850, 13, 9, 0.6, 6.9); fill(k, PAPER); pen(k, 3, { p: ramp(t, 0.05, 0.35) });
+}
+function doodles(t) {
+  // tea leaves and cardamom, drawn small below the counter
+  const p = ramp(t, 0.25, 0.75), h = ramp(t, 0.55, 0.9);
+  const leafA = one("M112,1192 C92,1178 84,1152 92,1128 C114,1138 124,1164 112,1192 Z"), leafB = one("M113,1194 C122,1170 146,1154 170,1154 C168,1180 144,1198 113,1194 Z"), bud = one("M113,1172 C108,1152 114,1134 124,1122 C132,1138 128,1158 115,1174 Z");
+  for (const [l, i] of [[leafA, 0], [bud, 1], [leafB, 2]]) { fill(l, p > i / 4 ? PAPER : "transparent"); shade(l, BLUE, { p: clamp(h * 3 - i), w: 14, a: 1, dx: 4, dy: 3 }); pen(l, 2.6, { p: clamp(p * 3 - i * 0.8), s: i }); }
+  pen(one("M112,1190 C106,1170 100,1152 95,1136"), 1.5, { p: h }); pen(one("M115,1193 C132,1180 148,1168 164,1158"), 1.5, { p: h }); pen(one("M113,1192 C110,1204 106,1214 98,1224"), 2.8, { p });
+  for (const [x, y, r, i] of [[206, 1204, -0.5, 0], [240, 1182, 0.35, 1]]) {
+    c.save(); c.translate(x, y); c.rotate(r); const pod = one("M-24,0 C-14,-15 12,-15 25,-1 C12,14 -14,14 -24,0 Z"); fill(pod, p > 0.3 ? PAPER : "transparent"); shade(pod, ORANGE, { p: h, w: 12, a: 0, dx: 3, dy: 3 });
+    const q = clamp(p * 2 - 0.5 - i * 0.4); pen(pod, 2.5, { p: q, s: i + 3 }); pen(one("M-22,0 C-8,-5 10,-5 22,-1"), 1.4, { p: q }); pen(one("M-18,4 C-6,5 8,5 18,3"), 1.4, { p: q }); pen([[-24, 0], [-31, 1]], 2.5, { p: q }); c.restore();
+  }
+  star(52, 1140, 11, ramp(t, 0.6, 0.8), DEEP, 0.2); star(274, 1136, 8, ramp(t, 0.7, 0.9), BLUE, 0.1);
+  // the turned corner of the page
+  c.save(); fill([[632, 1290], [730, 1290], [730, 1196]], "#e3e8ed"); const curl = one("M632,1282 C648,1262 654,1246 650,1226 C676,1232 702,1220 722,1196 Z"); c.shadowColor = "rgba(40,50,70,.28)"; c.shadowBlur = 14; c.shadowOffsetX = -5; c.shadowOffsetY = -3; fill(curl, "#fbfcfc"); c.restore();
+  shade(curl, BLUE, { w: 40, a: -0.75, dx: 0, dy: 0, al: 0.45 }); pen(one("M632,1282 C648,1262 654,1246 650,1226 C676,1232 702,1220 722,1196"), 2.4, {}); pen(one("M632,1282 L722,1196"), 1.2, { c: SOFT });
+}
+
+// ---------- kettle, drawn with the spout tip at 0,0 ----------
+const KS = 0.975, KX = 206, SP = one("M116,94 C54,104 62,3 0,0");
+const spoutSide = (side) => SP.map((p, i) => { const n = SP.length - 1, a = SP[Math.max(0, i - 1)], b = SP[Math.min(n, i + 1)], L = Math.hypot(b[0] - a[0], b[1] - a[1]), u = i / n, w = lerp(25, 9, Math.pow(u, 0.75)) + 1.6 * Math.max(0, (u - 0.93) / 0.07); return [p[0] - (b[1] - a[1]) / L * w * side, p[1] + (b[0] - a[0]) / L * w * side]; });
+const S1 = spoutSide(1), S2 = spoutSide(-1), SPOUT = [...S1, ...S2.slice().reverse()];
+const BODY = one("M146,-28 C104,-22 78,14 78,58 C78,100 98,132 128,143 L284,143 C314,132 334,100 334,58 C334,14 308,-22 266,-28 Z");
+const LID = one("M148,-31 C154,-50 182,-58 206,-58 C230,-58 258,-50 264,-31 Z");
+function kettle(t, s) {
+  const h = ramp(t, 0.12, 0.42), B = { boil: true, j: 0.8 };
+  c.save(); c.translate(s.x, s.y); c.rotate(s.a); c.scale(KS, KS);
+  // bail handle, far ends sit on the shoulders
+  const arch = oval(KX, -18, 88, 75, Math.PI * 1.02, Math.PI * 1.98), grip = oval(KX, -18, 88, 75, Math.PI * 1.25, Math.PI * 1.75);
+  // spout
+  fill(SPOUT, PAPER); shade([...S1.slice(0, -5), ...SP.slice(0, -5).reverse()], BLUE, { p: h, w: 16, a: 1.1, dx: 2, dy: 4 });
+  pen(S1, 3.8, { ...B, s: 3 }); pen(S2, 3.8, { ...B, s: 4 });
+  // the mouth
+  const m0 = S1[S1.length - 1], m1 = S2[S2.length - 1], mr = Math.atan2(m1[1] - m0[1], m1[0] - m0[0]); c.save(); c.translate(0, 0); c.rotate(mr); fill(oval(0, 0, 11, 4), "#4a3a30"); pen(oval(0, 0, 11, 4), 2.6, { j: 0 }); c.restore();
+  // body
+  fill(BODY, PAPER);
+  shade(one("M266,-28 C308,-22 334,14 334,58 C334,100 314,132 284,143 L160,143 C226,132 284,104 284,40 C284,10 280,-8 250,-28 Z"), BLUE, { p: h, w: 26, a: -0.95, dx: 6, dy: 4 });
+  shade(one("M318,20 C332,40 338,70 327,100 C316,126 300,138 284,143 L236,143 C286,126 312,82 318,20 Z"), BLUE, { p: ramp(t, 0.25, 0.5), w: 22, a: -0.95, dx: 6, dy: 4 });
+  shade(one("M90,104 C100,124 112,136 128,143 L176,143 C140,136 110,124 90,104 Z"), ORANGE, { p: ramp(t, 0.3, 0.5), w: 14, a: 0.6, dx: -3, dy: 4 });
+  shade(one("M96,20 C86,44 86,78 98,104 L116,104 C104,78 104,44 114,20 Z"), BLUE, { p: h, w: 30, a: 1.5, dx: 4, dy: 2, al: 0.55 });
+  pen(BODY, 4.2, { ...B, s: 1 });
+  pen(one("M88,20 C150,36 262,36 324,20"), 1.9, { ...B, s: 5, c: SOFT }); pen(one("M85,27 C150,44 262,44 327,27"), 1.9, { ...B, s: 6, c: SOFT });
+  pen(one("M106,127 C150,135 262,135 306,127"), 2.2, { ...B, s: 7 });
+  // years of stove soot along the foot, and the ring of the spinning lathe
+  shade(one("M106,127 C150,135 262,135 306,127 L284,143 L128,143 Z"), "#d5dae0", { p: h, w: 18, a: 0, dx: 1, dy: 1 });
+  for (let i = 0; i < 34; i++) { const x = 126 + i * 4.7, H = 5 + 15 * hash(i * 3 + 1) ** 1.6 * (0.35 + 0.65 * Math.abs(i - 16) / 16); pen([[x, 141], [x + H * 0.3, 141 - H * 0.5], [x + H * 0.62, 141 - H]], 1.9, { s: i, j: 0.2, p: h }); }
+  pen(one("M150,104 C186,110 226,110 252,105"), 1.6, { ...B, s: 13, c: SOFT, p: h });
+  pen(one("M132,50 C128,66 129,80 134,94"), 2.2, { ...B, s: 8, c: SOFT }); pen(one("M145,52 C142,62 143,71 145,78"), 1.8, { ...B, s: 9, c: SOFT });
+  for (let i = 0; i < 9; i++) pen([[318 - i * 3.5, 62 + i * 6.4], [304 - i * 5, 74 + i * 5]], 1.5, { s: i, p: h });
+  // spout collar and rivets
+  pen(one("M86,62 C103,72 110,98 100,120"), 2.6, { ...B, s: 12 }); for (const [x, y] of [[107, 72], [114, 88], [114, 104]]) { c.fillStyle = INK; c.beginPath(); c.arc(x, y, 2.1, 0, 7); c.fill(); }
+  // lid, hopping a little when the kettle stops
+  c.save(); c.translate(0, -s.lid); c.rotate(s.lid * 0.002); fill(LID, PAPER); shade(one("M206,-58 C230,-58 258,-50 264,-31 L214,-31 C230,-40 226,-50 206,-58 Z"), BLUE, { p: h, w: 18, a: -0.9, dx: 4, dy: 2 }); pen(LID, 3.6, { ...B, s: 2 }); pen(one("M168,-42 C174,-49 184,-52 194,-53"), 1.8, { c: SOFT });
+  const kn = one("M198,-58 C196,-62 193,-64 194,-69 C196,-76 216,-76 218,-69 C219,-64 216,-62 214,-58 Z"); fill(kn, INK); pen(kn, 2.4, { j: 0.2 }); pen([[200, -69], [206, -71]], 2, { c: PAPER, j: 0 }); c.restore();
+  const rim = one("M140,-30 C180,-35 232,-35 272,-30 C274,-26 274,-23 271,-20 C232,-15 180,-15 141,-20 C138,-23 138,-26 140,-30 Z"); fill(rim, PAPER); shade(one("M220,-33 L272,-30 L271,-20 L220,-16 Z"), BLUE, { p: h, w: 16, a: 0, dx: 4, dy: 2 }); pen(rim, 3.2, { ...B, s: 10 });
+  // handle over everything
+  for (const [x, r] of [[118, 0.42], [294, -0.42]]) { const e = move(one("M-8,-15 L8,-15 L9,6 C6,12 -6,12 -9,6 Z"), x, -5, 0.95, r); fill(e, INK); pen(e, 2.4, { j: 0.2 }); pen(move([[-3.5, -8], [-3.5, 2]], x, -5, 0.95, r), 2, { c: PAPER, j: 0 }); }
+  pen(arch, 7.5, { j: 0.4, flat: true }); pen(grip, 17, { j: 0.3, flat: true }); pen(oval(KX, -18, 91, 78, Math.PI * 1.31, Math.PI * 1.52), 2.6, { c: "#fff", j: 0.2 }); pen(oval(KX, -18, 91, 78, Math.PI * 1.56, Math.PI * 1.6), 2.6, { c: "#fff", j: 0.2 });
+  c.restore();
+}
+function kettleRight(s) { const C = Math.cos(s.a), S = Math.sin(s.a); return Math.max(...BODY.map(([x, y]) => s.x + (x * C - y * S) * KS)) + 2.5; }
+
+// ---------- glass and chai ----------
+function stream(t, s) {
+  if (!s.on) return; const y0 = s.top, y1 = s.bot; if (y1 - y0 < 4) return;
+  const L = [], R = [], len = y1 - y0, free = s.cut > 0;
+  const mid = (y) => { const u = (y - s.y) / Math.max(60, s.level - s.y); return s.x + (GX - s.x) * u + Math.sin(u * 9 - t * 26) * 2.3 * Math.sin(Math.PI * clamp(u)) * ramp(t, 0.62, 0.9) + noise(u * 5 - t * 7, 8) * 1.5 * clamp(u * 3); };
+  const n = Math.max(6, Math.ceil(len / 5));
+  for (let i = 0; i <= n; i++) { const y = lerp(y0, y1, i / n), u = clamp((y - s.y) / 500), k = free ? Math.sqrt(clamp((y - y0) / 70)) : 1, w = (lerp(9.4, 7, u) + noise(y * 0.03 - t * 14, 2) * 0.7) * k, m = mid(y); L.push([m - w, y]); R.push([m + w, y]); }
+  if (!free) { // leave the mouth, over the lower lip, as one curved sheet
+    const C = Math.cos(s.a), S = Math.sin(s.a), q = (p) => [s.x + (p[0] * C - p[1] * S) * KS, s.y + (p[0] * S + p[1] * C) * KS], up = q([-1, -9]), lo = q([-1, 9]);
+    const l = L.filter((p) => p[1] > s.y + 14), r = R.filter((p) => p[1] > s.y + 20); if (!l.length || !r.length) return;
+    const bez = (a, b, d) => { const o = []; for (let i = 0; i < 7; i++) { const u = i / 7; o.push([(1 - u) ** 2 * a[0] + 2 * u * (1 - u) * b[0] + u * u * d[0], (1 - u) ** 2 * a[1] + 2 * u * (1 - u) * b[1] + u * u * d[1]]); } return o; };
+    L.splice(0, L.length, ...bez(up, [l[0][0] - 0.5, up[1] + 3], l[0]), ...l); R.splice(0, R.length, ...bez(lo, [r[0][0], lo[1] + 2], r[0]), ...r);
+  }
+  const tip = t < 0.62 ? oval(mid(y1), y1, 9, 9, 0, Math.PI) : oval(mid(y1), y1 - 1, 7.6, 3.4, 0, Math.PI), poly = [...L, ...tip.slice().reverse(), ...R.slice().reverse()];
+  fill(poly, CHAI); c.save(); trace(poly); c.clip(); pen(R.map(([x, y]) => [x - 2, y]), 5, { c: "#c47c3e", j: 0, flat: true }); pen(L.map(([x, y]) => [x + 5, y]).slice(2), 2.6, { c: "#f6cfa2", j: 0.3, flat: true });
+  for (let i = 0; i < 9; i++) { const u = (hash(i) + t * 2.6) % 1, y = lerp(s.y + 20, s.level - 30, u), x = mid(y) + (hash(i + 5) - 0.3) * 7; pen([[x, y], [x, y + 9], [x, y + 18]], 1.5, { c: "#8f5526", j: 0 }); } c.restore();
+  pen(L, 2.8, { j: 0.3, flat: true, boil: true }); pen(R, 2.8, { j: 0.3, flat: true, s: 2, boil: true }); if (tip.length) pen(tip, 2.8, { j: 0 });
+}
+function glassBack(t) { const p = ramp(t, -0.4, 0.1); mark([[304, 1046], [470, 1048]], 12, "#dba678", ramp(t, 0.2, 0.45)); fill([[GX - 75, RIM], [GX + 75, RIM], [GX + 58, 1039], [GX - 58, 1039]], PAPER); fill(oval(GX, RIM, 75, 10), PAPER); pen(oval(GX, RIM, 74, 10, Math.PI, Math.PI * 2), 2.6, { p }); }
+function chai(t, s) {
+  const y = s.level; if (s.f <= 0 || FLOOR - y < 1.5) return;
+  const w = inner(y) - 1, b = inner(FLOOR) - 1, ry = 8.5 * clamp((FLOOR - y) / 20), front = oval(GX, y, w, ry, Math.PI, 0), poly = [...front, [GX + b, FLOOR - 4], ...oval(GX, FLOOR - 4, b, 6, 0, Math.PI)];
+  fill(poly, CHAI); c.save(); trace(poly); c.closePath(); c.clip();
+  shade([[GX + 18, y - 6], [GX + 80, y - 6], [GX + 70, FLOOR + 6], [GX + 18, FLOOR + 6]], "#f3cba6", { w: 17, a: Math.PI / 2, dx: 0, dy: 0 }); shade([[GX - 80, y + 4], [GX - 48, y + 4], [GX - 40, FLOOR + 6], [GX - 80, FLOOR + 6]], "#f8dfc4", { w: 17, a: Math.PI / 2, dx: 0, dy: 0 });
+  // the stream digs in and rolls, shown as a few curved pen marks
+  if (s.on && s.f > 0.15) for (let i = 0; i < 6; i++) { const u = (i / 6 + t * 1.7) % 1, sd = i % 2 ? 1 : -1, x = GX + sd * lerp(8, w * 0.75, u), Y = y + 16 + Math.sin(u * Math.PI) * Math.min(60, (FLOOR - y) * 0.55); if (Y < FLOOR - 10) pen(oval(x, Y, 6, 4, sd > 0 ? 3.4 : -0.2, sd > 0 ? 6 : -2.9), 1.8, { c: "#8f5526", j: 0.2 }); }
+  c.restore();
+  fill(oval(GX, y, w, ry), "#e9b27c"); pen(oval(GX, y, w, ry), 2, { c: "#8f5526", j: 0.3 });
+}
+function froth(t, s) {
+  const y = s.level; if (s.froth < 1) return; const g = s.froth, w = inner(y) - 1.5, ry = 8.5, top = oval(GX, y - g * 0.45, w, ry, Math.PI, Math.PI * 2), low = [];
+  for (let k = 0; k <= 48; k++) { const a = Math.PI * k / 48; low.push([GX + Math.cos(a) * w, y - 2 + Math.sin(a) * ry + g * (0.42 + 0.2 * Math.sin(a * 7 + 0.6 + t * 1.3) + 0.12 * Math.sin(a * 13 + 2))]); }
+  c.save(); trace([...top, ...low]); c.closePath(); c.fillStyle = CREAM; c.fill(); c.clip(); mark(low.map(([x, q]) => [x, q - 3]), 7, "#f5cfa3"); c.restore();
+  pen(low, 2.2, { j: 0.2, flat: true }); pen(top, 1.8, { j: 0.2, flat: true, c: "#8f5526" });
+  // a string of bubbles clinging along the lower edge
+  for (let i = 0; i < 15; i++) { const k = low[Math.round(3 + i * 3 + hash(i) * 1.5)], R = (1.7 + 2.3 * hash(i + 60)) * clamp(g / 9); if (k) { const q = oval(k[0], k[1] - 2.5, R, R); fill(q, "#fffaf0"); pen(q, 1.4, { c: "#7d4d26", j: 0, flat: true }); } }
+  for (let i = 0; i < 17; i++) { const a = hash(i * 1.7) * 6.28, r = Math.sqrt(hash(i + 40)) * 0.84, x = GX + Math.cos(a) * r * w, Y = y - g * 0.2 + Math.sin(a) * r * ry * 0.8, pop = 0.75 + 0.25 * Math.sin(t * 4 + i * 2), R = (1.6 + 2.6 * hash(i + 9)) * pop * clamp(g / 9); if (Math.abs(x - GX) < w - 6 && !(s.on && Math.abs(x - GX) < 14)) { fill(oval(x, Y, R, R * 0.85), "#fffaf0"); pen(oval(x, Y, R, R * 0.85), 1.3, { c: "#7d4d26", j: 0, flat: true }); } }
+}
+function ripples(t, s) {
+  const y = s.level - s.froth * 0.35, w = inner(y) - 4;
+  if (s.on && t > 0.62) for (let i = 0; i < 2; i++) { const u = (t * 3 + i / 2) % 1; pen(oval(GX, s.level, lerp(11, Math.min(34, w), u), lerp(3, 7, u)), 1.8 * (1 - u) + 0.4, { c: "#7d4d26", j: 0 }); }
+  const sp = ramp(t, 0.6, 0.84); if (sp > 0 && sp < 1) {
+    const lip = Math.sin(Math.PI * Math.pow(sp, 0.7)); for (const d of [-1, 1]) { const k = P("M3,0 C13,-2 15,-19 29,-21 C37,-21 37,-11 30,-12 C26,-11 29,-2 40,1")[0].map(([x, y]) => [GX + d * x * (0.75 + sp * 0.4), FLOOR - 4 + y * lip]); fill(k, CHAI); pen(k, 2, { j: 0 }); }
+    for (let i = 0; i < 8; i++) { const d = i % 2 ? 1 : -1, v = 0.35 + 0.65 * hash(i * 5 + 2), q = clamp(sp * 1.25 - hash(i + 3) * 0.25); if (q <= 0 || q >= 1) continue; const x = GX + d * (14 + 33 * v * q), Y = FLOOR - 8 - (34 + 78 * hash(i * 7 + 1)) * 4 * q * (1 - q), r = 2.2 + 3 * hash(i + 11); if (Y < s.level - 2) { fill(oval(x, Y, r, r * 1.2), CHAI); pen(oval(x, Y, r, r * 1.2), 1.7, { j: 0 }); } }
+  }
+  const d = ramp(t, 2.25, 2.45); if (d > 0 && d < 1) { const Y = lerp(s.y + 12, y, d * (0.25 + 0.75 * d)), r = 6.5 * Math.min(1, d * 6), dr = move(one("M0,-16 C3,-8 8,-3 8,3 C8,9 4,11 0,11 C-4,11 -8,9 -8,3 C-8,-3 -3,-8 0,-16 Z"), lerp(s.x, GX, d), Y - 8, r / 7); fill(dr, CHAI); pen(dr, 2.4, { j: 0 }); }
+  const r = ramp(t, 2.45, 2.95); if (r > 0 && r < 1) { c.save(); c.globalAlpha = 1 - r; for (const k of [0, 0.35]) { const q = clamp(r * 1.4 - k); if (q > 0) pen(oval(GX, y, lerp(5, w - 4, out(q)), lerp(2, 7, out(q))), 2.4, { c: "#7d4d26", j: 0 }); } c.restore();
+    const k = ramp(t, 2.45, 2.66); if (k < 1) for (const v of [-1, 0.2, 1]) { const x = GX + v * 20 * k, Y = y - 22 * 4 * k * (1 - k) * (1.2 - Math.abs(v) * 0.4), q = oval(x, Y, 3.2, 3.6); fill(q, CHAI); pen(q, 1.6, { j: 0 }); } }
+}
+function glassFront(t, s) {
+  const p = ramp(t, -0.4, 0.18), h = ramp(t, 0.08, 0.4), wall = (u) => (y) => GX + outer(y) * u;
+  // flutes, narrower toward the sides, with arched tops
+  const us = [-0.93, -0.72, -0.45, -0.15, 0.15, 0.45, 0.72, 0.93], yT = 902, yB = 1015;
+  for (let i = 0; i < us.length; i++) { const f = wall(us[i]), dy = 5 * Math.sqrt(1 - us[i] ** 2); pen([0, 0.25, 0.5, 0.75, 1].map((q) => { const y = lerp(yT, yB, q) + dy; return [f(y), y]; }).flatMap((v, j, a) => j < 4 ? [0, 1, 2, 3, 4].map((k) => [lerp(v[0], a[j + 1][0], k / 5), lerp(v[1], a[j + 1][1], k / 5)]) : [v]), 2, { p: clamp(p * 4 - i / 3), s: i, j: 0.4 });
+    if (i < us.length - 1) { const a = wall(us[i])(yT), b = wall(us[i + 1])(yT), um = (us[i] + us[i + 1]) / 2, d0 = 5 * Math.sqrt(1 - us[i] ** 2), d1 = 5 * Math.sqrt(1 - us[i + 1] ** 2), A = oval((a + b) / 2, yT, (b - a) / 2, 9, Math.PI, Math.PI * 2).map((q, k, z) => [q[0], q[1] + lerp(d0, d1, k / (z.length - 1))]); pen(A, 2, { p: h, j: 0.2, s: i });
+      // light caught down the left of each flute
+      const x0 = wall(lerp(us[i], us[i + 1], 0.3)); if (i === 1 || i === 2 || i === 5) { c.save(); c.globalAlpha = i === 1 ? 0.95 : 0.6; c.strokeStyle = "#fff"; c.lineCap = "round"; c.lineWidth = i === 1 ? 5.5 : 3.6; const y0 = yT + 16, y1 = lerp(y0, yB - 10, h); trace([[x0(y0), y0], [x0(y1), y1]]); if (h > 0) c.stroke(); c.restore(); } } }
+  // pale blue down the right side and in the thick base
+  shade([[wall(0.5)(860), 860], [wall(0.97)(860), 860], [wall(0.97)(1036), 1036], [wall(0.62)(1036), 1036]], BLUE, { p: h, w: 18, a: 1.48, dx: 5, dy: 3, al: 0.8 });
+  shade([[GX - 56, 1023], [GX + 56, 1023], [GX + 56, 1038], [GX - 56, 1038]], BLUE, { p: h, w: 18, a: 0, dx: 3, dy: 3 });
+  pen(oval(GX, 1019, 55, 6, Math.PI * 0.98, 0.02), 2.2, { p: h, j: 0.2 });
+  pen(one("M285,850 C290,914 297,980 302,1030 C303,1037 308,1040 316,1040 L404,1040 C412,1040 417,1037 418,1030 C423,980 430,914 435,850"), 4, { p, s: 3, j: 0.6 });
+  pen(oval(GX, RIM, 75, 10, Math.PI, 0), 3.6, { p, j: 0.3 }); pen(oval(GX, RIM + 5, 72, 9, Math.PI * 0.9, Math.PI * 0.1), 1.5, { p: h, c: SOFT, j: 0.2 });}
+function steam(t) {
+  const g = ramp(t, 2.3, 3.75); if (g <= 0) return;
+  const W = [{ x: 318, L: 92, a: 0.5, ph: 0.4, dir: -1, d: 0.12, w: 15 }, { x: 364, L: 262, a: 0.24, ph: 2.6, dir: 1, d: 0, w: 17 }, { x: 403, L: 96, a: 0.36, ph: 4.4, dir: 0, d: 0.2, w: 12 }];
+  W.forEach((w, i) => {
+    const q = out(ramp(g, w.d, 1)); if (q <= 0) return; const n = Math.ceil(w.L / 3), pts = [[w.x, 832]], curl = w.dir ? 26 : 0; let x = w.x, y = 832;
+    for (let k = 0; k < n + curl; k++) { const e = clamp(k / 12), wave = w.a * Math.sin(k * 0.115 + w.ph - t * 2.3) * e * (1 - ramp(k, n - 14, n)) + clamp((w.x - x) * 0.02, -0.3, 0.3), turn = k > n - 8 ? w.dir * (k - n + 8) * 0.17 : 0, st = 3 * (1 - 0.45 * ramp(k, n, n + curl)); x += Math.sin(wave + turn) * st; y -= Math.cos(wave + turn) * st; pts.push([x, y]); }
+    c.save(); c.globalAlpha = 0.9; mark(pts.slice(0, w.dir ? -17 : -5).map(([a, b]) => [a + 5, b + 3]), w.w, BLUE, q); c.restore(); pen(pts, 3, { p: q, s: i, j: 0.3, c: "#3d4654" });
+  });
+}
+// ---------- the height mark and the notes ----------
+function ruler(t, s) {
+  const p = out(ramp(t, 0.56, 0.74)); if (p <= 0) return; const X = 440, base = 836, lean = clamp(-s.deg / 28), want = s.y + lerp(150, 66, lean), top = lerp(base, want, p);
+  fill([[X - 13, top], [X + 3, top], [X + 3, base], [X - 13, base]], PAPER); mark([[X - 5, base], [X - 5, top]], 15, ORANGE);
+  pen([[X, base], ...Array.from({ length: 30 }, (_, i) => [X + noise(i * 0.4, 4) * 0.7, lerp(base, top, (i + 1) / 30)])], 2.8, { j: 0, flat: true });
+  for (let i = 0; base - i * 12 > top + 5; i++) { const y = base - i * 12, l = i % 5 ? 9 : 17, q = clamp((y - top) / 12); pen([[X, y], [X - l * q, y + noise(i, 6) * 0.7]], i % 5 ? 1.9 : 2.8, { j: 0, flat: true }); }
+  pen([[X - 17, base], [X + 8, base]], 3, { j: 0.2 }); pen([[X - 8, top + 10], [X, top], [X + 8, top + 10]], 3, { j: 0, flat: true });
+}
+function notes(t) {
+  // 1 tip
+  const a = ramp(t, 0.36, 0.6); badge(1, 512, 806, a); letter("TIP", 545, 790, 32, 4.2, { p: ramp(t, 0.44, 0.64) }); mark(one("M544,831 C562,828 586,832 612,829"), 9, ORANGE, ramp(t, 0.58, 0.7));
+  // 2 pull it high
+  arrow("M508,774 C494,736 494,702 506,662", ramp(t, 0.92, 1.16)); badge(2, 512, 630, ramp(t, 1.05, 1.25)); letter("PULL IT", 545, 598, 30, 4.2, { p: ramp(t, 1.1, 1.34) }); letter("HIGH", 545, 645, 34, 5.4, { p: ramp(t, 1.28, 1.48) });
+  mark(one("M542,694 C570,690 612,695 658,691"), 10, ORANGE, ramp(t, 1.46, 1.6)); pen(one("M544,696 C580,692 620,697 660,692"), 2.2, { p: ramp(t, 1.5, 1.64) }); star(680, 652, 12, ramp(t, 1.56, 1.76), DEEP, 0.2);
+  // 3 froth
+  arrow("M676,706 C706,800 712,960 690,1080 C676,1140 640,1166 596,1164", ramp(t, 1.9, 2.3), {}); badge(3, 378, 1166, ramp(t, 2.2, 2.42)); letter("FROTH!", 412, 1148, 37, 5.2, { p: ramp(t, 2.28, 2.56) });
+  mark(one("M410,1200 C450,1195 510,1202 572,1197"), 11, ORANGE, ramp(t, 2.54, 2.7)); pen(one("M412,1203 C460,1197 520,1204 574,1199"), 2.2, { p: ramp(t, 2.58, 2.74) }); pen(one("M430,1211 C470,1206 510,1212 548,1208"), 2, { p: ramp(t, 2.66, 2.8) });
+  arrow("M452,1136 C476,1080 486,950 448,882", ramp(t, 2.5, 2.8)); star(330, 1206, 9, ramp(t, 2.7, 2.9), BLUE, 0.3); star(612, 1214, 10, ramp(t, 2.76, 2.96), DEEP, 0.1);
+  // little cheer lines off the rim
+  const k = ramp(t, 2.46, 2.7); for (const [x, y, u, v] of [[272, 846, -16, -3], [275, 826, -14, -11], [287, 810, -9, -16]]) pen([[x, y], [x + u / 2, y + v / 2], [x + u, y + v]], 3, { p: k, c: DEEP, j: 0.2 });
+}
+
+window.seek = (t) => {
+  t = clamp(t, 0, 4); boil = Math.floor(t * 8) % 5; const s = state(t);
+  c.setTransform(DPR, 0, 0, DPR, 0, 0); c.globalAlpha = 1; c.globalCompositeOperation = "source-over";
+  paper(); awning(t); bulb(t, s); banner(t); counter(t); doodles(t); jar(t);
+  ruler(t, s); notes(t);
+  glassBack(t); chai(t, s); steam(t); 
+  froth(t, s); kettle(t, s); ripples(t, s); stream(t, s); glassFront(t, s);
+  const r = kettleRight(s); if (t > 0.4 && r > 706) console.error("kettle too close to the edge at " + t + ", " + r.toFixed(1));
+  if (s.level - s.froth * 0.45 - 8.5 < RIM - 10) console.error("chai over the rim at " + t);
+  window.info = { t, right: r, tip: [s.x, s.y], deg: s.deg, top: s.top, bot: s.bot, level: s.level, streamOn: s.on };
+};
+window.seek(0);
+if (location.hash === "#play") { const t0 = performance.now(), go = (n) => { window.seek(((n - t0) / 1000) % 4); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script></body></html>

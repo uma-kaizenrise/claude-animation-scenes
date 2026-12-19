@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Hand puppet theatre</title>
+<style>html,body{margin:0;overflow:hidden;background:#000}#c{display:block;width:720px;height:1280px}</style></head>
+<body><canvas id="c" width="720" height="1280"></canvas>
+<script type="module">
+import * as T from '/tools/three.module.js';
+// One world unit is one pixel on the plane z = 0, where the whole pour happens.
+const D = 1900, EYE = 480, PLAY = location.hash === '#play', SS = PLAY ? 1 : 2;
+const W = (px, py, z = 0) => [(px - 360) * (D - z) / D, 640 - EYE + (EYE - py) * (D - z) / D, z];
+const { sin, cos, PI, exp, min, max, abs, sqrt, hypot, floor, pow } = Math;
+const clamp = (x, a = 0, b = 1) => min(b, max(a, x)), mix = (a, b, f) => a + (b - a) * f;
+const ss = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const s5 = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * x * (x * (6 * x - 15) + 10); };
+const rng = (s) => () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const wav = (x) => .5 * sin(x) + .3 * sin(x * 2.13 + 1.7) + .2 * sin(x * 3.71 + 4.1);
+
+// ---------- timing ----------
+const DEG = PI / 180, MOUTH = [-196, 60], BAR = 190;
+const tilt = (t) => DEG * (28 * (s5(.33, .56, t) - s5(2.04, 2.27, t)) + 13 * exp(-8 * t) * cos(17 * t) * (1 - ss(.3, .45, t))
+  + (t > .53 ? 2.4 * exp(-8 * (t - .53)) * sin(26 * (t - .53)) : 0) - (t > 2.22 ? 4.5 * exp(-3.2 * (t - 2.22)) * sin(10 * (t - 2.22)) : 0)
+  + 1.3 * ss(2.5, 3.2, t) * sin((t - 2.5) * 2.1));
+const fall = (t) => exp(-9 * t) * (cos(10 * t) + sin(10 * t)) * (1 - ss(.28, .4, t));
+const tip = (t) => { const f = fall(t), d = ss(2.4, 3.2, t);
+  return [360 + 250 * f + d * 5 * sin((t - 2.4) * 1.7), 640 - 590 * f - 310 * s5(.68, 1.42, t) + (t > 1.38 ? 5 * exp(-5 * (t - 1.38)) * sin(13 * (t - 1.38)) : 0) + d * 6 * sin((t - 2.4) * 2.3)]; };
+const rot = (x, y, a) => [x * cos(a) - y * sin(a), x * sin(a) + y * cos(a)];
+const pose = (t, ta = t) => { const a = tilt(ta), p = tip(t), m = rot(...MOUTH, a); return { a, tx: p[0] - 360, ty: 640 - p[1], x: p[0] - 360 + 8 - m[0], y: 640 - p[1] - m[1] }; };
+const FLOOR = -400, GY0 = FLOOR + 15, GTOP = FLOOR + 200;
+const level = (t) => GY0 + (FLOOR + 170 - GY0) * mix(ss(.6, 2.12, t), clamp((t - .62) / 1.48), .7);
+const gOut = (y) => mix(58, 75, (y - FLOOR) / 200), gIn = (y) => gOut(y) - 6.5;
+
+// ---------- renderer, camera, light ----------
+const R = new T.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+R.setPixelRatio(1); R.setSize(720 * SS, 1280 * SS, false); R.shadowMap.enabled = true; R.shadowMap.type = T.PCFShadowMap;
+R.toneMapping = T.ACESFilmicToneMapping; R.toneMappingExposure = 1.02;
+const S = new T.Scene(), cam = new T.PerspectiveCamera(40, 720 / 1280, 600, 3200); S.background = new T.Color(0x050203);
+cam.position.set(0, 640 - EYE, D); { const n = 600, k = n / D; cam.projectionMatrix.makePerspective(-360 * k, 360 * k, EYE * k, (EYE - 1280) * k, n, 3200); cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert(); }
+const spot = new T.SpotLight(0xffe0b4, 6.6, 0, .265, .85, 0); spot.position.set(-520, 900, 1500); spot.castShadow = true;
+spot.shadow.mapSize.set(2048, 2048); spot.shadow.camera.near = 700; spot.shadow.camera.far = 3200; spot.shadow.bias = -.0006; spot.shadow.normalBias = 1.6; spot.shadow.radius = 5; S.add(spot, spot.target);
+const glow = new T.SpotLight(0xffe2b8, 3.6, 0, .13, .9, 0); glow.position.set(380, 700, 1500); glow.target.position.set(-10, -330, 0); S.add(glow, glow.target);
+const rim = new T.DirectionalLight(0xa9c0ff, 1.7); rim.position.set(700, 500, -260); S.add(rim);
+S.add(new T.HemisphereLight(0xffc9a0, 0x4a1c12, .74));
+const foot = [-250, 0, 250].map((x) => { const l = new T.PointLight(0xff9a3c, 1.5, 620, 0); l.position.set(x, -470, 260); S.add(l); return l; });
+const bulbL = new T.PointLight(0xffb457, 2.6, 560, 0); S.add(bulbL);
+const env = (() => { const s = new T.Scene(), box = (c, i, w, h, p) => { const m = new T.Mesh(new T.PlaneGeometry(w, h), new T.MeshBasicMaterial({ color: new T.Color(c).multiplyScalar(i), side: 2 })); m.position.set(...p); m.lookAt(0, 0, 0); s.add(m); };
+  s.add(new T.Mesh(new T.SphereGeometry(50), new T.MeshBasicMaterial({ color: 0x1b0d0c, side: 1 })));
+  box(0xffe6c0, 9, 9, 12, [-14, 13, 17]); box(0xfff2e0, 3.2, 2.2, 16, [17, 4, 12]); box(0xff3a20, .55, 14, 30, [-24, 0, -2]); box(0xff3a20, .5, 14, 30, [24, 0, -4]);
+  box(0x9a5426, .8, 40, 24, [0, -15, 6]); box(0x3c8c90, .35, 40, 20, [0, 6, -26]); for (let i = -3; i < 4; i++) box(0xffa040, 8, 1.1, 1.1, [i * 4, -11, 20]);
+  const g = new T.PMREMGenerator(R), e = g.fromScene(s, .012, .1, 100).texture; return e; })();
+
+// ---------- geometry helpers ----------
+const grid = (nu, nv, mat, shadow = 3, closed = false) => { const g = new T.BufferGeometry(), n = (nu + 1) * (nv + 1), uv = new Float32Array(n * 2), ix = [];
+  for (let j = 0, k = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) { uv[k++] = i / nu; uv[k++] = 1 - j / nv; }
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) { const a = j * (nu + 1) + i, b = a + nu + 1; ix.push(a, b, a + 1, a + 1, b, b + 1); }
+  g.setAttribute('position', new T.BufferAttribute(new Float32Array(n * 3), 3)); g.setAttribute('uv', new T.BufferAttribute(uv, 2)); g.setIndex(ix);
+  const m = new T.Mesh(g, mat); m.frustumCulled = false; m.castShadow = !!(shadow & 1); m.receiveShadow = !!(shadow & 2);
+  m.set = (f) => { const p = g.attributes.position.array; let k = 0; for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) { const q = f(i / nu, j / nv, i, j); p[k++] = q[0]; p[k++] = q[1]; p[k++] = q[2]; }
+    g.attributes.position.needsUpdate = true; g.computeVertexNormals();
+    if (closed) { const N = g.attributes.normal; for (let j = 0; j <= nv; j++) { const a = j * (nu + 1), b = a + nu, x = N.getX(a) + N.getX(b), y = N.getY(a) + N.getY(b), z = N.getZ(a) + N.getZ(b), l = hypot(x, y, z) || 1; N.setXYZ(a, x / l, y / l, z / l); N.setXYZ(b, x / l, y / l, z / l); } }
+    return m; };
+  m.tint = (f) => { const c = new Float32Array(n * 3); let k = 0; for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) { const q = f(i / nu, j / nv); c[k++] = q[0]; c[k++] = q[1]; c[k++] = q[2]; } g.setAttribute('color', new T.BufferAttribute(c, 3)); return m; };
+  return m; };
+// A tube along a curve that lies in the picture plane. path(v) gives [x, y, z], rad(v, u) the radius.
+const tube = (nv, nu, mat, shadow) => { const m = grid(nu, nv, mat, shadow, true); m.run = (path, rad, flat = 1) => { const P = []; for (let j = 0; j <= nv; j++) P.push(path(j / nv));
+  const F = P.map((p, j) => { const a = P[max(0, j - 1)], b = P[min(nv, j + 1)], l = hypot(b[0] - a[0], b[1] - a[1]) || 1; return [-(b[1] - a[1]) / l, (b[0] - a[0]) / l]; });
+  return m.set((u, v, i, j) => { const r = rad(v, u), a = u * 2 * PI, c = cos(a) * r, s = sin(a) * r * flat; return [P[j][0] + F[j][0] * c, P[j][1] + F[j][1] * c, P[j][2] + s]; }); }; return m; };
+const spline = (pts) => { const c = new T.CatmullRomCurve3(pts.map((p) => new T.Vector3(p[0], p[1], p[2] || 0)), false, 'centripetal'); return (v) => { const q = c.getPoint(clamp(v)); return [q.x, q.y, q.z]; }; };
+const lathe = (pts, mat, n = 72, smooth = 0) => { let p = pts.map((q) => new T.Vector2(...q)); if (smooth) p = new T.SplineCurve(p).getPoints(smooth).map((q) => new T.Vector2(max(0, q.x), q.y)); const m = new T.Mesh(new T.LatheGeometry(p, n), mat); m.castShadow = m.receiveShadow = true; return m; };
+const ball = (r, mat, x = 0, y = 0, z = 0) => { const m = new T.Mesh(new T.SphereGeometry(r, 32, 20), mat); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; return m; };
+const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d', { willReadFrequently: true })]; };
+const tex = (c, srgb = true, rep) => { const t = new T.CanvasTexture(c); if (srgb) t.colorSpace = T.SRGBColorSpace; t.anisotropy = 8; if (rep) { t.wrapS = t.wrapT = T.RepeatWrapping; t.repeat.set(...rep); } return t; };
+const phys = (o) => new T.MeshPhysicalMaterial({ side: 2, ...o }), metal = (o) => phys({ metalness: 1, envMap: env, ...o });
+const gold = metal({ color: 0xe0a23a, roughness: .36, envMapIntensity: 1.15 });
+const velvetNoise = (() => { const [c, g] = canvas(256, 256), r = rng(5), d = g.createImageData(256, 256); for (let i = 0; i < 65536; i++) { const v = 110 + r() * 90; d.data.set([v, v, v, 255], i * 4); } g.putImageData(d, 0, 0); return c; })();
+const velvet = (rep) => phys({ color: 0x86090f, roughness: .85, sheen: 1, sheenColor: new T.Color(0xff4a3a), sheenRoughness: .38, bumpMap: tex(velvetNoise, false, rep), bumpScale: .7 });
+
+// ---------- painted backdrop ----------
+const wood = (w, h, base, seed, planks, dir = 0) => { const [c, g] = canvas(w, h), r = rng(seed); g.fillStyle = base; g.fillRect(0, 0, w, h); if (dir) { g.translate(w, 0); g.rotate(PI / 2); [w, h] = [h, w]; }
+  const ph = h / planks; for (let p = 0; p < planks; p++) { g.fillStyle = 'rgba(' + (r() < .5 ? '255,190,120,' : '20,5,0,') + (.05 + r() * .12) + ')'; g.fillRect(0, p * ph, w, ph);
+    for (let i = 0; i < 46; i++) { const y = p * ph + r() * ph, a = 2 + r() * 5, f = .004 + r() * .006, q = r() * 9; g.strokeStyle = 'rgba(' + (r() < .65 ? '30,8,0,' : '255,205,140,') + (.06 + r() * .2) + ')'; g.lineWidth = .6 + r() * 1.8; g.beginPath(); for (let x = 0; x <= w; x += 16) g.lineTo(x, clamp(y + a * sin(x * f + q), p * ph + 1, p * ph + ph - 1)); g.stroke(); }
+    g.fillStyle = 'rgba(8,2,0,.8)'; g.fillRect(0, p * ph, w, 2.5); g.fillStyle = 'rgba(255,210,150,.25)'; g.fillRect(0, p * ph + 2.5, w, 1.5); } return c; };
+const paint = (() => { const k = 1.6, [c, g] = canvas(800 * k, 1040 * k), r = rng(77); g.scale(k, k); g.translate(40, 20);
+  let q = g.createLinearGradient(0, 0, 0, 1000); q.addColorStop(0, '#173f47'); q.addColorStop(.45, '#347a78'); q.addColorStop(.8, '#2a6366'); q.addColorStop(1, '#12333a'); g.fillStyle = q; g.fillRect(-40, -20, 800, 1040);
+  q = g.createRadialGradient(340, 600, 30, 340, 600, 420); q.addColorStop(0, 'rgba(226,196,130,.5)'); q.addColorStop(.5, 'rgba(120,160,130,.22)'); q.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = q; g.fillRect(-40, -20, 800, 1040);
+  const dab = (n, x0, y0, w, h, cols, len, wd, al) => { for (let i = 0; i < n; i++) { const x = x0 + r() * w, y = y0 + r() * h, a = -.5 + r() * 1; g.strokeStyle = cols[floor(r() * cols.length)]; g.globalAlpha = al * (.4 + r()); g.lineWidth = wd * (.5 + r()); g.lineCap = 'round'; g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + len * .2 * (r() - .5), y + len * .5, x + a * len * .3, y + len * (.6 + r() * .6)); g.stroke(); } g.globalAlpha = 1; };
+  dab(2600, -40, 0, 800, 1000, ['#4d9890', '#1d5058', '#2c7370', '#6fae9a', '#174049', '#86b59a'], 34, 9, .12);
+  for (let x = 20; x < 720; x += 76) { g.strokeStyle = 'rgba(8,30,36,.5)'; g.lineWidth = 2.6; g.beginPath(); for (let y = 200; y < 1000; y += 20) g.lineTo(x + wav(y * .02 + x) * 1.6, y); g.stroke(); g.strokeStyle = 'rgba(160,215,190,.2)'; g.lineWidth = 1.6; g.beginPath(); for (let y = 200; y < 1000; y += 20) g.lineTo(x + 3 + wav(y * .02 + x) * 1.6, y); g.stroke(); }
+  // painted shelves, kept to the two sides
+  const shelf = (x, y, w) => { g.fillStyle = 'rgba(6,24,28,.45)'; g.fillRect(x + 4, y + 10, w, 20); g.fillStyle = '#6b4022'; g.fillRect(x, y, w, 12); g.fillStyle = '#a56c3a'; g.fillRect(x, y, w, 4); };
+  const tin = (x, y, w, h, a, b) => { const l = g.createLinearGradient(x, 0, x + w, 0); l.addColorStop(0, b); l.addColorStop(.35, a); l.addColorStop(1, b); g.fillStyle = l; g.fillRect(x, y - h, w, h); g.fillStyle = 'rgba(255,235,190,.3)'; g.fillRect(x, y - h, w, 5); g.fillStyle = 'rgba(10,20,20,.3)'; g.fillRect(x, y - h * .45, w, h * .16); };
+  shelf(90, 640, 170); tin(150, 640, 36, 62, '#b5552f', '#5f2718'); tin(194, 640, 28, 44, '#c99a45', '#6f4d1d'); tin(228, 640, 24, 34, '#8fb3a0', '#3c6258');
+  shelf(470, 760, 170); tin(486, 760, 34, 54, '#c99a45', '#6f4d1d'); tin(528, 760, 34, 70, '#b5552f', '#5f2718'); tin(570, 760, 28, 46, '#8fb3a0', '#3c6258');
+  // painted awning with scallops
+  for (let i = 0; i < 12; i++) { const x = -20 + i * 64, w = 64, col = i % 2 ? ['#d9b36a', '#8e6a30'] : ['#a8402a', '#5c1c14']; g.fillStyle = 'rgba(5,20,26,.4)'; g.beginPath(); g.arc(x + w / 2 + 6, 232, w / 2, 0, PI); g.fill(); const l = g.createLinearGradient(0, 90, 0, 262); l.addColorStop(0, col[1]); l.addColorStop(.7, col[0]); l.addColorStop(1, col[1]); g.fillStyle = l; g.beginPath(); g.moveTo(x, 60); g.lineTo(x, 220); g.arc(x + w / 2, 220, w / 2, PI, 0, true); g.lineTo(x + w, 60); g.fill(); g.strokeStyle = 'rgba(255,230,180,.35)'; g.lineWidth = 2; g.beginPath(); g.arc(x + w / 2, 216, w / 2 - 4, PI * .95, PI * .05, true); g.stroke(); }
+  dab(700, -40, 60, 800, 170, ['#f1d596', '#7c2a1c', '#c98a45', '#4a1610'], 26, 6, .12); dab(500, -40, 860, 800, 140, ['#0b2329', '#17434a'], 30, 12, .25);
+  for (let i = 0; i < 900; i++) { g.fillStyle = r() < .5 ? 'rgba(240,235,200,.09)' : 'rgba(0,12,18,.12)'; g.fillRect(-40 + r() * 800, r() * 1000, 1 + r() * 2.4, 1 + r() * 2.4); }
+  for (const y of [350, 675]) { g.fillStyle = 'rgba(0,15,20,.18)'; g.fillRect(-40, y, 800, 2); g.fillStyle = 'rgba(235,240,210,.12)'; g.fillRect(-40, y + 2, 800, 2); } return c; })();
+const weave = (() => { const [c, g] = canvas(64, 64), d = g.createImageData(64, 64); for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) { const v = 128 + 60 * (sin(x * PI / 4) * ((y >> 3) & 1 ? 1 : -1)) + 50 * sin(y * PI / 4); d.data.set([v, v, v, 255], (y * 64 + x) * 4); } g.putImageData(d, 0, 0); return c; })();
+const back = grid(70, 80, phys({ map: tex(paint), roughness: .92, bumpMap: tex(weave, false, [34, 44]), bumpScale: .8 }), 2); S.add(back);
+
+// ---------- curtains, swags, fringe, tassels ----------
+const strands = (n, len, mat = gold, r = 1.5) => { const g = new T.CylinderGeometry(r, r * .75, len, 5); g.translate(0, -len / 2, 0); const m = new T.InstancedMesh(g, mat, n); m.frustumCulled = false; m.castShadow = m.receiveShadow = true; S.add(m); return m; };
+const O = new T.Object3D(), put = (m, i, p, rz = 0, sc = 1, rx = 0) => { O.position.set(p[0], p[1], p[2]); O.rotation.set(rx, 0, rz); typeof sc === 'number' ? O.scale.setScalar(sc) : O.scale.set(...sc); O.updateMatrix(); m.setMatrixAt(i, O.matrix); m.instanceMatrix.needsUpdate = true; };
+const tassel = (s = 1) => { const g = new T.Group(), sk = grid(60, 14, gold, 3, true).set((u, v) => { const a = u * 2 * PI, r = mix(9, 15, pow(v, .6)) + 1.5 * cos(a * 15) * ss(0, .2, v); return [r * cos(a), -16 - v * 46 - 2 * cos(a * 15) * v, r * sin(a)]; });
+  const h = lathe([[0, 14], [5, 12], [5, 8], [11, 5], [13, -3], [11, -10], [7, -13], [10, -16], [10, -19], [0, -20]], gold, 32, 40); g.add(sk, h); g.scale.setScalar(s); S.add(g); return g; };
+const NF = 130, ZC = -190, ZS = -120;
+const curtain = (side) => { const m = grid(150, 90, velvet([6, 14])), braid = tube(90, 8, gold), fr = strands(NF, 17, gold, 1.3), rope = tube(40, 10, gold), ts = tassel(.95); S.add(m, braid, rope);
+  const ed = (py, t) => { const top = clamp((py - 20) / 705), k = py < 725 ? 46 + 100 * pow(max(0, cos(top * PI / 2)), .75) : 46 + 44 * pow(ss(725, 1000, py), .7);
+    const open = 150 * exp(-7.5 * t) * cos(5.5 * t) * (1 - ss(.6, 1.1, t)), sw = 7 * exp(-2.2 * t) * sin(13 * t - py * .006) + 1.6 * sin(t * 1.5 + py * .004 + side); return k + open * (1 - .35 * exp(-pow((py - 725) / 120, 2))) + sw * (1 - exp(-pow((py - 725) / 90, 2))); };
+  const at = (u, py, t) => { const e = ed(py, t), pin = exp(-pow((py - 725) / 70, 2)), x = mix(-34, e, u), f = u * 6.2 + .12 * sin(py * .009 + u * 5), c = sin(f * 2 * PI), z = ZC + mix(23, 9, pin) * (c + .28 * sin(f * 4 * PI + 1 + py * .003)) + 10 * pin * sin(u * PI) + 4 * exp(-3 * t) * sin(9 * t + u * 9 + py * .01);
+    return W(side < 0 ? x + 1.5 * cos(f * 2 * PI) : 720 - x - 1.5 * cos(f * 2 * PI), py, z); };
+  return (t) => { m.set((u, v) => at(u, mix(-20, 992, v), t)); braid.run((v) => { const p = at(1, mix(-20, 988, v), t); p[2] += 3; return p; }, (v) => 3 + .9 * sin(v * 520));
+    for (let i = 0; i < NF; i++) { const py = mix(30, 975, i / NF), p = at(1, py, t); p[2] += 2; put(fr, i, p, -side * (.75 + .15 * sin(i * 1.7) + .1 * sin(t * 3 + i * .3))); }
+    const a = at(0, 716, t), b = at(1, 728, t); rope.run((v) => [mix(a[0], b[0] - side * 4, v), mix(a[1], b[1], v) - 10 * sin(v * PI), ZC + 24 + 16 * sin(v * PI)], (v, u) => 5.5 + 1.3 * sin(v * 90 + u * 2 * PI));
+    const q = W(side < 0 ? 50 : 670, 744, ZC + 40); ts.position.set(...q); ts.rotation.z = .12 * exp(-1.5 * t) * sin(8 * t) + .02 * sin(t * 2); }; };
+const curtains = [curtain(-1), curtain(1)];
+const swags = [0, 1].map((k) => { const m = grid(90, 70, velvet([5, 3])), braid = tube(100, 8, gold), n = 118, fr = strands(n, 21, gold, 1.5); S.add(m, braid);
+  const at = (u, v, t) => { const b = pow(4 * u * (1 - u), .62), sway = 3 * exp(-2.5 * t) * sin(10 * t + k * 2) + .8 * sin(t * 1.4 + k), py = -14 + v * (40 + (76 + sway) * b), z = ZS + (4 + 13 * b) * sin(v * 2 * PI * 4.3 + .5 * sin(u * PI) - 1) + 22 * b * sin(v * PI * .8); return W(k * 360 + u * 360, py, z); };
+  return (t) => { m.set((u, v) => at(u, v, t)); braid.run((v) => { const p = at(v, 1, t); p[2] += 3; return p; }, (v) => 3.4 + sin(v * 400)); for (let i = 0; i < n; i++) { const p = at((i + .5) / n, 1, t); put(fr, i, p, .07 * sin(i * 2.3) + .05 * sin(t * 3 + i * .2)); } }; });
+const pelmet = grid(120, 6, velvet([8, 1])).set((u, v) => W(u * 740 - 10, -20 + v * 70, ZS - 22 + 5 * sin(u * 170))); S.add(pelmet);
+const tas = [0, 360, 720].map((x) => [tassel(1.25), x]);
+
+// ---------- counter, sign, carved stage edge, footlights ----------
+const floorT = tex(wood(1024, 512, '#8a4d24', 31, 5)), floor_ = new T.Mesh(new T.PlaneGeometry(1000, 330), phys({ map: floorT, roughness: .42, envMap: env, envMapIntensity: .35, bumpMap: floorT, bumpScale: 1.2 })); floor_.rotation.x = -PI / 2; floor_.position.set(0, FLOOR, -80); floor_.receiveShadow = true; S.add(floor_);
+const lipT = tex(wood(1024, 64, '#9c5c2c', 8, 1)), lip = tube(2, 24, phys({ map: lipT, roughness: .4, envMap: env, envMapIntensity: .5 })); lip.run((v) => [mix(500, -500, v), FLOOR - 10, 84], () => 10); S.add(lip);
+const frontT = tex(wood(1400, 260, '#5a2a17', 12, 12, 1)), front = new T.Mesh(new T.PlaneGeometry(1000, 170), phys({ map: frontT, roughness: .55, bumpMap: frontT, bumpScale: 2 })); front.position.set(0, FLOOR - 95, 80); front.receiveShadow = true; S.add(front);
+const relief = (() => { const k = 2, w = 720 * k, h = 112 * k, [c, g] = canvas(w, h); g.fillStyle = '#000'; g.fillRect(0, 0, w, h); g.scale(k, k); g.globalCompositeOperation = 'lighten'; g.lineCap = g.lineJoin = 'round';
+  const ridge = (f, wd, hi = 1) => { for (let i = 0; i < 12; i++) { const e = i / 12, v = floor(255 * hi * sqrt(1 - (1 - e) * (1 - e))); g.strokeStyle = 'rgb(' + v + ',' + v + ',' + v + ')'; g.lineWidth = wd * (1 - e); g.beginPath(); f(g); g.stroke(); } };
+  const leaf = (x, y, a, l, wd) => ridge((g) => { g.moveTo(x, y); g.quadraticCurveTo(x + cos(a) * l * .5 - sin(a) * l * .22, y + sin(a) * l * .5 + cos(a) * l * .22, x + cos(a) * l, y + sin(a) * l); }, wd, .9);
+  for (const y of [5, 107]) ridge((g) => { g.moveTo(-5, y); g.lineTo(725, y); }, 9, .85);
+  for (let x = 6; x < 720; x += 12) { ridge((g) => { g.moveTo(x, 17); g.lineTo(x, 17.1); }, 9); ridge((g) => { g.moveTo(x, 95); g.lineTo(x, 95.1); }, 8); }
+  for (let m = 0; m < 4; m++) { const X = 90 + m * 180; for (const s of [-1, 1]) { ridge((g) => { for (let i = 0; i <= 60; i++) { const e = i / 60, a = PI + e * PI * 3.1, r = 25 * (1 - e * .86); g.lineTo(X + s * (44 + r * cos(a)), 57 + r * sin(a)); } }, 8.5); ridge((g) => { g.moveTo(X + s * 19, 57); g.quadraticCurveTo(X + s * 14, 86, X + s * 52, 85); g.quadraticCurveTo(X + s * 80, 84, X + s * 90, 60); }, 8);
+      for (let i = 0; i < 5; i++) leaf(X + s * (62 + i * 5), 82 - i * 4, s > 0 ? -1.1 + i * .16 : PI + 1.1 - i * .16, 24 - i * 2, 7); leaf(X + s * 70, 44, s > 0 ? -.6 : PI + .6, 20, 7); ridge((g) => { g.moveTo(X + s * 44, 57); g.lineTo(X + s * 44, 57.1); }, 12); }
+    for (let i = -3; i <= 3; i++) ridge((g) => { g.moveTo(X, 80); g.lineTo(X + i * 6.5, 33 + abs(i) * 4.4); }, 8 - abs(i) * .6); ridge((g) => { g.moveTo(X, 82); g.lineTo(X, 82.1); }, 14); ridge((g) => { g.moveTo(X + 90, 34); g.lineTo(X + 90, 80); }, 8); ridge((g) => { g.moveTo(X + 90, 57); g.lineTo(X + 90, 57.1); }, 17); }
+  const s = g.getImageData(0, 0, w, h).data, H = (x, y) => s[(clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1)) * 4], [nc, ng] = canvas(w, h), nd = ng.createImageData(w, h), [cc, cg] = canvas(w, h), cd = cg.createImageData(w, h), [mc, mg] = canvas(w, h), md = mg.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4, dx = (H(x + 1, y) - H(x - 1, y)) / 60, dy = (H(x, y + 1) - H(x, y - 1)) / 60, l = hypot(dx, dy, 1), v = H(x, y) / 255, f = ss(.12, .5, v), gr = .85 + .15 * sin(y * .5 + wav(x * .02) * 5);
+    nd.data.set([127 - 127 * dx / l, 127 + 127 * dy / l, 127 + 127 / l, 255], i); cd.data.set([mix(74 * gr, 228, f) * mix(.75, 1, v), mix(22 * gr, 165, f) * mix(.7, 1, v), mix(14 * gr, 66, f) * mix(.65, 1, v), 255], i); md.data.set([255, 255, 255 * f, 255], i); }
+  ng.putImageData(nd, 0, 0); cg.putImageData(cd, 0, 0); mg.putImageData(md, 0, 0); return [cc, nc, mc]; })();
+const E0 = W(0, 1172, 118), E1 = W(720, 1284, 118), edge = new T.Mesh(new T.PlaneGeometry(E1[0] - E0[0], E0[1] - E1[1]), phys({ map: tex(relief[0]), normalMap: tex(relief[1], false), metalnessMap: tex(relief[2], false), metalness: .85, roughness: .36, envMap: env, envMapIntensity: 2.6 })); edge.position.set(0, (E0[1] + E1[1]) / 2, 118); S.add(edge);
+const ledge = new T.Mesh(new T.PlaneGeometry(1000, 50), phys({ color: 0x3a1a0e, roughness: .6 })); ledge.rotation.x = -PI / 2; ledge.position.set(0, E0[1], 98); S.add(ledge);
+const lampM = new T.ShaderMaterial({ vertexShader: 'varying vec3 n; void main(){ n = normalize(normalMatrix * normal); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }', fragmentShader: 'varying vec3 n; void main(){ float f = pow(abs(normalize(n).z), 1.4); gl_FragColor = vec4(mix(vec3(.93,.45,.1), vec3(1.,.93,.7), f), 1.); }' }), cupM = metal({ color: 0xd08a34, roughness: .3 });
+for (let i = 0; i < 8; i++) { const p = W(45 + i * 90, 1172, 104), c = lathe([[0, 0], [13, 0], [14, 3], [7, 6], [8, 9], [15, 15], [16, 19], [13, 18]], cupM, 28, 36); c.position.set(...p); c.castShadow = false; const b = ball(10.5, lampM, p[0], p[1] + 25, p[2]); b.castShadow = false; S.add(c, b); }
+const sign = (() => { const [c, g] = canvas(960, 264); const fr = (x, r) => { g.beginPath(); g.roundRect(x, x, 960 - 2 * x, 264 - 2 * x, r); }; g.fillStyle = '#7a4a16'; g.fillRect(0, 0, 960, 264); fr(0, 0); g.fillStyle = '#c98f35'; g.fill(); fr(14, 20); g.fillStyle = '#123f44'; g.fill(); fr(26, 14); g.strokeStyle = '#e8bd62'; g.lineWidth = 4; g.stroke();
+  g.font = '190px "Phosphate", "Copperplate", serif'; g.textAlign = 'center'; g.textBaseline = 'alphabetic'; g.letterSpacing = '26px'; g.lineJoin = 'round'; g.fillStyle = '#071d20'; g.fillText('CHAI', 501, 208); g.strokeStyle = '#8a2413'; g.lineWidth = 16; g.strokeText('CHAI', 493, 200); const q = g.createLinearGradient(0, 60, 0, 205); q.addColorStop(0, '#ffe9b0'); q.addColorStop(.5, '#f6b84a'); q.addColorStop(1, '#d98124'); g.fillStyle = q; g.fillText('CHAI', 493, 200);
+  for (const x of [70, 890]) { g.fillStyle = '#e8bd62'; g.beginPath(); for (let i = 0; i < 16; i++) { const a = i * PI / 8, r = i % 2 ? 13 : 32; g.lineTo(x + r * cos(a), 132 + r * sin(a)); } g.fill(); } return c; })();
+const board = new T.Mesh(new T.BoxGeometry(236, 65, 8), [0, 1, 2, 3, 4, 5].map((i) => phys(i === 4 ? { map: tex(sign), roughness: .8 } : { color: 0x9a6420, roughness: 1 }))); board.position.set(...W(360, 1114, 90)); board.receiveShadow = board.castShadow = true; S.add(board);
+
+// ---------- jar of biscuits and bulb ----------
+const glassM = (o = {}) => phys({ color: 0xffffff, roughness: .04, transmission: 1, thickness: 4, ior: 1.32, envMap: env, envMapIntensity: 1.5, specularIntensity: 1, side: 0, ...o });
+const jar = new T.Group(); jar.position.set(...W(122, 1030, -20)); jar.position.y = FLOOR; S.add(jar);
+{ const b = lathe([[0, 2], [40, 2], [44, 6], [45, 20], [45, 78], [41, 88], [34, 93], [34, 99]], glassM({ color: 0xf2fff8 }), 64, 60); b.castShadow = false; jar.add(b); const lid = lathe([[0, 120], [8, 119], [9, 113], [5, 110], [30, 108], [38, 105], [39, 96], [36, 95]], metal({ color: 0xc23a22, roughness: .35, metalness: .7 }), 48); jar.add(lid);
+  const r = rng(9), bm = phys({ color: 0xd69a52, roughness: .75, sheen: .4, sheenColor: new T.Color(0xffd79a) }), prof = [[0, 4.6], [12, 4.4], [16.5, 2.6], [17.5, 0], [16, -2.6], [0, -3.4]];
+  for (let l = 0; l < 10; l++) for (let i = 0; i < 4; i++) { const a = i * PI / 2 + l * .5 + r() * .3, m = lathe(prof, bm, 26); m.position.set(22 * cos(a), 9 + l * 7.7 + r() * 2, 22 * sin(a)); m.rotation.set((r() - .5) * .45, r() * 6, (r() - .5) * .45); jar.add(m); } }
+const bulb = new T.Group(); S.add(bulb); { const g = lathe([[0, -26], [10, -24], [19, -14], [21, -2], [17, 11], [10, 22], [8, 28]], lampM, 40, 40); g.castShadow = false; const h = lathe([[9, 26], [10, 30], [10, 44], [6, 50], [2, 56]], phys({ color: 0x17120f, roughness: .3, clearcoat: 1 }), 30); bulb.add(g, h); const cord = tube(1, 8, phys({ color: 0x120d0b, roughness: .6 })); cord.run((v) => [0, 54 + v * 420, 0], () => 1.9); bulb.add(cord); }
+
+// ---------- kettle ----------
+const K = new T.Group(); S.add(K);
+const spun = (() => { const [c, g] = canvas(512, 1024), r = rng(3); g.fillStyle = '#808080'; g.fillRect(0, 0, 512, 1024); for (let i = 0; i < 900; i++) { const v = r() < .5 ? 60 : 200; g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',' + r() * .22 + ')'; g.fillRect(0, r() * 1024, 512, .7 + r() * 2); } for (let i = 0; i < 60; i++) { g.strokeStyle = 'rgba(30,30,30,' + r() * .3 + ')'; g.lineWidth = .8; g.beginPath(); const x = r() * 512, y = r() * 1024; g.moveTo(x, y); g.lineTo(x + 30 * (r() - .5), y + 30 * (r() - .5)); g.stroke(); } return c; })();
+const alu = metal({ color: 0xd9dade, roughness: .27, envMapIntensity: 1.25, bumpMap: tex(spun, false), bumpScale: .5, vertexColors: true, anisotropy: .35 }), alu2 = metal({ color: 0xd9dade, roughness: .25, envMapIntensity: 1.25 }), bakelite = phys({ color: 0x0c0b0c, roughness: .28, clearcoat: 1, clearcoatRoughness: .15, envMap: env, envMapIntensity: .8 });
+const prof = new T.SplineCurve([[90, -84], [101, -81], [117, -62], [126, -34], [125, -6], [113, 22], [93, 42], [74, 53], [68, 57]].map((p) => new T.Vector2(...p)));
+const body = grid(120, 80, alu, 3, true).set((u, v) => { const p = prof.getPoint(v), a = u * 2 * PI, n = 1 + .006 * wav(a * 2 + v * 7) * sin(v * PI) + .004 * sin(a * 5 + v * 11) * sin(v * PI); return [p.x * n * cos(a), p.y, p.x * n * sin(a)]; }).tint((u, v) => { const s = .42 + .58 * ss(-.02, .34, v + .05 * wav(u * 19)), w = ss(.55, .0, v); return [s, s * (1 - .1 * w), s * (1 - .22 * w)]; });
+K.add(body, lathe([[0, -84], [90, -84]], alu2, 60)); const ring = (r, y, w) => { const m = new T.Mesh(new T.TorusGeometry(r, w, 10, 90), alu2); m.rotation.x = PI / 2; m.position.y = y; m.castShadow = true; K.add(m); }; ring(96, -83, 3); ring(71, 55.5, 3.4); ring(119.5, 10, 1.5);
+K.add(lathe([[72, 57], [73, 61], [69, 64], [58, 69], [40, 78], [20, 84], [0, 86]], alu2, 80, 50), lathe([[0, 85], [12, 85], [10, 89], [7, 93], [9, 97], [15, 101], [16, 107], [12, 113], [0, 115]], bakelite, 40, 50));
+const spP = spline([[-70, -50], [-112, -42], [-143, -14], [-155, 20], [-168, 47], [-196, 60]]), spR = (v) => mix(34, 14, pow(v, .62)) + 2.2 * ss(.95, 1, v);
+const spout = tube(70, 40, alu2).run(spP, spR); K.add(spout); const inner = tube(20, 30, phys({ color: 0x2a1c14, roughness: .7 }), 0).run((v) => spP(.75 + .245 * v), (v) => spR(.75 + .245 * v) - 2.2); K.add(inner);
+const hoop = (a) => [93 * cos(a), 44 + 94 * pow(sin(a), .85), 0]; K.add(tube(60, 12, alu2).run((v) => hoop(PI * mix(.004, .996, v)), () => 4.2), tube(60, 18, bakelite).run((v) => hoop(PI * mix(.17, .83, v)), (v) => 10 * pow(min(1, sin(v * PI) * 7), .4) + .8 * sin(v * 60)));
+for (const s of [-1, 1]) { const e = new T.Mesh(new T.TorusGeometry(8, 3.2, 10, 24), alu2); e.position.set(s * 95, 46, 0); e.castShadow = true; K.add(e, ball(4.5, alu2, s * 89, 38, 6)); }
+
+// ---------- the puppeteer's hand, sculpted as a distance field and meshed once ----------
+const rig = new T.Group(); S.add(rig);
+const barT = tex(wood(512, 64, '#a8662e', 4, 1)), bar = tube(30, 20, phys({ map: barT, roughness: .35, clearcoat: .5, envMap: env, envMapIntensity: .5 })).run((v) => [mix(-122, 122, v), 0, 0], (v) => 8.5); rig.add(bar); for (const s of [-1, 1]) { const k = lathe([[0, 0], [10, 0], [11, 4], [9, 8], [12, 13], [10, 20], [0, 24]], gold, 30, 40); k.position.x = s * 118; k.rotation.z = -s * PI / 2; rig.add(k); }
+const hand = (() => { const FG = [[-35, 45, 10, 11.6, 4, 1], [-11.5, 49, 12, 12, 0, 1.04], [12, 46, 11, 11.6, 1, 1], [34, 39, 7, 10.2, 5, .88]].map(([x, my, mz, r, py, k]) => ({ x, py, s: [[x * .95, my, mz, x, py, 28 * k, r * 1.04, r], [x, py, 28 * k, x * .99, -20 * k, 17 * k, r, r * .92], [x * .99, -20 * k, 17 * k, x * .97, -23 * k, -7, r * .92, r * .82]], mc: [x * .95, my, mz - 1, x * .55 + 1, 108, -5, r * 1.02, 13], tn: [x * .95, my + 4, mz + 9, x * .5, 100, 8, 3.4, 2.4] }));
+  const TH = [[-20, 98, -4, -45, 62, 4, 16, 13.5], [-45, 62, 4, -61, 34, 15, 13.5, 11.6], [-61, 34, 15, -86, 14, 17, 11.8, 9.4]];
+  const seg = (x, y, z, s) => { const bx = s[3] - s[0], by = s[4] - s[1], bz = s[5] - s[2], px = x - s[0], py = y - s[1], pz = z - s[2], h = clamp((px * bx + py * by + pz * bz) / (bx * bx + by * by + bz * bz)); return hypot(px - bx * h, py - by * h, pz - bz * h) - mix(s[6], s[7], h); };
+  const sm = (a, b, k) => { const h = max(k - abs(a - b), 0) / k; return min(a, b) - h * h * k * .25; };
+  const df = (x, y, z) => { let F = 1e9, P = 1e9; for (const f of FG) { let d = sm(sm(seg(x, y, z, f.s[0]), seg(x, y, z, f.s[1]), 5), seg(x, y, z, f.s[2]), 5); const e = y - f.py - 2; if (z > 8 && abs(e) < 14) { const q = e + .035 * (x - f.x) * (x - f.x); d += .42 * exp(-q * q / 22) * (.5 + .5 * cos(q * 1.9 + f.x)); } d = sm(d, hypot(x - f.x, y - f.py - 1, z - f.s[1][2] - 1.2) - f.s[0][7] * .98, 6); F = sm(F, d, 2.2); P = sm(P, seg(x, y, z, f.mc), 12); P = sm(P, seg(x, y, z, f.tn), 7); P = sm(P, hypot(x - f.s[0][0], y - f.s[0][1], z - f.s[0][2] - 2.5) - f.s[0][6] * .98, 9); }
+    P = sm(P, seg(x, y, z, [0, 96, -6, 0, 150, -8, 27, 25]), 16); let t = sm(sm(seg(x, y, z, TH[0]), seg(x, y, z, TH[1]), 9), seg(x, y, z, TH[2]), 4); const e = hypot(x + 61, y - 34) - 1; if (z > 14 && e < 12) t += .5 * exp(-e * e / 30) * (.5 + .5 * cos((x * .75 + y * .62) * 1.8)); P = sm(P, t, 13); return sm(F, P, 8); };
+  const h = 1.35, o = [-102, -40, -40], n = [118, 118, 68], f = new Float32Array(n[0] * n[1] * n[2]), id = new Int32Array(f.length).fill(-1), I = (i, j, k) => i + n[0] * (j + n[1] * k), pos = [], nor = [], col = [], ix = [];
+  for (let k = 0; k < n[2]; k++) for (let j = 0; j < n[1]; j++) for (let i = 0; i < n[0]; i++) f[I(i, j, k)] = df(o[0] + i * h, o[1] + j * h, o[2] + k * h);
+  const C = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]], Ed = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+  for (let k = 0; k < n[2] - 1; k++) for (let j = 0; j < n[1] - 1; j++) for (let i = 0; i < n[0] - 1; i++) { const v = C.map((c) => f[I(i + c[0], j + c[1], k + c[2])]); let q = 0, X = 0, Y = 0, Z = 0; if (min(...v) > 0 || max(...v) < 0) continue; for (const [a, b] of Ed) if (v[a] < 0 !== v[b] < 0) { const e = v[a] / (v[a] - v[b]); X += mix(C[a][0], C[b][0], e); Y += mix(C[a][1], C[b][1], e); Z += mix(C[a][2], C[b][2], e); q++; } if (!q) continue;
+    const x = o[0] + (i + X / q) * h, y = o[1] + (j + Y / q) * h, z = o[2] + (k + Z / q) * h, g = .7; let a = df(x + g, y, z) - df(x - g, y, z), b = df(x, y + g, z) - df(x, y - g, z), c = df(x, y, z + g) - df(x, y, z - g); const l = hypot(a, b, c) || 1; a /= l; b /= l; c /= l; id[I(i, j, k)] = pos.length / 3; pos.push(x, y, z); nor.push(a, b, c);
+    const ao = clamp(df(x + a * 7, y + b * 7, z + c * 7) / 7) * .6 + .4 * clamp(df(x + a * 2.5, y + b * 2.5, z + c * 2.5) / 2.5); let kn = 0; for (const F of FG) kn = max(kn, exp(-(pow(x - F.x, 2) + pow(y - F.py, 2)) / 90) * .8, exp(-(pow(x - F.s[0][0], 2) + pow(y - F.s[0][1], 2)) / 130) * .55); kn = max(kn, exp(-(pow(x + 61, 2) + pow(y - 34, 2)) / 80) * .6);
+    const s = mix(.3, 1, pow(ao, 1.1)) * (1 + .05 * wav(x * .3 + y * .2)), L = [.43, .21, .115]; col.push(L[0] * s * (1 - .16 * kn) * mix(1.1, 1, ao), L[1] * s * (1 - .38 * kn), L[2] * s * (1 - .4 * kn)); }
+  const quad = (a, b, c, d) => { const A = id[a], B = id[b], Cc = id[c], E = id[d]; if (min(A, B, Cc, E) < 0) return; const p = (q, m) => pos[q * 3 + m], u = [0, 1, 2].map((m) => p(Cc, m) - p(A, m)), v = [0, 1, 2].map((m) => p(E, m) - p(B, m)), w = (u[1] * v[2] - u[2] * v[1]) * nor[A * 3] + (u[2] * v[0] - u[0] * v[2]) * nor[A * 3 + 1] + (u[0] * v[1] - u[1] * v[0]) * nor[A * 3 + 2]; w > 0 ? ix.push(A, B, Cc, A, Cc, E) : ix.push(A, Cc, B, A, E, Cc); };
+  for (let k = 1; k < n[2] - 1; k++) for (let j = 1; j < n[1] - 1; j++) for (let i = 1; i < n[0] - 1; i++) { const s = f[I(i, j, k)] < 0; if (s !== f[I(i + 1, j, k)] < 0) quad(I(i, j - 1, k - 1), I(i, j, k - 1), I(i, j, k), I(i, j - 1, k)); if (s !== f[I(i, j + 1, k)] < 0) quad(I(i - 1, j, k - 1), I(i, j, k - 1), I(i, j, k), I(i - 1, j, k)); if (s !== f[I(i, j, k + 1)] < 0) quad(I(i - 1, j - 1, k), I(i, j - 1, k), I(i, j, k), I(i - 1, j, k)); }
+  const g = new T.BufferGeometry(); g.setAttribute('position', new T.Float32BufferAttribute(pos, 3)); g.setAttribute('normal', new T.Float32BufferAttribute(nor, 3)); g.setAttribute('color', new T.Float32BufferAttribute(col, 3)); g.setIndex(ix);
+  const m = new T.Mesh(g, phys({ vertexColors: true, roughness: .5, sheen: .5, sheenColor: new T.Color(0xff8a5c), sheenRoughness: .5, envMap: env, envMapIntensity: .3, side: 0 })); m.castShadow = m.receiveShadow = true; m.frustumCulled = false; rig.add(m);
+  const nail = ball(1, phys({ color: 0xe0ab94, roughness: .25, clearcoat: .8, envMap: env, envMapIntensity: .5 }), -82.5, 20, 25.6); nail.scale.set(8, 6, 2.4); nail.rotation.set(-.62, -.1, .65); rig.add(nail); return m; })();
+const sleeve = tube(70, 56, phys({ color: 0x1b1820, roughness: .75, sheen: 1, sheenColor: new T.Color(0xbdb4cc), sheenRoughness: .4, bumpMap: tex(velvetNoise, false, [4, 12]), bumpScale: .5 })); S.add(sleeve);
+const cordM = phys({ color: 0xf3e4c4, roughness: .7, emissive: 0x3a2c18 }), strings = [[-95, 52, -104], [95, 52, 108], [-160, 46, -113]].map((s) => { const m = tube(1, 8, cordM); S.add(m); return [m, ...s]; });
+
+// ---------- glass, chai, froth ----------
+const glass = (() => { const P = []; for (let i = 0; i <= 40; i++) { const y = FLOOR + i * 4.95; P.push([gOut(y), y, 1]); } P.push([74.2, GTOP, 0], [72, GTOP + .8, 0], [69.5, GTOP, 0]); for (let i = 0; i <= 30; i++) { const y = mix(GTOP - 2, GY0, i / 30); P.push([gIn(y) + .8, y, 0]); } P.push([gIn(GY0) - 8, GY0 - 3, 0], [0, GY0 - 3, 0]);
+  return grid(168, P.length - 1, glassM({ thickness: 7, color: 0xfffdf6, envMapIntensity: 2.1, side: 2 }), 0, true).set((u, v, i, j) => { const [r, y, f] = P[j], a = u * 2 * PI, q = f * ss(FLOOR + 10, FLOOR + 26, y) * (1 - ss(FLOOR + 138, FLOOR + 158, y)), R = r - q * 5 * pow(abs(sin(a * 7)), 1.5) * 1 + q * 1.2; return [R * cos(a), y, R * sin(a)]; }); })(); S.add(glass);
+// Light caught on cut glass, laid over the refracting body. Bright on the edges and each rib, a thin dark line in each valley.
+const shine = (ribs, gain) => new T.ShaderMaterial({ transparent: true, depthWrite: false, side: 2, blending: T.CustomBlending, blendSrc: T.OneFactor, blendDst: T.OneMinusSrcAlphaFactor, uniforms: { R: { value: ribs }, G: { value: gain } },
+  vertexShader: 'varying vec3 n, v; varying vec2 w; void main(){ w = uv; n = normalMatrix * normal; vec4 p = modelViewMatrix * vec4(position, 1.); v = -p.xyz; gl_Position = projectionMatrix * p; }',
+  fragmentShader: 'uniform float R, G; varying vec3 n, v; varying vec2 w; float b(float x, float c, float s){ x = (x - c) / s; return exp(-x * x); } void main(){ vec3 N = normalize(n); if (dot(N, v) < 0.) N = -N; float q = 1. - w.y, f = 1. - dot(N, normalize(v)), band = R * smoothstep(.05, .13, q) * (1. - smoothstep(.69, .79, q)), val = pow(1. - abs(sin(w.x * 6.28318 * 7.)), 5.) * band; float e = smoothstep(.45, 1., f); float s = .75 * b(N.x, -.46, .07) + .5 * b(N.x, .55, .05) + .22 * b(N.x, -.12, .05) * band; vec3 c = vec3(1., .95, .84) * (e * .42 + s) + vec3(1., .8, .5) * .16 * band * b(N.x, .25, .12); gl_FragColor = vec4(c * G, clamp(val * .38 + e * .28, 0., 1.) * G); }' });
+const coat = grid(168, 40, shine(1, 1), 0, true).set((u, v) => { const y = FLOOR + 198 * v, a = u * 2 * PI, q = ss(FLOOR + 10, FLOOR + 26, y) * (1 - ss(FLOOR + 138, FLOOR + 158, y)), r = gOut(y) + .5 - q * 5 * pow(abs(sin(a * 7)), 1.5) + q * 1.2; return [r * cos(a), y, r * sin(a)]; }); coat.renderOrder = 2; S.add(coat);
+const lipRing = new T.Mesh(new T.TorusGeometry(72, 1.5, 10, 120), new T.MeshBasicMaterial({ color: 0xfff0d2, transparent: true, opacity: .85 })); lipRing.rotation.x = PI / 2; lipRing.position.y = GTOP; lipRing.renderOrder = 3; S.add(lipRing);
+const jarCoat = grid(90, 30, shine(0, .75), 0, true).set((u, v) => { const y = 3 + 90 * v, a = u * 2 * PI, r = 45.6 - 5 * ss(76, 90, y) - 5 * (1 - ss(2, 12, y)); return [r * cos(a), y, r * sin(a)]; }); jar.add(jarCoat);
+const blob = (() => { const [c, g] = canvas(128, 128), q = g.createRadialGradient(64, 64, 18, 64, 64, 63); q.addColorStop(0, 'rgba(0,0,0,.85)'); q.addColorStop(.45, 'rgba(0,0,0,.5)'); q.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = q; g.fillRect(0, 0, 128, 128); return tex(c); })();
+for (const [x, z, r] of [[4, 0, 88], [jar.position.x + 3, -20, 72]]) { const m = new T.Mesh(new T.PlaneGeometry(2 * r, 2 * r), new T.MeshBasicMaterial({ map: blob, transparent: true, depthWrite: false })); m.rotation.x = -PI / 2; m.position.set(x, FLOOR + .6, z); S.add(m); }
+const chaiM = phys({ color: 0x74543e, roughness: .5, clearcoat: .3, emissive: 0x24140c, emissiveIntensity: .5 }), chai = grid(64, 24, chaiM, 1, true), top_ = grid(72, 22, phys({ color: 0xa8825f, roughness: .5, clearcoat: .5, emissive: 0x3a2010, emissiveIntensity: .35 }), 2, true); S.add(chai, top_);
+const NB = 150, beads = (() => { const m = new T.InstancedMesh(new T.SphereGeometry(1, 16, 12), phys({ color: 0xe2c49c, roughness: .3, clearcoat: .7, envMap: env, envMapIntensity: .5, emissive: 0x4a3018, emissiveIntensity: .4 }), NB); m.frustumCulled = false; m.receiveShadow = true; S.add(m); const r = rng(21); return { m, d: Array.from({ length: NB }, (_, i) => ({ a: i * 2.39996, q: i < 84 ? .9 + .1 * r() : sqrt(r()) * .85, r: 2.2 + 3.6 * r() * r() + (i < 84 ? .6 : 0), s: r() })) }; })();
+const splash = new T.InstancedMesh(new T.SphereGeometry(1, 16, 12), phys({ color: 0x8c5430, roughness: .2, clearcoat: 1, emissive: 0x2a1006 }), 16); splash.frustumCulled = false; S.add(splash); const spl = (() => { const r = rng(4); return Array.from({ length: 14 }, () => ({ vx: (r() - .5) * 190, vz: (r() - .5) * 150, vy: 230 + r() * 260, r: 2.2 + r() * 3, d: r() * .05 })); })();
+const drop = ball(8.5, splash.material); S.add(drop);
+
+// ---------- satin ribbon and gauze steam ----------
+const satin = phys({ color: 0xffffff, vertexColors: true, roughness: .3, sheen: .6, sheenColor: new T.Color(0xffc58a), sheenRoughness: .3, envMap: env, envMapIntensity: .55, emissive: 0x3a1806, emissiveIntensity: .5 }), NR = 260, ribbon = grid(14, NR, satin).tint(() => [1, 1, 1]); S.add(ribbon);
+const gauzeT = (() => { const [c, g] = canvas(128, 128), d = g.createImageData(128, 128); for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) { const v = max(abs(sin(x * PI / 8)), abs(sin(y * PI / 8))); d.data.set([255, 70 + 185 * pow(v, 3), 255, 255], (y * 128 + x) * 4); } g.putImageData(d, 0, 0); return c; })();
+const gauze = [[2, 395, 54, 0, -1, 0], [10, 300, 46, 1.9, 1, .18], [-30, 235, 40, 3.4, -1, .36]].map(([x0, L, wd, ph, dir, delay], k) => { const m = grid(12, 130, phys({ color: 0xffffff, roughness: .9, transparent: true, opacity: .8, alphaMap: tex(gauzeT, false, [5, 44]), emissive: 0xfff2e2, emissiveIntensity: .16, depthWrite: false }), 0), w = tube(130, 6, metal({ color: 0x8f8a84, roughness: .35 }), 0); m.material.vertexColors = true; m.tint((u, v) => { const s = .74 + .26 * pow(.5 + .5 * cos(u * 15 + 2 * sin(v * 5)), .8); return [s, s, s]; }); const w2 = tube(130, 6, w.material, 0); m.renderOrder = 5 + k; S.add(m, w, w2);
+  return (t) => { const g = 1 - pow(1 - clamp((t - 2.3 - delay) / 1.5), 2.2), l = L * g * 1.35; m.visible = w.visible = w2.visible = g > .02; if (!m.visible) return; const P = [], N = 130, ds = l / N; let x = x0, y = -232, z = -14 + k * 14;
+    for (let i = 0; i <= N; i++) { const s = i * ds, c = clamp((s - l + 150) / 150), a = .5 * sin(s * .017 + ph - t * 1.3) * ss(0, 60, s) + dir * 7.2 * pow(c, 2.4) * ss(0, 160, l) + dir * .1; P.push([x, y, z, a, s]); x += sin(a) * ds; y += cos(a) * ds; }
+    const edgeAt = (u, v, j) => { const p = P[j], q = wd * pow(sin(clamp(v * 1.02 + .03) * PI), .55) * ss(0, 120, l) * mix(1, .62, ss(.6, 1, v)), o = u * q * dir; return [p[0] + cos(p[3]) * o, p[1] - sin(p[3]) * o, p[2] + 9 * u * sin(p[4] * .04 + t * 2 + ph) + 6 * sin(u * 13 + p[4] * .022 - t)]; }; m.set((u, v, i, j) => edgeAt(u, v, j)); w2.run((v) => edgeAt(1, v, Math.round(v * N)), () => .7); w.run((v) => P[Math.round(v * N)], () => 1); }; });
+
+// ---------- draw one instant ----------
+const pathOf = (p, yEnd) => { const d = rot(-1, .12, p.a), M = [p.tx + 8, p.ty], X = p.tx, c = [X, M[1] + d[1] * (8 / max(.3, abs(d[0])))], q = [X, M[1] - 18], A = 24, B = 24, L = A + B + max(0, q[1] - yEnd);
+  return { L, q, at: (s) => { if (s < A) { const k = A - s; return [M[0] - d[0] * k, M[1] - d[1] * k]; } if (s < A + B) { const f = (s - A) / B, g = 1 - f; return [g * g * M[0] + 2 * g * f * c[0] + f * f * q[0], g * g * M[1] + 2 * g * f * c[1] + f * f * q[1]]; } return [X, q[1] - (s - A - B)]; } }; };
+const place = (t) => {
+  const p = pose(t), b = pose(t + .012, t + .03), lv = level(t), full = lv - GY0;
+  K.position.set(p.x, p.y, 0); K.rotation.z = p.a; const bo = rot(0, BAR, b.a); rig.position.set(b.x + bo[0], b.y + bo[1], 0); rig.rotation.z = b.a;
+  for (const [m, x, y, bx] of strings) { const q = rot(x, y, p.a), w = rot(bx, 0, b.a); m.run((v) => [mix(p.x + q[0], rig.position.x + w[0], v), mix(p.y + q[1], rig.position.y + w[1], v), x < -150 ? 12 : 4], () => 1.25); }
+  { const c = rot(-3, 82, b.a), u = rot(0, 1, b.a), C = [rig.position.x + c[0], rig.position.y + c[1]], Ex = C[0] + 34, Ey = max(720, C[1] + 130), H = Ey - C[1], h1 = min(90, H * .4), B = [C, [C[0] + u[0] * h1, C[1] + u[1] * h1], [Ex, Ey - H * .45], [Ex, Ey]];
+    sleeve.run((v) => { const g = 1 - v, w = [g * g * g, 3 * g * g * v, 3 * g * v * v, v * v * v]; return [w[0] * B[0][0] + w[1] * B[1][0] + w[2] * B[2][0] + w[3] * B[3][0], w[0] * B[0][1] + w[1] * B[1][1] + w[2] * B[2][1] + w[3] * B[3][1], -6]; },
+      (v, a) => { const s = v * H, A = a * 2 * PI, hem = s < 12 ? 2.4 : 0; return 43.5 + 6 * ss(0, 200, s) + 8 * ss(150, 500, s) + hem + (s > 12 ? ss(12, 50, s) * (3.4 * sin(s * .085 + 1.4 * sin(A + 1) + 1) + 2.2 * sin(s * .05 + A * 2 + 2) + 1.4 * sin(A * 5 + s * .02)) : 0); }, .78); }
+  // chai level and froth, always held inside the inner wall of the glass
+  chai.visible = top_.visible = beads.m.visible = full > .6; const pour = ss(.6, .68, t) * (1 - ss(2.18, 2.34, t)), dp = t > 2.45 ? exp(-5 * (t - 2.45)) : 0, ry = (r) => pour * 1.5 * sin(r * .32 - t * 34) * exp(-r * .025) + dp * 3 * sin(r * .3 - (t - 2.45) * 26) * exp(-r * .02) * ss(0, .05, t - 2.45);
+  if (chai.visible) { const RR = gIn(lv) - 1; chai.set((u, v) => { const y = mix(lv, GY0 + .5, v), r = gIn(y) - 1; return [r * cos(u * 2 * PI), y, r * sin(u * 2 * PI)]; }); top_.set((u, v) => { const r = RR * v; return [r * cos(u * 2 * PI), lv + ry(r) * (1 - pow(v, 6)) + .2, r * sin(u * 2 * PI)]; });
+    beads.d.forEach((d, i) => { const g = ss(.7 + d.s * 1.1, 1.15 + d.s * 1.1, t) * (1 - .14 * ss(2.6, 4, t) * d.s), r = d.r * g + .01, q = (RR - d.r - .5) * d.q, a = d.a + .25 * t * (1 - d.q) + pour * .03 * sin(t * 20 + i); put(beads.m, i, [q * cos(a), lv + d.r * .25 * g + ry(q), q * sin(a)], 0, r); }); }
+  // ribbon
+  const yE = full > .6 ? lv - 1.5 : GY0, P = pathOf(p, yE), sb = P.L * pow(clamp((t - .485) / .135), 1.5), sa = t < 2.09 ? 0 : mix(26, P.L, pow(clamp((t - 2.09) / .17), 1.6)); ribbon.visible = t > .49 && sa < P.L - 3;
+  if (ribbon.visible) { const cs = ribbon.geometry.attributes.color; const pt = []; for (let j = 0; j <= NR; j++) { const s = mix(sa, sb, j / NR), c = P.at(s), f = clamp((s - 48) / max(1, P.L - 48)); c[0] += sin(PI * f) * ss(48, 120, s) * (3.6 * sin(s * .0125 - t * 15) + 2 * sin(s * .027 - t * 23)); pt.push([c[0], c[1], s, f]); }
+    ribbon.set((u, v, i, j) => { const q = pt[j], a0 = pt[max(0, j - 1)], b0 = pt[min(NR, j + 1)], l = hypot(b0[0] - a0[0], b0[1] - a0[1]) || 1, nx = -(b0[1] - a0[1]) / l, ny = (b0[0] - a0[0]) / l, s = q[2], a = u * 2 - 1, inSp = ss(20, 70, s), th = inSp * (.62 * sin(s * .0105 - t * 10) + .3 * sin(s * .023 - t * 17)); let w = mix(22, 17, q[3]) * .5; if (t < .62) w *= mix(1, .45, ss(.86, 1, v)); if (sa > 0) w *= mix(.35, 1, ss(0, .12, v));
+      const X = a * w, Z = 3.4 * sin(a * 4.6 + s * .019 - t * 9) * mix(.5, 1, inSp) + 1.2 * cos(a * 9 + s * .01), x = X * cos(th) + Z * sin(th), z = -X * sin(th) + Z * cos(th); return [q[0] + nx * x, q[1] + ny * x, z]; });
+    for (let j = 0, k = 0; j <= NR; j++) { const s = pt[j][2], sh = pow(.5 + .5 * sin(s * .021 - t * 24), 3); for (let i = 0; i <= 14; i++, k++) { const a = i / 7 - 1, fold = .7 + .3 * cos(a * 4.6 + s * .019 - t * 9 + 1), e = (.72 + 1.15 * sh * exp(-pow(a - .15 - .4 * sin(s * .01 - t * 6), 2) * 5)) * fold; cs.setXYZ(k, min(1.5, .37 * e + .03 * sh), min(1.2, .172 * e + .05 * sh), .074 * e + .04 * sh); } } cs.needsUpdate = true; }
+  for (let i = 0; i < 16; i++) { const d = spl[i], q = d ? (t - .615 - d.d) : 9, y = d ? d.vy * q - 900 * q * q : 0; if (!d || q < 0 || q > .5 || GY0 + y < lv - 4) { put(splash, i, [0, -2000, 0], 0, .001); continue; } const yy = GY0 + 4 + y, lim = gIn(min(yy, GTOP)) - d.r - 2, x = d.vx * q, z = d.vz * q, l = max(1, hypot(x, z) / lim); put(splash, i, [x / l, yy, z / l], 0, d.r); }
+  { const q = clamp((t - 2.25) / .2), y = mix(p.ty - 12, lv + 4, q * q); drop.visible = t > 2.17 && t < 2.45; const gr = ss(2.17, 2.25, t); drop.position.set(mix(p.tx + 2, 0, ss(2.2, 2.27, t)), t < 2.25 ? p.ty - 8 - 5 * gr : y, 0); drop.scale.set(gr * mix(1, .8, q), gr * (1 + .7 * q), gr * mix(1, .8, q)); }
+  gauze.forEach((f) => f(t)); curtains.forEach((f) => f(t)); swags.forEach((f) => f(t)); tas.forEach(([g, x], i) => { g.position.set(...W(x, 52, ZS + 34)); g.rotation.z = .16 * exp(-1.6 * t) * sin(8.5 * t + i) + .025 * sin(t * 1.9 + i); });
+  back.set((u, v) => { const px = -44 + u * 808, py = -24 + v * 1050; return W(px, py, -330 + 8 * sin(px * .013 + t * 1.7) * sin(py * .004 + 1) + 5 * sin(px * .022 - py * .008 + t * 2.3) + 2 * sin(px * .05 + py * .012 - t * 2)); });
+  const sw = .075 * sin(t * 2.5 + .6) + .05 * exp(-2 * t) * sin(9 * t), bp = W(130, 330, -40), px = 520; bulb.position.set(bp[0] + px * sin(sw), bp[1] + px * (1 - cos(sw)), bp[2]); bulb.rotation.z = sw; bulbL.position.copy(bulb.position); bulbL.position.z += 50; bulbL.intensity = 3.1 * (1 + .03 * sin(t * 21)); foot.forEach((l, i) => { l.intensity = 1.5 * (1 + .05 * sin(t * 13 + i * 2)); });
+  const kx = clamp(p.x - 20, -200, 330), ky = p.y; spot.target.position.set(mix(kx, 0, .22), mix(ky, FLOOR + 110, .27), 0); return p; };
+
+// ---------- finish, light beam, bloom, vignette, grain ----------
+const out = document.getElementById('c').getContext('2d'), [acc, ac] = canvas(720, 1280), [sm1, b1] = canvas(180, 320), [sm2, b2] = canvas(180, 320);
+const grain = [1, 2, 3, 4].map((s) => { const [c, g] = canvas(360, 640), r = rng(s * 99), d = g.createImageData(360, 640); for (let i = 0; i < 230400; i++) { const v = 128 + (r() + r() - 1) * 90; d.data.set([v, v, v, 255], i * 4); } g.putImageData(d, 0, 0); return c; });
+const motes = (() => { const r = rng(12); return Array.from({ length: 46 }, () => [r() * 720, r() * 1000, r(), r() * 6.28]); })();
+window.seek = (t) => { const fast = (t < .45) || (t > .49 && t < .66) || (t > .7 && t < 1.4) || (t > 2.03 && t < 2.46), n = PLAY ? 1 : fast ? 9 : 1; let p; ac.imageSmoothingQuality = 'high';
+  for (let i = n - 1; i >= 0; i--) { p = place(t + i / n / 110); R.render(S, cam); ac.globalAlpha = 1 / (n - i); ac.drawImage(R.domElement, 0, 0, 720, 1280); } ac.globalAlpha = 1;
+  out.globalCompositeOperation = 'source-over'; out.globalAlpha = 1; out.drawImage(acc, 0, 0);
+  b1.globalCompositeOperation = 'source-over'; b1.filter = 'brightness(.62) contrast(3.2)'; b1.drawImage(acc, 0, 0, 180, 320); b2.globalCompositeOperation = 'source-over'; b2.filter = 'none'; b2.fillStyle = '#000'; b2.fillRect(0, 0, 180, 320); b2.filter = 'blur(9px)'; b2.drawImage(sm1, 0, 0); b2.globalCompositeOperation = 'lighter'; b2.filter = 'blur(2.5px)'; b2.globalAlpha = .5; b2.drawImage(sm1, 0, 0); b2.globalAlpha = 1;
+  out.globalCompositeOperation = 'screen'; out.globalAlpha = .5; out.drawImage(sm2, 0, 0, 720, 1280); out.globalAlpha = 1;
+  const cx = p.x + 360 - 20, cy = 640 - p.y, g = out.createLinearGradient(-60, -120, cx, cy); g.addColorStop(0, 'rgba(255,214,150,.22)'); g.addColorStop(1, 'rgba(255,205,140,.015)'); out.save(); out.filter = 'blur(22px)'; out.fillStyle = g; out.beginPath(); out.moveTo(-70, -60); out.lineTo(0, -90); out.lineTo(cx + 120, cy - 130); out.lineTo(cx - 130, cy + 190); out.fill(); out.restore();
+  for (const [x, y, s, f] of motes) { const X = (x + 12 * sin(t * .7 + f)), Y = y - t * 9 * (1 + s), d = hypot(X - cx * .6, Y - cy * .6); out.fillStyle = 'rgba(255,226,170,' + .32 * s * exp(-d * d / 60000) + ')'; out.beginPath(); out.arc(X, Y, .7 + s, 0, 7); out.fill(); }
+  out.globalCompositeOperation = 'multiply'; const v = out.createRadialGradient(360, 640, 330, 360, 640, 800); v.addColorStop(0, '#fff'); v.addColorStop(.55, '#c4a9a0'); v.addColorStop(1, '#1e0f0c'); out.fillStyle = v; out.fillRect(0, 0, 720, 1280);
+  out.globalCompositeOperation = 'screen'; const halo = (x, y, r, a) => { const h = out.createRadialGradient(x, y, 2, x, y, r); h.addColorStop(0, 'rgba(255,196,96,' + a + ')'); h.addColorStop(.25, 'rgba(255,150,50,' + a * .42 + ')'); h.addColorStop(1, 'rgba(255,110,20,0)'); out.fillStyle = h; out.fillRect(x - r, y - r, 2 * r, 2 * r); };
+  for (let i = 0; i < 8; i++) halo(45 + i * 90, 1145, 62, .62 + .05 * sin(t * 13 + i * 2)); halo(360 + bulb.position.x * D / (D + 40), EYE - (bulb.position.y - 640 + EYE) * D / (D + 40), 150, .6);
+  out.globalCompositeOperation = 'overlay'; out.globalAlpha = .13; out.drawImage(grain[floor(t * 24 + .001) % 4], 0, 0, 720, 1280); out.globalAlpha = 1; out.globalCompositeOperation = 'source-over'; };
+window.seek(0);
+if (PLAY) { let s = 0; const f = (n) => { s = s || n; window.seek(((n - s) / 1000) % 4); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+</script></body></html>

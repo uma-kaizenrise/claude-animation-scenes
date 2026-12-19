@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stop motion clay</title>
+<style>
+html,body{margin:0;padding:0;width:720px;height:1280px;overflow:hidden;background:#9cc6dc}
+canvas{display:block;width:720px;height:1280px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+// Every lump here is a distance field, so pieces press into each other the way plasticine does.
+// One world unit is one pixel on the plane z 0. x 0 is page x 360, y 0 is the counter top (page y 1040), z comes toward the camera.
+const W = 720, H = 1280, DEG = Math.PI / 180, FPS = 12;
+const MOUTH = [-188, 74], MOUTH_DIR = [-0.968, 0.25];   // spout mouth, measured from the middle of the kettle body
+const FULL = 170, FLOOR = 13;                          // chai at 85 percent, and the inside floor of the glass
+
+// ---------- maths ----------
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const inOut = (k) => k * k * k * (k * (6 * k - 15) + 10);
+const hash = (n) => { let z = Math.imul(n ^ 0x9E3779B9, 0x85EBCA6B); z ^= z >>> 13; z = Math.imul(z, 0xC2B2AE35); z ^= z >>> 16; return (z >>> 0) / 4294967296; };
+const rng = (seed) => () => { seed = seed + 0x6D2B79F5 | 0; let z = Math.imul(seed ^ seed >>> 15, 1 | seed); z = z + Math.imul(z ^ z >>> 7, 61 | z) ^ z; return ((z ^ z >>> 14) >>> 0) / 4294967296; };
+
+// ---------- the film, one pose per drawing ----------
+// The kettle is posed by its spout mouth, so the chai can never come away from it.
+const ENTRY = [[262, 290, -20, 1], [176, 168, -17, 1.04], [74, 44, -9, 1.05], [2, -15, 5, 0.93], [-1, 5, -3, 1.03]];
+function kettlePose(d, t) {
+  let x = 5, y = 400, a = 0, sq = 1;
+  if (d < ENTRY.length) { const e = ENTRY[d]; x += e[0]; y += e[1]; a = e[2]; sq = e[3]; }
+  a += 28 * inOut(seg(t, 0.33, 0.57)) * (1 - inOut(seg(t, 2.05, 2.25)));
+  a += ({ 7: 2.2, 8: -0.8, 27: -3.2, 28: 1.6, 29: -0.6 })[d] || 0;
+  y += 310 * inOut(seg(t, 0.68, 1.42));
+  y += ({ 8: -5, 17: 5, 18: 2, 27: 5, 28: -2 })[d] || 0;
+  sq *= ({ 9: 0.985, 11: 1.015, 12: 1.02, 13: 1.015, 17: 0.985 })[d] || 1;
+  const hold = seg(t, 1.35, 1.6), drift = inOut(seg(t, 2.3, 2.8));
+  x += hold * (1 - drift) * 1.2 * Math.sin(t * 9) + drift * 3 * Math.sin((t - 2.3) * 2.1);
+  y += drift * 5 * Math.sin((t - 2.3) * 2.6);
+  a += hold * (1 - drift) * 0.7 * Math.sin(t * 7 + 1) + drift * 1.7 * Math.sin((t - 2.3) * 2.3 + 0.4);
+  return { x, y, a: a * DEG, sq };
+}
+const level = (t) => lerp(FLOOR, FULL, Math.pow(seg(t, 0.62, 2.1), 0.92));
+const LEAVE = 2.1;
+function stream(d, t, k) {
+  const c = Math.cos(k.a), s = Math.sin(k.a), dir = [MOUTH_DIR[0] * c - MOUTH_DIR[1] * s, MOUTH_DIR[0] * s + MOUTH_DIR[1] * c];
+  const on = t >= 0.5 && t < LEAVE, L = level(t), x = k.x - 5.5;
+  let top = k.y - 24, bot = L - 4, live = 0;
+  if (on) { live = 1; bot = lerp(k.y - 34, bot, Math.pow(seg(t, 0.5, 0.64), 1.7)); }
+  else if (t >= LEAVE && t < 2.36) { const u = t - LEAVE + 0.035; top = k.y - 22 - 7400 * u * u; live = top > L + 6 ? 2 : 0; }
+  const thin = d === 25 ? 0.74 : 1;
+  return { live, top, bot, x, dir, thin, landed: live && bot <= L + 1 };
+}
+const DROP = { 27: [-19, 10, 1.15], 28: [-150, 10.5, 1.45], 29: [-388, 10, 1.55] };   // fall below the mouth, size, stretch
+
+const splashSets = {
+  7: [], 8: [[-20, 26, 8, 7], [17, 34, 12, 6], [4, 50, 20, 5], [-33, 18, 2, 5], [32, 19, -6, 6], [-9, 66, 10, 3.6]],
+  9: [[-30, 42, 8, 6], [29, 52, 10, 5.5], [-12, 74, 16, 4], [15, 88, 6, 3.4], [36, 22, 8, 5]],
+  10: [[-35, 30, 6, 5], [33, 36, 12, 4.6], [-18, 58, 18, 3.4]],
+  30: [[-13, 9, 12, 4.4], [15, 13, 8, 4], [1, 22, 4, 3.4]], 31: [[-19, 3, 14, 3.6], [22, 4, 10, 3.4]],
+};
+function splash(d, t, s) {
+  if (splashSets[d]) return splashSets[d].map(([x, y, z, r]) => [x, y + (d >= 30 ? level(t) : level(t) - 8), z, r]);
+  if (s.live === 1 && s.landed && d > 10) return Array.from({ length: 5 }, (_, i) => { const q = hash(d * 31 + i), a = hash(d * 17 + i * 5) * 6.283, r = 15 + q * 17; return [s.x * 0.5 + Math.cos(a) * r, level(t) + 3 + hash(d * 7 + i) * 15, Math.sin(a) * r * 0.7, 2.8 + q * 2.4]; });
+  return [];
+}
+
+// Steam is three rolled wisps. Each has three sculpts that are swapped every second drawing, and each grows out of the glass.
+function wisps(d, t) {
+  const out = [], pose = Math.floor(d / 2), list = [
+    { x: 37, z: 4, h: 268, r: 17, t0: 2.28, curl: 37, side: 1, amp: 25, ph: 0.4 },
+    { x: -10, z: 16, h: 88, r: 12, t0: 2.6, curl: 23, side: -1, amp: 13, ph: 2.6 },
+    { x: 57, z: -12, h: 132, r: 12, t0: 2.85, curl: 27, side: 1, amp: 15, ph: 3.6 }];
+  for (const [i, w] of list.entries()) {
+    const g = 1 - Math.pow(1 - seg(t, w.t0, w.t0 + 1.25), 2.2); if (g <= 0.02) { out.push(null); continue; }
+    const v = (pose + i) % 3, pts = [], n = 18, up = w.h * g, cr = w.curl * (0.45 + 0.55 * g) * [1, 1.14, 0.9][v], ph = w.ph + [0, 1.0, -0.8][v];
+    const wave = (k) => w.x + w.amp * Math.sin(k * 5.2 + ph) * Math.pow(k, 0.7) + [0, 4, -3][v] * k;
+    for (let j = 0; j < 9; j++) { const k = j / 9; pts.push([wave(k), FULL + 12 + up * k, w.z + 7 * Math.sin(k * 4 + ph), w.r * g ** 0.4 * (0.34 + 0.72 * Math.sin(Math.PI * (0.06 + k * 0.6)))]); }
+    // The top rolls over into a spiral, like a strip of clay curled on a fingertip.
+    const ex = wave(1), ey = FULL + 12 + up, cx = ex + w.side * cr;
+    for (let j = 0; j < n - 9; j++) { const k = j / (n - 10), th = Math.PI - k * 6.6, rr = cr * (1 - 0.8 * k); pts.push([cx + w.side * Math.cos(th) * rr, ey + Math.sin(th) * rr, w.z + 5 * k, w.r * g ** 0.4 * lerp(1.04, 0.36, k)]); }
+    out.push(pts);
+  }
+  return out;
+}
+
+// ---------- the surface of handled clay, baked once as a height tile and its slopes ----------
+const TILE = 1024, TILE_UNITS = 512;
+function bakeClay() {
+  const N = TILE, h = new Float32Array(N * N), r = rng(41), px = N / TILE_UNITS;
+  const grid = (n, seed) => { const g = new Float32Array(n * n), q = rng(seed); for (let i = 0; i < g.length; i++) g[i] = q() * 2 - 1; return (u, v) => { const x = u * n, y = v * n, xi = Math.floor(x), yi = Math.floor(y); let a = x - xi, b = y - yi; a = a * a * (3 - 2 * a); b = b * b * (3 - 2 * b); const G = (i, j) => g[((j % n + n) % n) * n + (i % n + n) % n]; return lerp(lerp(G(xi, yi), G(xi + 1, yi), a), lerp(G(xi, yi + 1), G(xi + 1, yi + 1), a), b); }; };
+  const n1 = grid(9, 1), n2 = grid(22, 2), n3 = grid(57, 3), n4 = grid(170, 4), tone = new Float32Array(N * N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { const u = x / N, v = y / N, i = y * N + x; h[i] = 2.6 * n1(u, v) + 1.5 * n2(u, v) + 0.55 * n3(u, v) + 0.2 * n4(u, v); tone[i] = 0.6 * n1(v, u) + 0.4 * n2(v, u); }
+  const each = (cx, cy, R, f) => { for (let y = Math.floor(-R); y <= R; y++) for (let x = Math.floor(-R); x <= R; x++) { const i = ((Math.round(cy) + y) % N + N) % N * N + ((Math.round(cx) + x) % N + N) % N; f(x / px, y / px, i); } };
+  // Fingerprints, a pressed oval with ridges that loop around a core.
+  for (let k = 0; k < 34; k++) {
+    const a = r() * 6.283, ca = Math.cos(a), sa = Math.sin(a), rx = 17 + r() * 9, ry = rx * (1.25 + r() * 0.3), ox = (r() - 0.5) * 8, oy = 2 + r() * 8, w = r() * 6.3, deep = 0.5 + r() * 0.9, ridge = 0.3 + r() * 0.3;
+    each(r() * N, r() * N, ry * px * 1.25, (x, y, i) => {
+      const X = x * ca + y * sa, Y = -x * sa + y * ca, e = Math.hypot(X / rx, Y / ry); if (e > 1.22) return;
+      const dx = X - ox, dy = Y - oy, q = (dy > 0 ? Math.hypot(dx, dy * 0.9) : Math.hypot(dx, dy * 0.16) - dy * 0.1 * Math.sign(ox)) + 1.5 * Math.sin(X * 0.13 + w) + 1.5 * Math.sin(Y * 0.11 + w * 2);
+      const m = clamp((1 - e) * 3.2) * clamp(0.55 + 1.5 * n2(((i % N) / N), Math.floor(i / N) / N)), rim = Math.exp(-((e - 1.04) ** 2) * 90);
+      h[i] += -deep * clamp(1.15 - e) * 1.5 + rim * 0.45 * deep + m * ridge * Math.sin(q * 2.05);
+    });
+  }
+  // Marks from a modelling tool, and crumbs that stuck.
+  for (let k = 0; k < 54; k++) { const a = r() * 6.283, len = 8 + r() * 24, bend = (r() - 0.5) * 0.05, wd = 0.7 + r() * 0.9, ca = Math.cos(a), sa = Math.sin(a), dp = 0.5 + r() * 0.9; each(r() * N, r() * N, (len + 5) * px, (x, y, i) => { const X = x * ca + y * sa, Y = -x * sa + y * ca + bend * X * X; const f = Math.exp(-Y * Y / (wd * wd)) * clamp((len - Math.abs(X)) / 6); if (f > 0.01) h[i] -= dp * f; }); }
+  for (let k = 0; k < 260; k++) { const R = 0.8 + r() * 1.5, up = r() < 0.4 ? 1 : -1; each(r() * N, r() * N, R * 3 * px, (x, y, i) => { h[i] += up * 0.7 * Math.exp(-(x * x + y * y) / (R * R)); }); }
+  const out = new Float32Array(N * N * 4), at = (x, y) => h[((y % N + N) % N) * N + (x % N + N) % N];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { const i = (y * N + x) * 4; out[i] = (at(x + 1, y) - at(x - 1, y)) * px / 2; out[i + 1] = (at(x, y + 1) - at(x, y - 1)) * px / 2; out[i + 2] = h[y * N + x]; out[i + 3] = tone[y * N + x]; }
+  return out;
+}
+
+// ---------- things that do not move ----------
+const biscuits = (() => { const r = rng(12), o = []; for (let i = 0; i < 9; i++) { const c = i % 2, row = i >> 1; o.push([c ? 23 : -23 , 19 + row * 25 + c * 9, (r() - 0.5) * 16 + 6, (r() - 0.5) * 0.5 + (c ? 0.16 : -0.16), 1, (r() - 0.5) * 0.36 + 0.2]); } o[8] = [10, 134, 12, -0.75, 1, 0.9]; o.push([-24, 124, 0, 0.35, 1, 0.25]); return o; })();
+
+// ---------- shader ----------
+const FRAG = /* glsl */ `#version 300 es
+precision highp float; precision highp sampler3D;
+out vec4 O;
+uniform vec2 uRes; uniform float uPass, uDraw, uLevel, uFroth, uRip, uRipT, uSway;
+uniform vec4 uK; uniform vec4 uS; uniform vec4 uS2; uniform vec4 uDrop;
+uniform vec4 uBlob[8]; uniform int uBlobs;
+uniform vec4 uSteam[54]; uniform int uSteamOn[3]; uniform vec4 uSteamBox;
+uniform vec3 uBisP[10]; uniform vec3 uBisN[10];
+uniform sampler3D uN; uniform sampler2D uClay;
+#define PI 3.14159265
+const float D = 1900., EYE = 560., WALL = -330.;
+const vec3 KEY = normalize(vec3(-.52,.62,.60));
+const vec2 M = vec2(${MOUTH.join('.,')}.), MD = vec2(${MOUTH_DIR.join(',')});
+const vec3 MOUTH3 = normalize(vec3(MD,.46));             // turned a little to the camera, so the open mouth can be seen
+
+float gFuzz=0.;                                       // a random skin depth per ray, so the steam has the soft edge of pulled cotton
+float h11(float n){ return fract(sin(n*127.1)*43758.5453); }
+vec3 h33(float n){ return fract(sin(vec3(n,n+17.3,n+41.9)*vec3(127.1,311.7,74.7))*43758.5453); }
+uint pcg(uint v){ uint s=v*747796405u+2891336453u; uint w=((s>>((s>>28u)+4u))^s)*277803737u; return (w>>22u)^w; }
+float noise(vec3 p){ vec3 i=floor(p), f=p-i; f=f*f*(3.-2.*f); return texture(uN,(i+f+.5)/32.).r*2.-1.; }
+float smin(float a,float b,float k){ float h=max(k-abs(a-b),0.)/k; return min(a,b)-h*h*k*.25; }
+float smax(float a,float b,float k){ return -smin(-a,-b,k); }
+mat2 rot(float a){ float c=cos(a),s=sin(a); return mat2(c,s,-s,c); }
+float caps(vec3 p,vec3 a,vec3 b,float r1,float r2){ vec3 q=p-a,e=b-a; float h=clamp(dot(q,e)/dot(e,e),0.,1.); return length(q-e*h)-mix(r1,r2,h); }
+float ell(vec3 p,vec3 r){ float a=length(p/r), b=length(p/(r*r)); return a*(a-1.)/b; }
+float box(vec3 p,vec3 b,float r){ vec3 q=abs(p)-b+r; return length(max(q,0.))+min(max(q.x,max(q.y,q.z)),0.)-r; }
+float cyl(vec3 p,float r,float h,float e){ vec2 q=vec2(length(p.xz)-r,abs(p.y)-h)+e; return length(max(q,0.))+min(max(q.x,q.y),0.)-e; }
+float tor(vec3 p,float R,float r){ return length(vec2(length(p.xz)-R,p.y))-r; }
+void add(inout vec2 a,float d,float id){ if(d<a.x) a=vec2(d,id); }
+
+// The boil. Most of a lump stays put between drawings, a little of it is pushed about.
+float lump(vec3 p,float f,float seed){ return noise(p*f+seed)+.42*noise(p*f*1.3+seed+floor(h33(uDraw*3.1+seed)*31.)); }
+
+vec3 toKettle(vec3 p){ vec3 q=p-vec3(uK.xy,0.); float c=cos(uK.z),s=sin(uK.z); q.xy=vec2(c*q.x+s*q.y,-s*q.x+c*q.y); q.y/=uK.w; q.xz*=sqrt(uK.w); q.xy+=M; return q; }
+vec2 spoutAt(float k){ vec2 a=vec2(-84.,-34.),b=vec2(-176.,-46.),c=vec2(-128.,66.); float i=1.-k; return a*i*i*i+b*3.*i*i*k+c*3.*i*k*k+M*k*k*k; }
+vec2 kettle(vec3 w){
+  vec3 q=toKettle(w); float b=length(q-vec3(-12.,42.,0.))-212.; if(b>70.) return vec2(b,0.);
+  float lm=lump(q,.021,3.)*2.6+lump(q,.055,9.)*.9;
+  vec3 e=q; e.y+=8.; float r=length(q.xz);
+  float body=ell(e,vec3(124.,97.,124.)); body=smax(body,-(q.y+82.),16.);
+  body=smin(body,cyl(q-vec3(0.,76.,0.),62.,14.,5.),14.);
+  // Thumb dents pressed into the belly.
+  body=smax(body,-(length(q-vec3(64.,24.,142.))-40.),14.);
+  body=smax(body,-(length(q-vec3(-34.,-44.,140.))-37.),12.);
+  vec3 dn=vec3(sin(uDraw*2.4)*70.,10.+38.*sin(uDraw*1.7),0.); dn.z=sqrt(max(0.,1.-dn.x*dn.x/15400.-dn.y*dn.y/9400.))*124.+31.; body=smax(body,-(length(q-dn)-33.5),10.);
+  body=smin(body,tor(q-vec3(0.,-78.,0.),88.,8.),5.);
+  body=smin(body,tor(q-vec3(0.,6.,0.),123.5,5.5+.8*noise(q*.06)),3.);
+  vec2 o=vec2(1e3,11.);
+  if(q.x<-40.){
+    float sp=1e3; vec2 a=spoutAt(0.); 
+    for(int i=1;i<=12;i++){ float k=float(i)/12.; vec2 c=spoutAt(k); float r1=mix(33.,14.5,pow(k-1./12.,.62)), r2=mix(33.,14.5,pow(k,.62)); if(i==12) c+=MD*14.; sp=smin(sp,caps(q,vec3(a,0.),vec3(c,0.),r1,r2),9.); a=c; }
+    vec3 u=vec3(q.xy-M,q.z); float al=dot(u,MOUTH3), rr=length(u-MOUTH3*al);
+    sp=smax(sp,al,3.); sp=smin(sp,length(vec2(rr-13.2,al+4.))-4.6,5.);
+    float hole=max(rr-10.2+.25*min(al,0.),-al-12.); sp=smax(sp,-hole,2.);
+    body=smin(body,sp,17.); body=smax(body,-hole,2.);
+  }
+  add(o,body-lm*mix(.15,1.,smoothstep(16.,60.,length(q-vec3(M,0.)))),11.);   // thin wall at the mouth, so fewer lumps there
+  float lid=ell(q-vec3(0.,96.,0.),vec3(62.,37.,62.)); lid=smax(lid,-(q.y-95.),4.); lid=smin(lid,tor(q-vec3(0.,97.,0.),64.,7.),3.);
+  add(o,lid-lm*.6,11.2);
+  float kn=smin(cyl(q-vec3(0.,134.,0.),8.,9.,3.),ell(q-vec3(1.,148.,0.),vec3(16.5,13.5,16.5)),6.); add(o,kn-lm*.35,12.);
+  // The bail, two thin legs, two flat lugs and a fat black grip.
+  vec2 hc=q.xy-vec2(0.,86.); float ang=atan(hc.x,hc.y+1e-4), R=length(hc*vec2(1.,.90));
+  float arc=length(vec2(R-104.,q.z)), leg=max(arc-6.8,-hc.y-12.);
+  add(o,leg-lm*.25,11.);
+  for(float s=-1.;s<2.;s+=2.) add(o,ell(q-vec3(s*100.,70.,0.),vec3(17.,20.,13.))-lm*.3,11.);
+  float ga=abs(ang)-.66, grip=length(vec2(max(ga*104.,0.),arc))-15.5+.9*cos(ang*32.); grip=max(grip,ga*104.-12.);
+  add(o,grip*.85-lm*.4,12.);
+  o.x*=.86; return o;
+}
+
+float inner(float y){ return mix(58.,75.,y/200.)-6.5; }
+vec2 wob(float y){ float a=(uK.y-y)/400., w=smoothstep(0.,.35,a); return w*vec2(2.6*sin(y*.021+uDraw*1.35)+1.4*sin(y*.047-uDraw*2.2),2.*cos(y*.026+uDraw*1.1)); }
+float bulge(float y){ float a=.5+.5*sin(y*.058+uDraw*1.9), b=.5+.5*sin(y*.101+uDraw*2.7+1.); return (a*a*a*5.+b*b*1.8-1.1)*smoothstep(14.,70.,uK.y-y); }
+float rope(vec3 p){
+  float d=1e3; if(uS.w<.5) return d;
+  float top=uS.y, bot=uS.z, y=clamp(p.y,min(bot,top),top); vec2 c=vec2(uS.x,0.)+wob(y);
+  float fall=clamp((uK.y-y)/560.,0.,1.), r=(mix(9.6,7.6,fall)+bulge(y))*uS2.z;
+  if(uS.w>1.5) r*=mix(1.15,.55,smoothstep(0.,90.,top-y))+.15*smoothstep(90.,200.,top-y)+.3*smoothstep(120.,260.,top-y);
+  d=length(p-vec3(c.x,y,c.y))-r;
+  if(uS.w<1.5){ vec3 m=vec3(uK.xy,0.), dr=vec3(uS2.xy,0.), j=vec3(uS.x,top,0.); float q=uS2.z;
+    vec3 u1=m+dr*1.-vec3(0.,2.5,0.), u2=vec3(uS.x+2.6,uK.y-9.,0.); float b=caps(p,m-dr*7.-vec3(0.,2.5,0.),u1,9.4*q,9.*q); b=smin(b,caps(p,u1,u2,9.*q,8.8*q),5.); b=smin(b,caps(p,u2,j,8.8*q,(9.6+bulge(top))*q),5.); d=smin(d,b,4.); }
+  return d;
+}
+vec2 chai(vec3 p){
+  vec2 o=vec2(1e3,13.); float r=length(p.xz);
+  float rp=rope(p); float d=rp*.8;
+  if(uLevel>13.5){ float s=uLevel+uRip*sin(r*.30-uRipT)*exp(-r*.028)+noise(p*.07+uDraw)*.8; float pl=smax(max(r-inner(p.y)+.6,12.6-p.y),p.y-s,5.); d=smin(d,pl*.9,11.); }
+  add(o,d-.25*noise(p*.16+uDraw*3.),13.);
+  if(uDrop.w>0.){ vec3 q=p-uDrop.xyz; float st=uS2.w; q.y/=st; q.xz*=1.+.35*smoothstep(0.,1.2*uDrop.w,q.y); add(o,(length(q)-uDrop.w)*.7,13.); }
+  for(int i=0;i<uBlobs;i++){ vec4 b=uBlob[i]; add(o,length((p-b.xyz)*vec3(1.,.88,1.))-b.w,13.); }
+  if(uFroth>0.){ float far=max(abs(p.y-uLevel)-13.,r-76.); if(far>6.) add(o,far,14.); else { float R=inner(uLevel), a=atan(p.z,p.x);
+    for(int k=0;k<4;k++){ float n=k==0?23.:k==1?17.:k==2?12.:8., rr=R-(k==0?5.5:k==1?15.5:k==2?26.:37.), c=2.*PI/n, full=R-rr; for(float s=0.;s<2.;s++){ rr=R-full; float id=floor(a/c)+s, hh=h11(mod(id,n)+float(k)*37.), hb=h11(hh*91.+uDraw);
+      float th=id*c+(hh-.5)*.2+(hb-.5)*.05, sz=3.3+hh*hh*4.6; sz*=uFroth*(k==3?smoothstep(.4,.6,hh):1.);
+      rr=min(rr+(hb-.5)*2.+(hh-.5)*4.*float(k),R-sz+.5); vec3 b=vec3(cos(th)*rr,uLevel+.6+hh*2.2,sin(th)*rr); add(o,(length(p-b)-sz)*.9,14.); } } } }
+  return o;
+}
+float steam(vec3 p){
+  vec2 c=uSteamBox.xy, h=uSteamBox.zw; float bb=length(max(abs(vec3(p.xy-c,p.z))-vec3(h,40.),0.)); if(bb>12.) return bb;
+  float d=1e3;
+  for(int w=0;w<3;w++){ if(uSteamOn[w]==0) continue; float e=1e3; for(int i=0;i<17;i++){ vec4 a=uSteam[w*18+i], b=uSteam[w*18+i+1]; e=smin(e,caps(p,a.xyz,b.xyz,a.w,b.w),2.5); } d=min(d,e); }
+  // Pulled cotton, tufts on tufts.
+  return (d+gFuzz-3.6*noise(p*.07+uDraw*5.3)-1.6*noise(p*.17+uDraw*7.7)-.7*noise(p*.4+uDraw*2.))*.72;
+}
+vec2 bulb(vec3 p){
+  vec3 q=p-vec3(-248.,1010.,-150.); q.xy=rot(uSway)*q.xy; float b=length(vec2(q.x,q.z))-52.; if(b>14.) return vec2(b,8.);
+  vec2 o=vec2(1e3,8.); float lm=lump(q,.05,21.);
+  float g=length(q-vec3(0.,-289.,0.))-35.; g=smin(g,caps(q,vec3(0.,-262.,0.),vec3(0.,-236.,0.),18.,15.),22.); add(o,g-lm*1.5,8.);
+  float s=cyl(q-vec3(0.,-226.,0.),19.,15.,5.)-.9*cos(q.y*.9); s=smin(s,cyl(q-vec3(0.,-206.,0.),11.,9.,4.),5.); add(o,s*.8-lm*.6,7.);
+  add(o,(length(vec2(q.x+1.5*sin(q.y*.05),q.z))-4.4-.5*noise(q*.1))*.9+max(0.,-198.-q.y),6.); return o;
+}
+vec2 awning(vec3 p){
+  vec3 q=p-vec3(0.,941.,-160.); float b=-q.y-12.; if(b>80.) return vec2(b,5.);
+  vec2 o=vec2(1e3,5.); float c=97.6, k=floor(q.x/c), hh=h11(k+7.);
+  for(float s=-1.;s<2.;s++){ float i=k+s, g=h11(i+7.); vec3 l=q-vec3((i+.5)*c,(g-.5)*7.,(g-.5)*5.); l.xy=rot((g-.5)*.05)*l.xy; l.z+=l.y*.05;
+    float t=min(length(vec2(l.x,l.y-46.))-46.5,max(abs(l.x)-46.5,46.-l.y)); vec2 w=vec2(t+9.,abs(l.z)-10.+9.); float d=length(max(w,0.))+min(max(w.x,w.y),0.)-9.;
+    d-=lump(l,.04,i*3.)*1.9; add(o,d*.85,mod(i,2.)<.5?5.:5.5); }
+  float rl=length(vec2(q.y-103.-2.*sin(q.x*.013),q.z-14.))-15.; add(o,rl-lump(q,.04,5.)*1.6,18.5); return o;
+}
+vec2 jar(vec3 p){
+  vec3 q=p-vec3(-244.,0.,-30.); float b=max(length(q.xz)-80.,q.y-236.); if(b>14.) return vec2(b,9.);
+  vec2 o=vec2(1e3,10.); float lm=lump(q,.05,31.);
+  for(int i=0;i<10;i++){ vec3 l=q-uBisP[i], n=uBisN[i]; float h=dot(l,n); vec3 f=l-n*h; float r=length(f); if(r>48.||abs(h)>30.) { add(o,max(r-34.,abs(h)-12.),10.); continue; }
+    float sc=abs(fract(atan(dot(f,normalize(vec3(n.y,-n.x,0.))),f.z)/(2.*PI)*20.+.5)-.5); vec2 w=vec2(r-26.5+1.3*smoothstep(.2,.5,sc),abs(h)-8.)+5.; float d=length(max(w,0.))+min(max(w.x,w.y),0.)-5.; add(o,(d-lm*1.1)*.85,10.); }
+  float lid=cyl(q-vec3(0.,181.,0.),63.,12.,7.); lid=smin(lid,ell(q-vec3(0.,190.,0.),vec3(55.,17.,55.)),5.); lid=smin(lid,ell(q-vec3(0.,216.,0.),vec3(15.,13.,15.)),5.); add(o,lid-lm*1.5,9.);
+  return o;
+}
+float arc(vec2 p,float R,float open){ float a=abs(atan(p.y,p.x)); vec2 q=a<open?vec2(cos(open),sin(open))*R:normalize(p)*R; q.y=a<open?sign(p.y)*abs(q.y):q.y; return length(p-q); }
+vec2 front(vec3 p){
+  vec2 o=vec2(1e3,3.); float lm=lump(p,.03,51.);
+  float plank=abs(fract((p.x+18.)/120.)-.5)*120., top=box(p-vec3(0.,-17.,-114.),vec3(430.,17.,218.),9.)-lm*1.2; top+=1.4*exp(-pow((p.z-38.)/2.2,2.))*step(-8.,p.y); add(o,top,2.);
+  float pan=box(p-vec3(0.,-200.,-30.),vec3(430.,170.,112.),4.)-lm*1.3+4.*exp(-pow((60.-plank)/3.4,2.)); add(o,pan*.8,3.);
+  if(p.y<-28.&&p.z>50.){
+    vec3 q=p-vec3(0.,-132.,91.); float sd=lump(q,.05,61.)*1.4, d; vec2 v=q.xy; float r=11.5;
+    // Letters rolled into ropes and pressed on.
+    vec2 c=v-vec2(-124.,0.); c=rot(.04)*c; d=length(vec2(arc(c*vec2(1.12,.98),43.,.78),q.z))-r;
+    vec2 h=rot(-.03)*(v-vec2(-30.,0.)); vec3 hz=vec3(h,q.z);
+    d=min(d,min(caps(hz,vec3(-27.,43.,0.),vec3(-26.,-43.,0.),r,r+1.),caps(hz,vec3(27.,44.,0.),vec3(28.,-42.,0.),r+.6,r))); d=smin(d,caps(hz,vec3(-26.,1.,2.),vec3(27.,3.,2.),r-1.,r-1.5),3.);
+    vec3 az=vec3(rot(.02)*(v-vec2(68.,0.)),q.z); d=min(d,min(caps(az,vec3(0.,44.,0.),vec3(-34.,-42.,0.),r,r+.8),caps(az,vec3(2.,44.,1.),vec3(34.,-42.,0.),r,r))); d=smin(d,caps(az,vec3(-20.,-14.,3.),vec3(21.,-13.,3.),r-2.,r-2.),3.);
+    vec3 iz=vec3(rot(-.05)*(v-vec2(143.,0.)),q.z); d=min(d,caps(iz,vec3(0.,44.,0.),vec3(0.,-42.,0.),r+.6,r));
+    add(o,(d-sd)*.9,4.);
+    for(float s=-1.;s<2.;s+=2.){ vec3 f=q-vec3(s*246.,0.,0.); if(length(f)>66.){ add(o,length(f)-50.,18.); continue; } f.xy=rot(s*.3)*f.xy; float a=atan(f.y,f.x), fd=1e3;
+      for(int k=0;k<3;k++){ float n=k==0?11.:k==1?8.:5., R=k==0?31.:k==1?19.:8., cc=2.*PI/n, id=floor(a/cc+.5), th=id*cc; vec2 e=rot(-th)*f.xy; fd=min(fd,ell(vec3(e.x-R,e.y,f.z-float(k)*6.),vec3(12.,k==0?9.6:8.4,9.))); } add(o,(fd-sd*.4)*.8,18.); }
+  }
+  return o;
+}
+vec2 spice(vec3 p){
+  vec3 q=p-vec3(226.,0.,20.); float b=length(q-vec3(0.,14.,0.))-78.; if(b>12.) return vec2(b,16.);
+  vec2 o=vec2(1e3,16.); float lm=lump(q,.07,71.);
+  float g=caps(q,vec3(-8.,19.,-12.),vec3(44.,21.,-10.),17.,15.); g=smin(g,caps(q,vec3(8.,24.,-12.),vec3(2.,45.,-16.),12.,10.),7.); g=smin(g,caps(q,vec3(36.,20.,-10.),vec3(58.,38.,-14.),11.,8.5),7.); g=smin(g,caps(q,vec3(22.,17.,-4.),vec3(28.,13.,14.),12.,9.),7.); add(o,(g-lm*1.8-.8*sin(q.x*.55+lm))*.8,16.);
+  for(int i=0;i<3;i++){ vec3 c=i==0?vec3(-44.,8.5,16.):i==1?vec3(-18.,8.5,38.):vec3(16.,8.5,42.); vec3 l=q-c; l.xz=rot(i==0?.5:i==1?-.35:1.1)*l.xz; float cr=abs(sin(atan(l.z,l.y)*2.5)); add(o,(ell(l,vec3(16.5,9.,9.))+1.3*pow(1.-cr,4.)-lm*.5)*.75,17.); }
+  return o;
+}
+bool gShadow=false; 
+vec2 map(vec3 p){
+  vec2 o=vec2(p.z-WALL-noise(p*.012)*3.,1.);
+  vec2 a=front(p); if(a.x<o.x) o=a;
+  a=awning(p); if(a.x<o.x) o=a;
+  a=kettle(p); if(a.x<o.x) o=a;
+  a=jar(p); if(a.x<o.x) o=a;
+  a=spice(p); if(a.x<o.x) o=a;
+  if(!gShadow){ a=bulb(p); if(a.x<o.x) o=a; }
+  float b=max(length(p.xz-vec2(uS.x*.5,0.))-82.,p.y-uK.y-30.); if(b>14.) add(o,b,13.); else { a=chai(p); if(a.x<o.x) o=a; }
+  if(uSteamBox.z>0.&&!gShadow) add(o,steam(p),15.);
+  return o;
+}
+// Clear parts, the glass and the jar, kept apart so light can be gathered along their thickness.
+float clear_(vec3 p,bool cup){
+  float r=length(p.xz), lm=noise(p*.03+3.)*1.+.5*noise(p*.06+uDraw*3.);
+  if(cup){ float rib=smoothstep(18.,34.,p.y)*(1.-smoothstep(138.,156.,p.y)); float th=atan(p.z,p.x);
+    float ro=mix(58.,75.,p.y/200.)+rib*(1.1*cos(th*18.)-.2)+1.6*smoothstep(186.,197.,p.y); float a=smax(r-ro,abs(p.y-100.)-100.,5.)-lm*.8; float i=max(r-inner(p.y),12.-p.y); return smax(a,-i,3.); }
+  float a=smax(r-66.+10.*smoothstep(158.,182.,p.y),abs(p.y-90.)-90.,14.)-lm*1.2; float i=smax(r-59.5+10.*smoothstep(158.,182.,p.y),8.-p.y,10.); return smax(a,-i,3.);
+}
+vec3 clayN(vec3 p){ vec2 e=vec2(.7,-.7); return normalize(e.xyy*map(p+e.xyy).x+e.yyx*map(p+e.yyx).x+e.yxy*map(p+e.yxy).x+e.xxx*map(p+e.xxx).x); }
+float shade(vec3 p,vec3 l){
+  gShadow=true; float s=1., t=3.;
+  for(int i=0;i<44;i++){ vec3 q=p+l*t; float d=map(q).x; s=min(s,.5+.5*d*9./t); if(s<0.||t>820.||q.y>1150.) break; t+=clamp(d,3.,70.); }
+  gShadow=false; s=clamp(s,0.,1.); s=s*s*(3.-2.*s);
+  // The glass and the jar dim what is behind them a little.
+  for(int i=0;i<2;i++){ vec3 c=i==0?vec3(0.):vec3(-244.,0.,-30.); vec2 o=p.xz-c.xz; float k=-dot(o,l.xz)/dot(l.xz,l.xz); float dm=length(o+l.xz*k), y=p.y+l.y*k; if(k>0.&&length(o)>60.) s*=1.-.30*(1.-smoothstep(40.,76.,dm))*(1.-smoothstep(150.,230.,y)); }
+  return s;
+}
+float occ(vec3 p,vec3 n,float j){ gShadow=true; float o=0., w=1.; for(int i=0;i<5;i++){ float h=2.+(float(i)+j)*11.; o+=(h-map(p+n*h).x)*w/h*.5; w*=.72; } gShadow=false; return clamp(1.-o*.78,0.,1.); }
+vec3 lin(float r,float g,float b){ return pow(vec3(r,g,b)/255.,vec3(2.2)); }
+// Triplanar slopes of the baked tile, the same fingerprints on every face of a lump.
+vec4 press(vec3 p,vec3 n,vec2 off,float sc){
+  vec3 w=pow(abs(n),vec3(4.)); w/=w.x+w.y+w.z; float k=sc/512.;
+  vec4 a=texture(uClay,p.zy*k+off), b=texture(uClay,p.xz*k+off+.37), c=texture(uClay,p.xy*k+off+.71);
+  return vec4(vec3(0.,a.y,a.x)*w.x+vec3(b.x,0.,b.y)*w.y+vec3(c.x,c.y,0.)*w.z, a.a*w.x+b.a*w.y+c.a*w.z);
+}
+vec3 softbox(vec3 r,float tight){ float a=smoothstep(tight,1.,dot(r,normalize(vec3(-.55,.55,.63)))); float b=smoothstep(tight+.04,1.,dot(r,normalize(vec3(.86,.18,.48)))); return vec3(1.,.97,.9)*a+vec3(.75,.88,1.)*b*.45; }
+vec3 material(float id,vec3 p,out vec3 q,out float bump,out float sheen,out float boil,inout vec3 glow){
+  q=p; bump=1.; sheen=.16; boil=.35;
+  if(id<1.5){ bump=.35; sheen=.0; boil=0.; vec2 a=rot(.95)*p.xy, b=rot(-.75)*p.xy; float w=smoothstep(-.25,.25,noise(vec3(p.xy*.011,5.))), s=mix(noise(vec3(a.x*.007,a.y*.045,3.)),noise(vec3(b.x*.007,b.y*.045,7.)),w), f=mix(noise(vec3(a.x*.02,a.y*.3,9.)),noise(vec3(b.x*.02,b.y*.3,11.)),w); vec3 c=mix(lin(156.,204.,225.),lin(172.,214.,230.),.5+.5*s); c*=1.+.035*f; return mix(c,lin(206.,226.,226.),.35*smoothstep(900.,100.,p.y)); }
+  if(id<2.5){ bump=.9; boil=.1; float g=noise(vec3(p.x*.012,p.z*.16,p.y*.2)); return mix(lin(158.,98.,58.),lin(188.,124.,76.),.5+.5*g); }
+  if(id<3.5){ bump=1.; boil=.1; float g=noise(vec3(p.x*.17+sin(p.y*.02),p.y*.012,1.)); return mix(lin(104.,58.,36.),lin(128.,74.,46.),.5+.5*g)*(.94+.12*h11(floor((p.x+18.)/120.+.0))); }
+  if(id<4.5) return lin(255.,236.,200.);
+  if(id<5.2){ boil=.2; return lin(232.,92.,70.); }
+  if(id<5.8){ boil=.2; return lin(253.,238.,212.); }
+  if(id<6.5) return lin(70.,56.,52.);
+  if(id<7.5) return lin(120.,78.,52.);
+  if(id<8.5){ glow=lin(255.,196.,92.)*.62; return lin(255.,214.,120.); }
+  if(id<9.5) return lin(242.,172.,62.);
+  if(id<10.5){ bump=1.3; return lin(222.,160.,88.); }
+  if(id<12.5){ q=toKettle(p); boil=.55; if(id<11.5){ sheen=.78; bump=1.05; float r=length(q.xy-M); vec3 c=id>11.1?lin(176.,177.,180.):lin(186.,187.,189.); c=mix(c,lin(96.,90.,88.),smoothstep(0.,-96.,q.y)*.85); vec3 u=vec3(q.xy-M,q.z); float al=dot(u,MOUTH3); return r<24.&&al<-1.&&length(u-MOUTH3*al)<11.6-.25*al?c*.07:c; } sheen=.3; return lin(50.,46.,48.); }
+  if(id<13.5){ q=p+vec3(0.,uDraw*31.,0.); boil=.8; sheen=.3; bump=length(p.xz)>30.?.55:.9; float s=noise(vec3(p.x*.12,(p.y+uDraw*27.)*.022,p.z*.12)); return mix(lin(164.,97.,55.),lin(196.,131.,84.),.5+.5*s); }
+  if(id<14.5){ bump=.5; sheen=.25; return lin(247.,212.,158.); }
+  if(id<15.5){ bump=.7; sheen=.02; boil=1.; glow=vec3(.17,.17,.18); return lin(255.,252.,246.); }
+  if(id<16.5) return lin(214.,172.,112.);
+  if(id<17.5) return lin(146.,178.,92.);
+  if(id<18.2) return lin(250.,158.,40.);
+  return lin(206.,70.,56.);
+}
+vec3 lit(vec3 p,vec3 rd,float id,vec3 rn){
+  vec3 n=clayN(p), q, glow=vec3(0.); float bump,sheen,boil; vec3 al=material(id,p,q,bump,sheen,boil,glow);
+  float seed=floor(id)*.137; vec2 st=vec2(seed,seed*2.7), mv=h33(uDraw*1.7+id).xy;
+  vec4 a=press(q,n,st,1.), b=press(q,n,mv,1.); vec3 g=a.xyz*(1.-boil*.5)+b.xyz*boil*.75; g-=n*dot(g,n); vec3 m=normalize(n-g*bump*.62);
+  al*=1.+.07*(a.w+boil*b.w);
+  vec3 l=normalize(KEY+rn*.05); float nl=dot(m,l), dif=clamp((nl+.14)/1.14,0.,1.); dif*=dif>0.?1.:0.;
+  float sh=dot(n,l)>-.15?shade(p+n*2.5,l):0.; if(id<1.5) sh=mix(.6,1.,sh); float ao=id<1.5?mix(1.,occ(p,n,rn.x+.5),.8):occ(p,n,rn.x+.5);
+  vec3 bounce=mix(vec3(1.),al,.55);                       // light that has already touched the same clay
+  vec3 key=vec3(1.,.945,.85)*2.35, sky=mix(vec3(.50,.34,.24),vec3(.66,.76,.90),.5+.5*m.y)*.62;
+  vec3 c=al*(key*dif*mix(vec3(sh),vec3(1.),vec3(.06,.03,.02)*step(0.,nl)) + sky*mix(vec3(ao),vec3(1.),bounce*.25*(1.-ao)) + vec3(.55,.70,.95)*.34*clamp(dot(m,normalize(vec3(.8,.1,.35))),0.,1.)*ao);
+  // Warm light off the bulb.
+  vec3 bl=vec3(-248.,722.,-150.)-p; float bd=length(bl); if(id>8.5||id<7.5) c+=al*vec3(1.,.62,.26)*1.1*clamp(dot(m,bl/bd)+.1,0.,1.)/(1.+bd*bd/7500.);
+  vec3 hv=normalize(l-rd); float nh=max(dot(m,hv),0.), fr=pow(1.-max(dot(m,-rd),0.),4.);
+  c+=sheen*(pow(nh,22.)*1.05+pow(nh,110.)*.9)*sh*vec3(1.,.97,.92)*step(0.,nl)+sheen*fr*.55*ao*vec3(.8,.9,1.);
+  return c+glow*al*1.5;
+}
+vec4 clearLayer(vec3 ro,vec3 rd,float tMax,bool cup,float j,out vec3 spec){
+  spec=vec3(0.); vec3 o=ro-(cup?vec3(0.):vec3(-244.,0.,-30.)); float R=cup?80.:72.; float a=dot(rd.xz,rd.xz), b=dot(o.xz,rd.xz), c=dot(o.xz,o.xz)-R*R, h=b*b-a*c; if(h<0.) return vec4(0.);
+  h=sqrt(h); float t0=(-b-h)/a, t1=min((-b+h)/a,tMax); if(t1<=t0||o.y+rd.y*t0<-30.||o.y+rd.y*t0>250.) return vec4(0.);
+  const int N=44; float dt=(t1-t0)/float(N), th=0., hit=-1.; for(int i=0;i<N;i++){ float t=t0+(float(i)+j)*dt; float d=clear_(o+rd*t,cup); th+=dt*(1.-smoothstep(-1.2,1.2,d)); if(hit<0.&&d<.2) hit=t; }
+  if(hit<0.) return vec4(0.);
+  for(int i=0;i<4;i++) hit+=clear_(o+rd*hit,cup)*.9;
+  vec3 p=o+rd*hit; vec2 e=vec2(.9,-.9); vec3 n=normalize(e.xyy*clear_(p+e.xyy,cup)+e.yyx*clear_(p+e.yyx,cup)+e.yxy*clear_(p+e.yxy,cup)+e.xxx*clear_(p+e.xxx,cup));
+  vec4 g=press(p,n,vec2(.2),1.); n=normalize(n-(g.xyz-n*dot(g.xyz,n))*.10);
+  vec3 r=reflect(rd,n); float fr=.05+.95*pow(1.-max(dot(n,-rd),0.),4.); float st=smoothstep(.13,.02,abs(n.x+.56))*smoothstep(.0,.25,n.z), s2=smoothstep(.06,.02,abs(n.x-.72))*smoothstep(.0,.2,n.z); float hh=cup?smoothstep(16.,40.,p.y)*smoothstep(190.,170.,p.y):smoothstep(20.,50.,p.y)*smoothstep(158.,140.,p.y); spec=(vec3(1.,.97,.92)*st*(cup?.85:.5)+vec3(.8,.92,1.)*s2*.4)*hh+softbox(r,.93)*.8+vec3(.8,.92,1.)*fr*.2;
+  float al=1.-exp(-th*(.007+(cup?.045*smoothstep(188.,195.,p.y):0.))-max(th-13.,0.)*(cup?.06:.035)); return vec4(vec3(.90,.97,1.)*(cup?1.75:1.25)*(.9+.2*n.y-.12*n.x),al);
+}
+void main(){
+  uvec2 px=uvec2(gl_FragCoord.xy); uint s=pcg(px.x+pcg(px.y+97u)); float f[6]; float go[6]=float[6](.7548777,.5698403,.8191725,.6710436,.5497005,.8566749); // each pixel walks its own even sequence, which keeps grain out of the soft edges
+  for(int i=0;i<6;i++){ s=pcg(s); f[i]=fract(float(s>>8)/16777216.+uPass*go[i]); }
+  float sc=uRes.x/720.; vec2 g=(gl_FragCoord.xy+vec2(f[0],f[1])-vec2(0.))/sc; vec3 target=vec3(g.x-360.,g.y-240.,0.);
+  // A real lens on a table set. The plane of the pour is sharp, the wall falls away softly.
+  gFuzz=f[4]*f[4]*9.-2.5; float la=f[2]*6.2832, lr=sqrt(f[3])*17.; vec3 eye=vec3(cos(la)*lr,EYE+sin(la)*lr,D), rd=normalize(target-eye);
+  float t=(D-178.)/-rd.z, end=(D-WALL+14.)/-rd.z; vec2 h=vec2(0.,1.); bool ok=false;
+  for(int i=0;i<110;i++){ h=map(eye+rd*t); if(h.x<.12){ ok=true; break; } t+=h.x*.92; if(t>end) break; }
+  if(!ok) h.y=h.y<.5?1.:h.y; t=min(t,end);
+  vec3 p=eye+rd*t, rn=vec3(f[4],f[5],f[0])-.5, c=lit(p,rd,h.y,rn*2.), sp;
+  vec4 k=clearLayer(eye,rd,t,false,f[5],sp); c=mix(c,k.rgb,k.a)+sp;
+  k=clearLayer(eye,rd,t,true,f[4],sp); c=mix(c,k.rgb,k.a)+sp;
+  O=vec4(min(c,vec3(6.)),1.);
+}`;
+const SHOW = /* glsl */ `#version 300 es
+precision highp float; out vec4 O; uniform sampler2D uT; uniform vec2 uRes; uniform float uGain;
+void main(){ vec2 u=gl_FragCoord.xy/uRes; vec4 a=texelFetch(uT,ivec2(gl_FragCoord.xy),0); vec3 c=a.rgb/a.a*uGain;
+  vec2 v=(u-vec2(.5,.48))*vec2(.86,1.); c*=1.-.42*smoothstep(.28,.86,length(v));
+  c=c*1.02; c=mix(c,1.-exp(-(c-.55)*1.55)*.45-.0,step(.55,c)*smoothstep(.55,.8,c)); float l=dot(c,vec3(.3,.59,.11)); c=mix(vec3(l),c,1.10);
+  O=vec4(pow(clamp(c,0.,1.),vec3(1./2.2)),1.); }`;
+
+// ---------- drawing ----------
+const canvas = document.getElementById('c'), scale = Math.max(1, Math.min(1.5, window.devicePixelRatio || 1));
+canvas.width = Math.round(W * scale); canvas.height = Math.round(H * scale);
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+gl.getExtension('EXT_color_buffer_float'); gl.getExtension('EXT_float_blend'); gl.getExtension('OES_texture_float_linear');
+function program(src) {
+  const p = gl.createProgram();
+  for (const [type, code] of [[gl.VERTEX_SHADER, '#version 300 es\nvoid main(){ vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.); gl_Position=vec4(p,0.,1.); }'], [gl.FRAGMENT_SHADER, src]]) { const s = gl.createShader(type); gl.shaderSource(s, code); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); gl.attachShader(p, s); }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const seen = {}; return { p, u: (n) => seen[n] ??= gl.getUniformLocation(p, n) };
+}
+const main = program(FRAG), show = program(SHOW);
+gl.bindVertexArray(gl.createVertexArray());
+const clayTex = gl.createTexture(); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, clayTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, TILE, TILE, 0, gl.RGBA, gl.FLOAT, bakeClay());
+for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.REPEAT]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+const noiseTex = gl.createTexture(), nd = new Float32Array(32 ** 3), nr = rng(77); for (let i = 0; i < nd.length; i++) nd[i] = nr();
+gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_3D, noiseTex); gl.texImage3D(gl.TEXTURE_3D, 0, gl.R16F, 32, 32, 32, 0, gl.RED, gl.FLOAT, nd);
+for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.REPEAT], [gl.TEXTURE_WRAP_R, gl.REPEAT]]) gl.texParameteri(gl.TEXTURE_3D, k, v);
+const sum = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sum);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, canvas.width, canvas.height, 0, gl.RGBA, gl.FLOAT, null);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sum, 0);
+
+function setScene(d) {
+  const t = d / FPS + 1e-6, k = kettlePose(d, t), s = stream(d, t, k), L = level(t), w = wisps(d, t), blobs = splash(d, t, s), u = main.u, drop = DROP[d];
+  gl.uniform2f(u('uRes'), canvas.width, canvas.height); gl.uniform1f(u('uDraw'), d); gl.uniform1i(u('uClay'), 1); gl.uniform1i(u('uN'), 2);
+  gl.uniform4f(u('uK'), k.x, k.y, k.a, k.sq);
+  gl.uniform4f(u('uS'), s.x, s.top, s.bot, s.live); gl.uniform4f(u('uS2'), s.dir[0], s.dir[1], s.thin, drop ? drop[2] : 1);
+  gl.uniform4f(u('uDrop'), s.x + 2, k.y + (drop ? drop[0] : 0), 0, drop ? drop[1] : 0);
+  gl.uniform1f(u('uLevel'), t < 0.62 ? 0 : L); gl.uniform1f(u('uFroth'), inOut(seg(t, 0.8, 1.5)));
+  gl.uniform1f(u('uRip'), s.live && s.landed ? 2.6 : d >= 30 && d < 36 ? 3.4 * Math.pow(0.66, d - 30) : 0); gl.uniform1f(u('uRipT'), d * 1.9);
+  gl.uniform1f(u('uSway'), 0.05 * Math.sin(t * Math.PI + 0.6));
+  gl.uniform1i(u('uBlobs'), blobs.length); if (blobs.length) gl.uniform4fv(u('uBlob'), new Float32Array(blobs.flat()));
+  const all = new Float32Array(54 * 4), on = [0, 0, 0]; let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  w.forEach((pts, i) => { if (!pts) return; on[i] = 1; pts.forEach((p, j) => { all.set(p, (i * 18 + j) * 4); x0 = Math.min(x0, p[0] - p[3]); x1 = Math.max(x1, p[0] + p[3]); y0 = Math.min(y0, p[1] - p[3]); y1 = Math.max(y1, p[1] + p[3]); }); });
+  gl.uniform4fv(u('uSteam'), all); gl.uniform1iv(u('uSteamOn'), on);
+  if (on.some(Boolean)) gl.uniform4f(u('uSteamBox'), (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2); else gl.uniform4f(u('uSteamBox'), 0, 0, 0, 0);
+  gl.uniform3fv(u('uBisP'), new Float32Array(biscuits.flatMap((b) => b.slice(0, 3))));
+  gl.uniform3fv(u('uBisN'), new Float32Array(biscuits.flatMap((b) => { const n = Math.hypot(b[3], b[4], b[5]); return [b[3] / n, b[4] / n, b[5] / n]; })));
+}
+function draw(d, passes) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(main.p); setScene(d); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  const px = new Float32Array(4);
+  for (let i = 0; i < passes; i++) { gl.uniform1f(main.u('uPass'), i); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); }
+  gl.disable(gl.BLEND); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(show.p); gl.uniform1i(show.u('uT'), 0); gl.uniform2f(show.u('uRes'), canvas.width, canvas.height);
+  gl.uniform1f(show.u('uGain'), 0.62 * (1 + (hash(d * 7 + 3) - 0.5) * 0.012)); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.finish();
+}
+const drawing = (t) => Math.min(47, Math.max(0, Math.floor(t * FPS + 1e-4)));
+let last = -1;
+// Twelve drawings a second, so a clip frame that falls on the same drawing shows the same photograph.
+window.seek = (t) => { const d = drawing(t); if (d !== last) { draw(d, window.PASSES || 24); last = d; } };
+// Where things are on the page at t, for checking the pour by numbers.
+window.probe = (t) => {
+  const d = drawing(t), q = d / FPS + 1e-6, k = kettlePose(d, q), s = stream(d, q, k), c = Math.cos(k.a), n = Math.sin(k.a);
+  let right = -1e9; for (let i = 0; i < 360; i++) { const a = i * DEG, bx = Math.cos(a) * 132 * Math.sqrt(1 / k.sq) - MOUTH[0], by = (Math.sin(a) * 100 - 8 - MOUTH[1]) * k.sq; right = Math.max(right, (k.x + bx * c - by * n) + 360); }
+  const L = level(q); return { d, live: s.live, tip: [360 + k.x, 1040 - k.y], tilt: k.a / DEG, streamX: 360 + s.x, streamTop: 1040 - s.top, streamBottom: 1040 - s.bot, chai: 1040 - L, innerR: lerp(58, 75, L / 200) - 6.5, bodyRight: right, splash: splash(d, q, s).map((b) => [b[0], b[1], Math.hypot(b[0], b[2]) + b[3], lerp(58, 75, b[1] / 200) - 6.5]) };
+};
+if (location.hash === '#play') {
+  const stills = []; for (let d = 0; d < 48; d++) { draw(d, 6); const c = document.createElement('canvas'); c.width = canvas.width; c.height = canvas.height; c.getContext('2d').drawImage(canvas, 0, 0); stills.push(c); await new Promise((r) => requestAnimationFrame(r)); }
+  const view = document.createElement('canvas'); view.width = canvas.width; view.height = canvas.height; canvas.replaceWith(view); const g = view.getContext('2d');
+  const tick = (ms) => { g.drawImage(stills[drawing(ms / 1000 % 4)], 0, 0); requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

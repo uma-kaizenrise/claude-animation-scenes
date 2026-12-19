@@ -1,0 +1,5 @@
+# Papercraft
+
+Build the scene in examples/chai/SCENE.md as one animated page in this style.
+
+Folded paper models, like a pop up book, different from the flat cut paper of style 3. Real 3D in three.js, everything built from folded white and pastel card with clean scored creases, visible tabs, flat facets and white paper edges, lit by soft daylight with gentle shadows. The kettle is a folded paper polyhedron with a paper strip handle. The glass is a pleated translucent vellum cup. The stall opens like a pop up book page, with the awning as an accordion fold that unfolds in the first 0.35 seconds. Clouds and little houses stand on paper tabs behind. The stream is a long pleated strip of brown paper that unfolds concertina style as the kettle rises, the chai level a pleated brown insert that rises in the cup, and the steam spiral cut paper springs that uncoil upward. Pale sky blue, cream and coral with the chai as the strongest colour. The camera drifts a few degrees. Crisp and delightful.

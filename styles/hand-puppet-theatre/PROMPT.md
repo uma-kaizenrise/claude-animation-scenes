@@ -1,0 +1,5 @@
+# Hand puppet theatre
+
+Build the scene in examples/chai/SCENE.md as one animated page in this style.
+
+A small travelling puppet theatre. Heavy velvet curtains in deep red with gold fringe and tassels frame both sides and swag across the top, with a carved gold and wood stage edge at the bottom and a row of small glowing footlights. The curtains are still swinging open slightly during the first 0.3 seconds. Behind them hangs a painted canvas backdrop of a tea stall, gently rippling. The kettle is a stage prop hung from a rod and strings, held by a puppeteer's hand in a black sleeve coming down from the top, and the hand pulls the kettle up in the pull. The glass is an oversized stage prop. The stream is a shiny brown satin ribbon drawn out of the spout, with folds and a sheen running down it, and the steam is thin white gauze on wires. A warm spotlight follows the kettle and leaves the corners dark. Rich shading, folds, shine and shadows, never flat. The hand must look like a believable hand with clear fingers gripping the rod.

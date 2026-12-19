@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Papercraft</title>
+<style>
+html,body{margin:0;padding:0;width:720px;height:1280px;overflow:hidden;background:#f3e6d2}
+canvas{display:block}
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from '/tools/three.module.js';
+
+// World units. One unit is one pixel on the plane z 0, x 0 is column 360, y 0 is row 640, y points up.
+const W = 720, H = 1280, DEG = Math.PI / 180, TAU = Math.PI * 2;
+const PLAY = location.hash === '#play';
+const SAMPLES = PLAY ? 10 : 72;
+const COUNTER = -400, FLOOR = -552, BACK = -270;
+const CUP = { h: 200, r0: 58, r1: 75, pleats: 22 };
+const LOW = 0, HIGH = 310;
+
+// ---------- maths ----------
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const smooth = (k) => k * k * (3 - 2 * k);
+const inOut = (k) => k * k * k * (k * (6 * k - 15) + 10);
+const outCubic = (k) => 1 - Math.pow(1 - k, 3);
+const outBack = (k, s = 1.4) => 1 + (s + 1) * Math.pow(k - 1, 3) + s * Math.pow(k - 1, 2);
+const ring = (t, t0, amp, freq, decay) => t < t0 ? 0 : amp * Math.exp(-(t - t0) * decay) * Math.sin((t - t0) * freq);
+const rng = (seed) => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let z = Math.imul(seed ^ seed >>> 15, 1 | seed); z = z + Math.imul(z ^ z >>> 7, 61 | z) ^ z; return ((z ^ z >>> 14) >>> 0) / 4294967296; };
+const frac = (v) => v - Math.floor(v);
+const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+const V = (x, y, z = 0) => new THREE.Vector3(x, y, z);
+const C = (hex, k = 1) => { const c = new THREE.Color(hex); return [c.r * k, c.g * k, c.b * k]; };
+const tint = (c, k) => c.map((v) => v * k);
+
+// ---------- palette ----------
+const SKY = C('#a5d3ea'), WHITE = C('#fffdf8'), CREAM = C('#fbefd9'), CORAL = C('#f27a64'), BLUSH = C('#ffd3c4'), BUTTER = C('#fbdf9d'), MINT = C('#b9ddd0');
+const SILVER = C('#c3ccd9'), INK = C('#353a47'), WOOD = C('#f0cfa2'), CHAI = C('#b77242'), BREW = C('#ba7524'), CHAITOP = C('#d08d50'), FROTH = C('#f3d7ab');
+
+// ---------- folded paper. Every flat facet knows its distance to its own edges, so creases and cut edges stay crisp ----------
+const FAR = 1e4, NONE = -1, FOLD = 0, CUT = 1;
+class Paper {
+  constructor() { this.p = []; this.n = []; this.c = []; this.d = []; this.k = []; }
+  // pts is a convex polygon of 3 or 4 points. kinds gives each side in order, fold, cut or none.
+  face(pts, col, kinds = []) {
+    const n = V(0, 0), a = V(0, 0), b = V(0, 0), m = pts.length;
+    for (let i = 0; i < m; i++) n.add(a.copy(pts[i]).cross(pts[(i + 1) % m]));
+    if (n.lengthSq() < 1e-6) return this;
+    n.normalize();
+    const dist = pts.map((q) => [0, 1, 2, 3].map((e) => {
+      if (e >= m || (kinds[e] ?? FOLD) === NONE) return FAR;
+      a.copy(pts[(e + 1) % m]).sub(pts[e]); const l = a.length(); if (l < 1e-3) return FAR;
+      return a.cross(b.copy(q).sub(pts[e])).length() / l;
+    }));
+    const kk = [0, 1, 2, 3].map((e) => (kinds[e] ?? FOLD) === CUT ? 1 : 0);
+    for (let i = 1; i < m - 1; i++) for (const j of [0, i, i + 1]) {
+      this.p.push(pts[j].x, pts[j].y, pts[j].z); this.n.push(n.x, n.y, n.z); this.c.push(...col); this.d.push(...dist[j]); this.k.push(...kk);
+    }
+    return this;
+  }
+  // A faceted round body from a profile of [radius, height].
+  lathe(prof, n, col, { turn = 0, top, bottom, cut = [], ox = 0, oy = 0, oz = 0 } = {}) {
+    const at = (r, y, i) => V(ox + Math.sin((i + turn) / n * TAU) * r, oy + y, oz + Math.cos((i + turn) / n * TAU) * r);
+    for (let j = 0; j < prof.length - 1; j++) for (let i = 0; i < n; i++) {
+      const [r0, y0] = prof[j], [r1, y1] = prof[j + 1], c = typeof col === 'function' ? col(j, i) : col;
+      this.face([at(r0, y0, i), at(r0, y0, i + 1), at(r1, y1, i + 1), at(r1, y1, i)], c, [cut.includes(j) ? CUT : FOLD, FOLD, cut.includes(j + 1) ? CUT : FOLD, FOLD]);
+    }
+    const cap = (r, y, c) => { for (let i = 0; i < n; i++) this.face([V(ox, oy + y, oz), at(r, y, i), at(r, y, i + 1)], c, [NONE, CUT, NONE]); };
+    if (bottom) cap(prof[0][0], prof[0][1], bottom);
+    if (top) cap(prof.at(-1)[0], prof.at(-1)[1], top);
+    return this;
+  }
+  box(x, y, z, w, h, d, col, kind = FOLD) {
+    const q = (a, b, c) => V(x + a * w / 2, y + b * h / 2, z + c * d / 2), k = [kind, kind, kind, kind];
+    this.face([q(-1, -1, 1), q(1, -1, 1), q(1, 1, 1), q(-1, 1, 1)], col, k); this.face([q(1, -1, -1), q(-1, -1, -1), q(-1, 1, -1), q(1, 1, -1)], col, k);
+    this.face([q(1, -1, 1), q(1, -1, -1), q(1, 1, -1), q(1, 1, 1)], col, k); this.face([q(-1, -1, -1), q(-1, -1, 1), q(-1, 1, 1), q(-1, 1, -1)], col, k);
+    this.face([q(-1, 1, 1), q(1, 1, 1), q(1, 1, -1), q(-1, 1, -1)], col, k); this.face([q(-1, -1, -1), q(1, -1, -1), q(1, -1, 1), q(-1, -1, 1)], col, k);
+    return this;
+  }
+  build() {
+    const g = new THREE.BufferGeometry(), f = (v, s) => new THREE.Float32BufferAttribute(v, s);
+    g.setAttribute('position', f(this.p, 3)); g.setAttribute('normal', f(this.n, 3)); g.setAttribute('color', f(this.c, 3)); g.setAttribute('ed', f(this.d, 4)); g.setAttribute('ek', f(this.k, 4));
+    return g;
+  }
+}
+
+const GLSL_NOISE = `
+float h3(vec3 p){ p = fract(p * .3183099 + vec3(.71,.113,.419)); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float n3(vec3 x){ vec3 i = floor(x), f = fract(x); f = f*f*(3.-2.*f);
+  return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x),mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x),mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x),f.y),f.z); }
+`;
+function paperMat(extra = {}, vellum = 0) {
+  const m = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, ...extra });
+  m.onBeforeCompile = (s) => {
+    s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 ed; attribute vec4 ek; varying vec4 vEd; varying vec4 vEk; varying vec3 vP;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvEd = ed; vEk = ek; vP = position;');
+    s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec4 vEd; varying vec4 vEk; varying vec3 vP;' + GLSL_NOISE)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        float g = (n3(vP * .9) - .5) * .05 + (n3(vP * vec3(.22,.5,.3)) - .5) * .045 + (n3(vP * .02) - .5) * .05;
+        diffuseColor.rgb *= 1. + g;
+        float edge = 0., groove = 0., foldLine = mix(.16, .34, smoothstep(.05, .5, dot(diffuseColor.rgb, vec3(.33))));
+        for (int i = 0; i < 4; i++) {
+          float d = vEd[i];
+          edge = max(edge, (1. - smoothstep(vEk[i] > .5 ? 1.1 : .35, vEk[i] > .5 ? 2. : 1.35, d)) * (vEk[i] > .5 ? .95 : foldLine));
+          groove = max(groove, vEk[i] > .5 ? 0. : smoothstep(.8, 1.8, d) * (1. - smoothstep(2., 6., d)));
+        }
+        diffuseColor.rgb *= 1. - groove * .07;
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(1., .992, .972), edge);
+        ${vellum ? 'diffuseColor.a = mix(diffuseColor.a, .93, edge);' : ''}`);
+  };
+  m.customProgramCacheKey = () => 'paper' + vellum;
+  return m;
+}
+const paper = paperMat(), rimBack = paperMat({ transparent: true, opacity: 0.6, depthWrite: false, side: THREE.BackSide }, 1), rimFront = paperMat({ transparent: true, opacity: 0.55, depthWrite: false, side: THREE.FrontSide }, 1);
+const vellumBack = paperMat({ transparent: true, opacity: 0.3, depthWrite: false, side: THREE.BackSide }, 1), vellumFront = paperMat({ transparent: true, opacity: 0.12, depthWrite: false, side: THREE.FrontSide }, 1);
+
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#f3e6d2');
+const add = (geo, parent = scene, mat = paper) => { const m = new THREE.Mesh(geo, mat); m.castShadow = m.receiveShadow = true; m.frustumCulled = false; parent.add(m); return m; };
+const group = (x = 0, y = 0, z = 0, parent = scene) => { const g = new THREE.Group(); g.position.set(x, y, z); parent.add(g); return g; };
+const live = (mat = paper, parent = scene) => { const m = add(new THREE.BufferGeometry(), parent, mat); m.set = (p) => { m.geometry.dispose(); m.geometry = p.build(); m.visible = p.p.length > 0; }; return m; };
+// A shape cut from thick card, with its white core showing all round.
+function card(shape, col, parent, depth = 3, rim = 1.8) {
+  const g = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: true, bevelSize: rim, bevelThickness: 1, bevelSegments: 1, curveSegments: 9 }), n = g.attributes.position.count, c = new Float32Array(n * 3), d = new Float32Array(n * 4).fill(FAR);
+  for (const q of g.groups) for (let i = q.start; i < q.start + q.count; i++) c.set(q.materialIndex ? WHITE : col, i * 3);
+  g.clearGroups(); g.setAttribute('color', new THREE.BufferAttribute(c, 3)); g.setAttribute('ed', new THREE.BufferAttribute(d, 4)); g.setAttribute('ek', new THREE.BufferAttribute(new Float32Array(n * 4), 4));
+  return add(g, parent);
+}
+const shapeOf = (pts, hole) => { const s = new THREE.Shape(pts.map((p) => new THREE.Vector2(p[0], p[1]))); if (hole) s.holes.push(new THREE.Path(hole.map((p) => new THREE.Vector2(p[0], p[1])))); return s; };
+// A glue tab lying flat toward the viewer, narrower at its free end.
+const tab = (p, x, y, z, w, d, col = WHITE) => p.face([V(x - w / 2, y, z), V(x - w / 2 + 5, y + 1, z + d), V(x + w / 2 - 5, y + 1, z + d), V(x + w / 2, y, z)], col, [CUT, CUT, CUT, FOLD]);
+
+// ---------- the book ----------
+add(new Paper().face([V(-1500, -1500, -430), V(1500, -1500, -430), V(1500, 1500, -430), V(-1500, 1500, -430)], C('#f6e7d0'), [NONE, NONE, NONE, NONE]).build());
+const leaf = group(0, FLOOR, BACK);
+{
+  const p = new Paper(), top = 1360, sheet = (w, z, col, h = top) => p.box(0, h / 2, z, w * 2, h, 3, col, CUT);
+  sheet(396, -26, CORAL, top + 10); for (let i = 0; i < 4; i++) sheet(382 - i * 2.5, -19 + i * 4.5, WHITE);
+  p.box(0, top / 2, 0, 744, top, 3, SKY, CUT);
+  add(p.build(), leaf);
+}
+{
+  const p = new Paper();
+  for (let i = 0; i < 4; i++) p.box(0, FLOOR - 5 - i * 5.5, BACK + 214 + i * 2, 764 + i * 5, 3.4, 436, WHITE, CUT);
+  p.box(0, FLOOR - 1.5, BACK + 212, 752, 3, 430, C('#dcf1e4'), CUT);
+  p.box(0, FLOOR - 28, BACK + 226, 800, 5, 462, CORAL, CUT);
+  add(p.build());
+}
+
+// ---------- hills, houses and clouds on their tabs ----------
+const pops = [];
+function pop(x, y, z, delay) { const g = group(x, y, z); pops.push({ g, delay }); return g; }
+{
+  const hill = (g, pts, col, base) => {
+    const p = new Paper();
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1], mx = (a[0] + b[0]) / 2;
+      p.face([V(a[0], base, 0), V(mx, base, 16), V(a[0], a[1], 0)], tint(col, 1.0), [NONE, FOLD, i ? FOLD : CUT]);
+      p.face([V(mx, base, 16), V(b[0], b[1], 0), V(a[0], a[1], 0)], tint(col, 1.04), [FOLD, CUT, FOLD]);
+      p.face([V(mx, base, 16), V(b[0], base, 0), V(b[0], b[1], 0)], tint(col, 0.97), [NONE, i < pts.length - 2 ? FOLD : CUT, FOLD]);
+    }
+    add(p.build(), g);
+  };
+  hill(pop(0, COUNTER - 30, -232, 0.0), [[-352, 96], [-262, 150], [-176, 92], [-92, 34], [6, 14], [100, 36], [180, 118], [268, 168], [352, 108]], C('#b5dcd6'), -120);
+  hill(pop(0, COUNTER - 40, -205, 0.03), [[-350, 52], [-270, 70], [-190, 52], [-110, 34], [0, 2], [112, 34], [190, 50], [270, 78], [350, 48]], C('#cfe8cf'), -120);
+}
+function house(x, z, w, h, roofH, d, wall, roof, delay, seed) {
+  const g = pop(x, COUNTER - 46, z, delay), p = new Paper(), a = w / 2, e = 7, r = rng(seed);
+  p.face([V(-a, 0, d), V(a, 0, d), V(a, h, d), V(-a, h, d)], wall, [FOLD, FOLD, NONE, FOLD]); p.face([V(-a, h, d), V(a, h, d), V(0, h + roofH, d)], wall, [NONE, FOLD, FOLD]);
+  p.face([V(a, 0, d), V(a, 0, 0), V(a, h, 0), V(a, h, d)], wall); p.face([V(-a, 0, 0), V(-a, 0, d), V(-a, h, d), V(-a, h, 0)], wall);
+  for (const s of [-1, 1]) { // the roof is one folded sheet with real thickness
+    const ex = a + e, ey = h - e * roofH / a, q = [V(0, h + roofH, d + 8), V(s * ex, ey, d + 8), V(s * ex, ey, -4), V(0, h + roofH, -4)], up = q.map((v) => v.clone().add(V(0, 6, 0)));
+    p.face(up, roof, [CUT, CUT, CUT, FOLD]); p.face([q[0], q[1], up[1], up[0]], WHITE, [NONE, NONE, NONE, NONE]); p.face([q[1], q[2], up[2], up[1]], WHITE, [NONE, NONE, NONE, NONE]);
+  }
+  const win = (wx, wy, ww, wh) => { // a window cut in the wall, its two flaps folded open
+    const z1 = d + 0.8; p.face([V(wx - ww / 2, wy, z1), V(wx + ww / 2, wy, z1), V(wx + ww / 2, wy + wh, z1), V(wx - ww / 2, wy + wh, z1)], C('#7fb4cf'), [CUT, CUT, CUT, CUT]);
+    for (const s of [-1, 1]) p.face([V(wx + s * ww / 2, wy, z1), V(wx + s * (ww / 2 + ww * 0.36), wy, z1 + 5), V(wx + s * (ww / 2 + ww * 0.36), wy + wh, z1 + 5), V(wx + s * ww / 2, wy + wh, z1)], roof, [CUT, CUT, CUT, FOLD]);
+  };
+  for (let y = 62; y < h - 20; y += 50) for (const s of w > 80 ? [-1, 1] : [0]) win(s * w * 0.24, y, 17, 24);
+  tab(p, 0, 1, d, w * 0.6, 16);
+  add(p.build(), g); return g;
+}
+house(-262, -190, 92, 178, 46, 40, CREAM, CORAL, 0.04, 1); house(-170, -176, 72, 128, 36, 36, BLUSH, C('#8fc3dc'), 0.07, 2);
+house(176, -180, 74, 138, 38, 36, BUTTER, C('#8fc3dc'), 0.06, 3); house(268, -192, 96, 200, 48, 40, CREAM, CORAL, 0.09, 4);
+const clouds = [];
+function cloud(x, y, z, s, stick, delay) {
+  const g = group(x, y, z), k = new THREE.Shape(), bumps = [[-46, 0, 18], [-24, 14, 22], [6, 22, 27], [34, 10, 20], [52, 0, 14]];
+  k.moveTo(-62 * s, -16 * s); let first = true;
+  for (const [bx, by, br] of bumps) { const n = 12; for (let i = 0; i <= n; i++) { const a = Math.PI - i / n * Math.PI, px = bx + Math.cos(a) * br, py = by + Math.sin(a) * br; if (bumps.every(([qx, qy, qr]) => Math.hypot(px - qx, py - qy) >= qr - 0.01)) k.lineTo(px * s, py * s); } }
+  k.lineTo(66 * s, -16 * s); k.closePath(); card(k, WHITE, g, 3, 1);
+  const k2 = new THREE.Shape(); k2.moveTo(-40 * s, -16 * s); k2.quadraticCurveTo(-36 * s, 4 * s, -14 * s, -2 * s); k2.quadraticCurveTo(0, 14 * s, 18 * s, -2 * s); k2.quadraticCurveTo(38 * s, 2 * s, 42 * s, -16 * s); k2.closePath();
+  card(k2, C('#dff0f7'), g, 2, 1).position.z = 11;
+  const p = new Paper(); // the strip or folded tab that holds it off the page
+  if (stick) p.face([V(-6, -stick, -2), V(6, -stick, -2), V(6, 0, -2), V(-6, 0, -2)], WHITE, [NONE, CUT, NONE, CUT]);
+  p.box(0, 0, (BACK - z) / 2, 22 * s, 16 * s, BACK - z + 6, WHITE, CUT); add(p.build(), g);
+  clouds.push({ g, y, delay, x });
+}
+cloud(-112, 366, -205, 0.8, 0, 0.02); cloud(246, 40, -196, 1.15, 480, 0.05); cloud(-250, -170, -214, 0.8, 330, 0.08);
+
+// ---------- counter ----------
+{
+  const p = new Paper(), x0 = -340, n = 9, w = 680 / n, zf = 66, r = rng(8);
+  for (let i = 0; i < 4; i++) { const za = -96 + i * 40.5, zb = za + 40.5; p.face([V(x0, COUNTER, zb), V(-x0, COUNTER, zb), V(-x0, COUNTER, za), V(x0, COUNTER, za)], tint(WOOD, 1.02 - r() * 0.08), [FOLD, CUT, i ? FOLD : CUT, CUT]); }
+  for (let i = 0; i < n; i++) { const a = x0 + i * w, c = tint(WOOD, 0.9 + r() * 0.12); p.face([V(a, FLOOR, zf), V(a + w, FLOOR, zf), V(a + w, COUNTER - 22, zf), V(a, COUNTER - 22, zf)], c, [FOLD, FOLD, NONE, FOLD]); if (i % 2 === 0) tab(p, a + w / 2, FLOOR + 1, zf, w * 0.8, 24); }
+  // The lip is one strip folded over the front edge.
+  p.box(0, COUNTER - 12, zf + 5, 692, 24, 10, CREAM, CUT);
+  for (const s of [-1, 1]) p.face([V(s * 340, FLOOR, zf), V(s * 340, FLOOR, -96), V(s * 340, COUNTER, -96), V(s * 340, COUNTER, zf)], WOOD);
+  add(p.build());
+}
+// The sign, a V fold that stands off the counter, with cut letters.
+const signL = group(0, -492, 112), signR = group(0, -492, 112);
+{
+  const L = { C: [[[12, 0], [38, 0], [38, 14], [17, 14], [14, 17], [14, 39], [17, 42], [38, 42], [38, 56], [12, 56], [0, 44], [0, 12]]], H: [[[0, 0], [13, 0], [13, 21], [25, 21], [25, 0], [38, 0], [38, 56], [25, 56], [25, 35], [13, 35], [13, 56], [0, 56]]], A: [[[0, 0], [13, 0], [16, 11], [28, 11], [31, 0], [44, 0], [29, 56], [15, 56]], [[18.5, 22], [25.5, 22], [22, 37]]], I: [[[0, 0], [28, 0], [28, 12], [20.5, 12], [20.5, 44], [28, 44], [28, 56], [0, 56], [0, 44], [7.5, 44], [7.5, 12], [0, 12]]] };
+  for (const [g, s, txt] of [[signL, -1, [['C', -94], ['H', -48]]], [signR, 1, [['A', 9], ['I', 62]]]]) {
+    const p = new Paper(), b = 118 * s, q = [V(0, -44, 0), V(b, -44, 0), V(b, 44, 0), V(0, 44, 0)];
+    p.face(s > 0 ? q : q.reverse(), WHITE, s > 0 ? [CUT, CUT, CUT, FOLD] : [CUT, CUT, CUT, FOLD]);
+    const i = [V(4 * s, -37, 1.5), V(b - 8 * s, -37, 1.5), V(b - 8 * s, 37, 1.5), V(4 * s, 37, 1.5)]; p.face(s > 0 ? i : i.reverse(), C('#bfe2f0'), [NONE, NONE, NONE, NONE]);
+    p.face([V(b, -30, 0), V(b + 14 * s, -24, -14), V(b + 14 * s, 24, -14), V(b, 30, 0)], WHITE, [CUT, CUT, CUT, FOLD]);
+    add(p.build(), g);
+    for (const [ch, x] of txt) { const m = card(shapeOf(...L[ch]), CORAL, g, 5, 1.7); m.position.set(x, -28, 6); }
+  }
+}
+
+// ---------- posts and awning ----------
+{
+  const p = new Paper();
+  for (const s of [-1, 1]) { const x = s * 326, y0 = COUNTER, y1 = 620; p.face([V(x - 9, y0, -70), V(x, y0, -62), V(x, y1, -62), V(x - 9, y1, -70)], CREAM, [FOLD, FOLD, NONE, CUT]); p.face([V(x, y0, -62), V(x + 9, y0, -70), V(x + 9, y1, -70), V(x, y1, -62)], CREAM, [FOLD, CUT, NONE, FOLD]); tab(p, x, y0 + 1, -66, 30, 18); }
+  add(p.build());
+}
+const awning = live();
+function drawAwning(open) {
+  const p = new Paper(), n = 18, F = 45, w = lerp(13, 43, open), amp = Math.sqrt(Math.max(4, F * F - w * w)), left = -387 - (1 - open) * 12, at = (j, y, z) => V(left + j * w, y, z + (Math.round(j) % 2 ? amp : 0));
+  const row = (f, y, z) => { const j = Math.floor(f), k = f - j, a = at(j, y, z), b = at(j + 1, y, z); return k ? a.lerp(b, k) : a; };
+  for (let j = 0; j < n; j++) {
+    const c = (j >> 1) % 2 ? CREAM : CORAL;
+    p.face([at(j, 566, 16), at(j + 1, 566, 16), at(j + 1, 720, -110), at(j, 720, -110)], c, [FOLD, FOLD, NONE, FOLD]);
+    const m = 6, low = (k) => { const s = j % 2 ? k : 1 - k; return 566 - 22 - 30 * Math.sqrt(Math.max(0, 1 - s * s)); };
+    for (let i = 0; i < m; i++) { const a = i / m, b = (i + 1) / m; p.face([row(j + a, low(a), 16), b === 1 ? at(j + 1, low(1), 16) : row(j + b, low(b), 16), b === 1 ? at(j + 1, 566, 16) : row(j + b, 566, 16), row(j + a, 566, 16)], c, [CUT, i === m - 1 ? FOLD : NONE, FOLD, i ? NONE : FOLD]); }
+  }
+  awning.set(p);
+}
+
+// ---------- bulb ----------
+const bulb = group(-243, 562, -150);
+{
+  const p = new Paper(); p.box(0, -90, 0, 5, 190, 2, INK, NONE); p.lathe([[13, -212], [15, -206], [15, -184], [8, -176]], 8, INK, { top: INK, turn: 0.5 });
+  const glow = [1.12, 0.93, 0.5]; p.lathe([[9, -287], [27, -273], [35, -250], [29, -228], [14, -211]], 8, (j, i) => tint(glow, 1 + 0.05 * ((i + j) % 2)), { turn: 0.5, bottom: glow });
+  add(p.build(), bulb);
+}
+
+// ---------- biscuit jar ----------
+{
+  const g = group(-240, COUNTER, -8), p = new Paper(), r = rng(31), B = C('#e6ad66'), DOT = C('#a9682f');
+  p.lathe([[44, 0], [46, 6]], 12, WHITE, { turn: 0.5 });
+  p.lathe([[41, 126], [43, 130], [43, 148], [37, 153]], 12, CORAL, { turn: 0.5, top: CORAL, cut: [0] }); p.lathe([[8, 153], [13, 161], [13, 168], [7, 174]], 8, CORAL, { top: CORAL });
+  const biscuit = (x, y, z, rx, rz) => {
+    const q = new Paper(), n = 14, R = 19; q.lathe([[R, -3], [R, 3]], n, tint(B, 0.9), { top: B, bottom: B });
+    for (let i = 0; i < 7; i++) { const a = i / 6 * TAU, d = i === 6 ? 0 : 10.5, cx = Math.cos(a) * d, cz = Math.sin(a) * d, s = 1.5; q.face([V(cx - s, 3.5, cz + s), V(cx + s, 3.5, cz + s), V(cx + s, 3.5, cz - s), V(cx - s, 3.5, cz - s)], DOT, [NONE, NONE, NONE, NONE]); }
+    const m = add(q.build(), g); m.position.set(x, y, z); m.rotation.set(Math.PI / 2 + rx, 0, rz);
+  };
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 2; x++) biscuit((x - 0.5) * 33 + (y % 2 ? 5 : -5), 21 + y * 23, 22 + (x ? 7 : 0) - y * 2, -0.2 + r() * 0.12, r() * 2);
+  for (let i = 0; i < 4; i++) biscuit(i % 2 ? 4 : -4, 22 + i * 24, 2, -0.1, r() * 2);
+  add(p.build(), g);
+  const v = new Paper().lathe([[46, 0], [46, 98], [36, 114], [36, 128]], 12, WHITE, { turn: 0.5 }).build();
+  for (const [m, o] of [[vellumBack, 1], [vellumFront, 2]]) { const k = add(v, g, m); k.renderOrder = o; k.castShadow = false; }
+}
+
+// ---------- the cutting chai glass, pleated vellum ----------
+const cupR = (h) => lerp(CUP.r0, CUP.r1, h / CUP.h), vellumCast = [];
+const pleat = (i, r, y, inset) => { const a = (i + 0.5) / (CUP.pleats * 2) * TAU, q = r - (i % 2 ? inset : 0); return V(Math.sin(a) * q, COUNTER + y, Math.cos(a) * q); };
+{
+  const p = new Paper(), n = CUP.pleats * 2, rim = new Paper();
+  for (let i = 0; i < n; i++) {
+    p.face([pleat(i, cupR(10), 10, 6), pleat(i + 1, cupR(10), 10, 6), pleat(i + 1, cupR(182), 182, 6), pleat(i, cupR(182), 182, 6)], C('#fff1cf'), [NONE, FOLD, NONE, FOLD]);
+    rim.face([pleat(i, cupR(182), 182, 6), pleat(i + 1, cupR(182), 182, 6), pleat(i + 1, 75.5, 200, 0), pleat(i, 75.5, 200, 0)], WHITE, [FOLD, NONE, CUT, NONE]);
+    rim.face([pleat(i, 59, 0, 0), pleat(i + 1, 59, 0, 0), pleat(i + 1, cupR(10), 10, 6), pleat(i, cupR(10), 10, 6)], WHITE, [CUT, NONE, CUT, NONE]);
+  }
+  for (const [g, m, o] of [[p.build(), vellumBack, 3], [rim.build(), rimBack, 3], [p.build(), vellumFront, 6], [rim.build(), rimFront, 6]]) { const k = add(g, scene, m); k.renderOrder = o; k.receiveShadow = false; vellumCast.push(k); }
+  const base = new Paper(); for (let i = 0; i < n; i++) base.face([V(0, COUNTER + 3, 0), pleat(i, 55, 3, 4), pleat(i + 1, 55, 3, 4)], WHITE, [NONE, NONE, NONE]); add(base.build());
+}
+const chai = live(), froth = live(), stream = live(), drops = live(), steam = live();
+const level = (t) => 5 + 165 * lerp(seg(t, 0.6, 2.12), smooth(seg(t, 0.6, 2.12)), 0.55);
+const bubbles = (() => { const r = rng(77), o = []; for (let i = 0; i < 46; i++) { const a = i * 2.39996 + r() * 0.4, d = i < 30 ? 0.8 + r() * 0.12 : 0.46 + r() * 0.3; o.push({ a, d, s: (i < 30 ? 5.5 : 3.6) + r() * 3.6, w: r() * 6, at: r() * 0.7 }); } return o; })();
+const ballGeo = new THREE.IcosahedronGeometry(1, 1).toNonIndexed().attributes.position;
+function ball(p, x, y, z, sx, sy, sz, col) { for (let i = 0; i < ballGeo.count; i += 3) p.face([0, 1, 2].map((k) => V(x + ballGeo.getX(i + k) * sx, y + ballGeo.getY(i + k) * sy, z + ballGeo.getZ(i + k) * sz)), col, [NONE, NONE, NONE]); }
+
+function drawChai(t) {
+  const p = new Paper(), f = new Paper(), n = CUP.pleats * 2, h = level(t); if (t < 0.6) { chai.set(p); froth.set(f); return; }
+  const bob = ring(t, 2.43, 3, 24, 7), wav = seg(t, 0.6, 0.75) * (1 - seg(t, 2.1, 2.5)) * 1.6, top = (i) => h + Math.sin(i / n * TAU * 3 + t * 13) * wav, R0 = cupR(3) - 4, Rh = cupR(h) - 4;
+  for (let i = 0; i < n; i++) {
+    const a = top(i), b = top(i + 1);
+    p.face([pleat(i, R0, 3, 6), pleat(i + 1, R0, 3, 6), pleat(i + 1, Rh, b, 6), pleat(i, Rh, a, 6)], BREW, [NONE, NONE, NONE, NONE]);
+    p.face([V(0, COUNTER + h + bob, 0), pleat(i, Rh, a, 6), pleat(i + 1, Rh, b, 6)], CHAITOP, [NONE, NONE, NONE]);
+  }
+  const grow = seg(t, 0.75, 2.0);
+  for (const b of bubbles) { const s = b.s * outBack(seg(grow, b.at, b.at + 0.3)) * (t < 2.1 ? 1 + 0.07 * Math.sin(t * 9 + b.w) : 1 + 0.07 * Math.sin(2.1 * 9 + b.w)); if (s < 0.4) continue; const d = (Rh - 4) * b.d; ball(f, Math.sin(b.a) * d, COUNTER + h + s * 0.3 + bob * (1 - b.d) + Math.sin(t * 5 + b.w) * wav * 0.8, Math.cos(b.a) * d, s, s * 0.85, s, tint(FROTH, 0.95 + b.at * 0.1)); }
+  // The ripple of the last drop is one cut ring.
+  const k = seg(t, 2.44, 2.86); if (k > 0 && k < 1) { const r0 = lerp(6, 50, outCubic(k)), r1 = r0 + 7 * (1 - k); for (let i = 0; i < 20; i++) { const q = (r, j) => V(Math.sin(j / 20 * TAU) * r, COUNTER + h + 3.5, Math.cos(j / 20 * TAU) * r); f.face([q(r0, i), q(r1, i), q(r1, i + 1), q(r0, i + 1)], FROTH, [NONE, NONE, NONE, NONE]); } }
+  chai.set(p); froth.set(f);
+}
+
+// ---------- the kettle. Its origin is the middle of the body, and TIP is the middle of the spout mouth ----------
+const TIP = V(-190, 66), kettle = group();
+{
+  const p = new Paper(), r = rng(5), N = 10, shade = (j, i) => { const a = (i + 0.5 + 0.5) / N * TAU, up = [-0.75, -0.45, 0, 0.45, 0.8][j], g = -0.55 * Math.sin(a) + 0.5 * up + 0.45 * Math.cos(a); return tint(SILVER, 0.86 + 0.3 * smooth(clamp(g * 0.6 + 0.45)) + (r() - 0.5) * 0.1); };
+  p.lathe([[84, -92], [121, -56], [127, -14], [108, 34], [64, 68]], N, shade, { turn: 0.5, bottom: SILVER });
+  p.lathe([[89, -99], [89, -92]], N, WHITE, { turn: 0.5, bottom: WHITE });
+  // White glue tabs, round the lid and up from the base.
+  const tabs = (r0, y0, r1, y1, f, off) => { for (let i = 0; i < N; i++) { const at = (q, y, k) => { const a = V(Math.sin((i + 0.5) / N * TAU) * q, y, Math.cos((i + 0.5) / N * TAU) * q), b = V(Math.sin((i + 1.5) / N * TAU) * q, y, Math.cos((i + 1.5) / N * TAU) * q), o = V(Math.sin((i + 1) / N * TAU) * off[0], off[1], Math.cos((i + 1) / N * TAU) * off[0]); return a.lerp(b, k).add(o); }; const q = [at(r0, y0, 0.1), at(r0, y0, 0.9), at(lerp(r0, r1, f), lerp(y0, y1, f), 0.76), at(lerp(r0, r1, f), lerp(y0, y1, f), 0.24)]; y1 > y0 ? p.face(q, WHITE, [NONE, CUT, CUT, CUT]) : p.face(q.reverse(), WHITE, [CUT, CUT, NONE, CUT]); } };
+  tabs(64, 68, 108, 34, 0.3, [1, 1.3]); tabs(84, -92, 121, -56, 0.26, [1.5, -1.1]);
+  // Lid, its rim tabs and knob.
+  p.lathe([[68, 68], [68, 75]], N, WHITE, { turn: 0.5, cut: [1] }); p.lathe([[68, 75], [56, 87], [22, 101], [12, 104]], N, (j) => tint(SILVER, 1.05 - j * 0.02), { turn: 0.5, top: SILVER });
+  p.lathe([[7, 102], [8, 112], [15, 118], [15, 127], [8, 133]], 8, INK, { turn: 0.5, top: INK });
+  // Spout, a bent tube of eight sides folded at every ring.
+  const c = [[-86, -42, 36], [-124, -36, 31], [-147, -12, 25], [-157, 20, 20.5], [-165, 46, 17.5], [-176, 62, 15.5], [TIP.x, TIP.y, 15]], S8 = 8;
+  const rings = c.map(([x, y, q], i) => { const a = c[Math.max(0, i - 1)], b = c[Math.min(c.length - 1, i + 1)], T = i === c.length - 1 ? V(-1, -0.12).normalize() : V(b[0] - a[0], b[1] - a[1]).normalize(), U = V(-T.y, T.x); return Array.from({ length: S8 }, (_, s) => { const w = (s + 0.5) / S8 * TAU; return V(x + U.x * Math.cos(w) * q, y + U.y * Math.cos(w) * q, Math.sin(w) * q); }); });
+  for (let i = 0; i < rings.length - 1; i++) for (let s = 0; s < S8; s++) { const e = (s + 1) % S8; p.face([rings[i][s], rings[i][e], rings[i + 1][e], rings[i + 1][s]], tint(SILVER, 0.98 + r() * 0.06), [FOLD, FOLD, i === rings.length - 2 ? CUT : FOLD, FOLD]); }
+  const deep = V(TIP.x + 7, TIP.y + 0.5); for (let s = 0; s < S8; s++) p.face([deep, rings.at(-1)[s].clone().lerp(deep, 0.12), rings.at(-1)[(s + 1) % S8].clone().lerp(deep, 0.12)], C('#6d4a33'), [NONE, NONE, NONE]);
+  // Handle, one strip folded into a square tube and creased into an arch.
+  const arc = [[-96, 40], [-104, 82], [-88, 126], [-50, 156], [0, 166], [50, 156], [88, 126], [104, 82], [96, 40]], th = 9.5, dz = 14;
+  const bars = arc.map(([x, y], i) => { const a = arc[Math.max(0, i - 1)], b = arc[Math.min(arc.length - 1, i + 1)], T = V(b[0] - a[0], b[1] - a[1]).normalize(), U = V(-T.y, T.x); return [[1, 1], [-1, 1], [-1, -1], [1, -1]].map(([u, z]) => V(x + U.x * th * u, y + U.y * th * u, z * dz)); });
+  for (let i = 0; i < bars.length - 1; i++) for (let s = 0; s < 4; s++) { const e = (s + 1) % 4; p.face([bars[i][s], bars[i][e], bars[i + 1][e], bars[i + 1][s]], tint(INK, 1 + (i % 2) * 0.12), [FOLD, FOLD, FOLD, FOLD]); }
+  for (const e of [0, 8]) p.face(bars[e], INK);
+  // Split pins that hold the strip.
+  const pins = new Paper().lathe([[9.5, 0], [9.5, 3], [5, 7]], 10, CORAL, { top: CORAL }).build(); for (const s of [-1, 1]) { const m = add(pins, kettle); m.rotation.x = Math.PI / 2; m.position.set(s * 98, 54, 14); }
+  add(p.build(), kettle);
+}
+
+// ---------- motion ----------
+const tipY = (t) => LOW + (HIGH - LOW) * inOut(seg(t, 0.68, 1.42)) + ring(t, 1.36, 5, 11, 5) + (t > 2.3 ? Math.sin((t - 2.3) * 1.9) * 5 * smooth(seg(t, 2.3, 2.9)) : 0);
+function tipAt(t) { const k = 1 - outBack(seg(t, -0.05, 0.36), 0.9); return V(k * 250, tipY(t) + k * 420 - ring(t, 0.3, 5, 26, 12)); }
+function tilt(t) {
+  const down = outBack(seg(t, 0.33, 0.56), 1.2), up = outBack(seg(t, 2.04, 2.28), 1.5), lag = -2.4 * Math.sin(Math.PI * 2 * seg(t, 0.68, 1.42)) * (1 - seg(t, 0.68, 1.42));
+  return (28 * (down - up) + lag - 16 * (1 - outCubic(seg(t, -0.05, 0.32))) + Math.sin((t - 2.3) * 1.5) * 1.3 * smooth(seg(t, 2.3, 3))) * DEG;
+}
+
+const PL = 20.5, TOTAL = 33;
+function drawStream(t) {
+  const p = new Paper(), tip = tipAt(t), floor = COUNTER + (t < 0.66 ? 4 : level(t) - 3);
+  if (t > 0.5 && t < 2.24) {
+    const kd = seg(t, 0.5, 0.62), go = seg(t, 2.06, 2.23), origin = tip.y + 8, top = lerp(origin, floor, go * go), bot = lerp(origin, floor, kd * kd * 0.6 + kd * 0.4);
+    const dy = clamp((tipY(t) + 400 - level(t)) / TOTAL, 8, 19.4), amp = Math.sqrt(PL * PL - dy * dy) * 0.5, ph = t * 15;
+    const X = (y) => { const d = (origin - y) / 560; return Math.sin(y * 0.011 + t * 10) * 5.5 * smooth(clamp(d * 1.6)) * smooth(clamp((y - floor) / 130 + 0.25)) + 3.5 * (1 - clamp((origin - y) / 15)); };
+    const at = (u) => { const i = Math.floor(u), f = u - i; return lerp(i % 2 ? -amp : amp, i % 2 ? amp : -amp, f); };
+    const y = (u) => origin - (u + frac(ph / 2) * 2 - 2) * dy, U = (yy) => (origin - yy) / dy - frac(ph / 2) * 2 + 2, half = (yy) => lerp(9.8, 7.4, clamp((origin - yy) / 600)) * lerp(0.4, 1, smooth(clamp((origin - yy) / 17)));
+    const q = (u, s) => { const yy = y(u), h = half(yy) * s, z = at(u), w = 0.42 + Math.sin(yy * 0.006 + t * 3) * 0.2; return V(X(yy) + h * Math.cos(w) + z * Math.sin(w), yy, z * Math.cos(w) - h * Math.sin(w)); };
+    const u0 = U(top), u1 = U(bot);
+    for (let i = Math.floor(u0); i < u1; i++) { const a = Math.max(i, u0), b = Math.min(i + 1, u1); if (b - a < 0.02) continue; p.face([q(b, -1), q(b, 1), q(a, 1), q(a, -1)], tint(CHAI, i % 2 ? 1.2 : 1), [b === i + 1 ? FOLD : NONE, FOLD, a === i ? FOLD : NONE, FOLD]); }
+  }
+  stream.set(p);
+}
+function drawDrops(t) {
+  const p = new Paper(), r = rng(9), gem = (x, y, z, s, st = 1) => p.lathe([[0.1, s * 1.5 * st], [s * 0.75, s * 0.4 * st], [s, -s * 0.35], [s * 0.6, -s], [0.1, -s * 1.15]], 6, tint(CHAI, 1.2), { ox: x, oy: y, oz: z });
+  const burst = (t0, n, v, spread, base, seed) => { const q = rng(seed); for (let i = 0; i < n; i++) { const a = i / n * TAU + q() * 0.6, vy = v * (0.65 + q() * 0.5), vr = spread * (0.6 + q() * 0.5), s = 3 + q() * 2.6, k = t - t0, y = vy * k - 1500 * k * k; if (k > 0 && y > -2) gem(Math.sin(a) * vr * k, base + y, Math.cos(a) * vr * k, s); } };
+  burst(0.6, 11, 560, 130, COUNTER + 8, 3);
+  for (let c = 0; c < 9; c++) burst(0.82 + c * 0.14, 4, 250, 150, COUNTER + level(0.82 + c * 0.14), 40 + c);
+  burst(2.44, 6, 270, 130, COUNTER + level(2.44), 60);
+  const tip = tipAt(t), form = seg(t, 2.14, 2.26), f = seg(t, 2.26, 2.44), end = COUNTER + level(2.44);
+  if (form > 0 && t < 2.44) gem(0, lerp(tip.y - 9 - 6 * form, end, f * f), 0, 8 * outBack(form), 1 + f * 0.5);
+  drops.set(p);
+}
+function drawSteam(t) {
+  const p = new Paper(), base = COUNTER + level(4) + 5;
+  for (const [x, z, R, turns, hh, t0, dir, ph] of [[4, -6, 29, 4.2, 322, 2.3, 1, 0], [-41, 14, 15, 3.2, 168, 2.44, -1, 2], [45, 12, 16, 3.6, 214, 2.54, 1, 4]]) {
+    const k = seg(t, t0, t0 + 1.5); if (k <= 0) continue;
+    const Hh = hh * (outBack(k, 0.5) * 0.93 + 0.07 * seg(t, t0, 4)) * (1 + ring(t, t0 + 1.1, 0.02, 7, 2)), n = Math.round(turns * 14), grow = outCubic(seg(t, t0, t0 + 0.3)), w = lerp(3, R > 20 ? 11.5 : 8, smooth(seg(k, 0, 0.4)));
+    const at = (u) => { const a = dir * (u * turns * TAU + t * 1.5) + ph, r = lerp(R, R * 0.42, Math.pow(u, 1.1)) * grow, y = Hh * Math.pow(u, 0.92), sway = (Math.sin(t * 1.7 + u * 3.4 + ph) * 9 + 12 * u) * u * (Hh / hh); return [V(x * grow + sway + Math.sin(a) * r, base + y, z + Math.cos(a) * r), V(Math.sin(a) * 0.35, lerp(0.15, 0.92, smooth(seg(k, 0, 0.35))), Math.cos(a) * 0.35)]; };
+    for (let i = 0; i < n; i++) { const [a, ua] = at(i / n), [b, ub] = at((i + 1) / n), e = (u) => w * Math.min(1, 0.25 + (1 - u) * 5) * Math.min(1, 0.3 + u * 8), wa = e(i / n), wb = e((i + 1) / n); p.face([a.clone().addScaledVector(ua, -wa), b.clone().addScaledVector(ub, -wb), b.clone().addScaledVector(ub, wb), a.clone().addScaledVector(ua, wa)], tint(WHITE, 1.12), [NONE, NONE, NONE, NONE]); }
+  }
+  steam.set(p);
+}
+function pose(t) {
+  const tip = tipAt(t), a = tilt(t), c = Math.cos(a), s = Math.sin(a);
+  kettle.rotation.z = a; kettle.position.set(tip.x - (TIP.x * c - TIP.y * s), tip.y - (TIP.x * s + TIP.y * c), 0);
+  drawAwning(lerp(0.08, 1, smooth(seg(t, -0.06, 0.3))) + ring(t, 0.28, 0.045, 24, 8));
+  for (const o of pops) { const k = outBack(smooth(seg(t, o.delay - 0.06, o.delay + 0.36)), 2); o.g.scale.y = Math.max(0.03, k); o.g.visible = k > 0.08; o.g.rotation.x = (1 - k) * 22 * DEG; }
+  for (const o of clouds) { const k = outBack(seg(t, o.delay, o.delay + 0.36), 1.5); o.g.scale.set(1, Math.max(0.02, k), 1); o.g.visible = k > 0.08; o.g.rotation.z = Math.sin(t * 1.1 + o.x) * 0.018; }
+  leaf.rotation.x = -(1 - outBack(seg(t, -0.05, 0.36), 1)) * 12 * DEG;
+  const v = 0.24 + (1 - outBack(seg(t, 0.05, 0.42), 2)) * 0.9; signL.rotation.y = -v; signR.rotation.y = v;
+  bulb.rotation.z = Math.sin(t * 2.3 + 0.4) * 0.055 + ring(t, 0, 0.05, 9, 2); bulb.rotation.y = Math.sin(t * 0.9) * 0.3;
+  drawChai(t); drawStream(t); drawDrops(t); drawSteam(t);
+}
+
+// ---------- soft daylight. Each frame is the average of many renders, each with the sun and the sky in a slightly different place ----------
+const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
+renderer.setPixelRatio(window.devicePixelRatio || 1); renderer.setSize(W, H); document.body.appendChild(renderer.domElement);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+const PX = renderer.domElement.width, PY = renderer.domElement.height;
+scene.add(new THREE.HemisphereLight('#fff6ea', '#ffdcbc', 0.2 * Math.PI));
+const lamp = (col, k) => { const l = new THREE.DirectionalLight(col, k * Math.PI), c = l.shadow.camera; l.castShadow = true; l.shadow.mapSize.set(2048, 2048); c.left = -820; c.right = 820; c.top = 820; c.bottom = -820; c.near = 200; c.far = 3400; l.shadow.bias = -0.0005; l.shadow.normalBias = 1.1; l.shadow.radius = 2; l.target.position.set(0, 0, -120); scene.add(l, l.target); return l; };
+const sun = lamp('#fff0dc', 0.84), sky = lamp('#e9f2ff', 0.84);
+const basis = (d) => { const z = d.clone().normalize(), x = V(0, 1, 0).cross(z).normalize(); return [x, z.clone().cross(x), z]; };
+const SUN = basis(V(-0.5, 0.4, 0.88)), DOME = basis(V(-0.05, 0.5, 0.86));
+const along = (l, b, x, y, z) => l.position.copy(l.target.position).addScaledVector(b[0], x * 1800).addScaledVector(b[1], y * 1800).addScaledVector(b[2], z * 1800);
+const camera = new THREE.PerspectiveCamera(2 * Math.atan(640 / 2600) / DEG, W / H, 1000, 4000);
+
+const opt = { type: THREE.HalfFloatType, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }, one = new THREE.WebGLRenderTarget(PX, PY, opt), sum = [0, 1].map(() => new THREE.WebGLRenderTarget(PX, PY, { ...opt, type: THREE.FloatType, depthBuffer: false }));
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)), flat = new THREE.Scene(), flatCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1); quad.frustumCulled = false; flat.add(quad);
+const pass = (frag, uniforms) => new THREE.ShaderMaterial({ uniforms, depthTest: false, depthWrite: false, vertexShader: 'varying vec2 u; void main(){ u = uv; gl_Position = vec4(position.xy, 0., 1.); }', fragmentShader: 'varying vec2 u; uniform sampler2D a; uniform sampler2D b; uniform float k;' + frag });
+const addUp = pass('void main(){ gl_FragColor = texture2D(a, u) * k + vec4(min(texture2D(b, u).rgb, vec3(1.6)), 1.); }', { a: { value: null }, b: { value: null }, k: { value: 0 } });
+const show = pass(`void main(){
+  vec3 c = texture2D(a, u).rgb / k; vec2 q = u - .5; c *= 1.03 - dot(q, q) * .22;
+  c = mix(c, .78 + .22 * (1. - exp(-(c - .78) / .22)), step(.78, c));
+  c = mix(vec3(dot(c, vec3(.2126,.7152,.0722))), c, 1.08);
+  c = mix(12.92 * c, 1.055 * pow(max(c, 0.), vec3(1. / 2.4)) - .055, step(.0031308, c));
+  gl_FragColor = vec4(c + (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056,.00583715)))) - .5) / 255., 1.); }`, { a: { value: null }, b: { value: null }, k: { value: 1 } });
+const run = (mat, target) => { quad.material = mat; renderer.setRenderTarget(target); renderer.render(flat, flatCam); };
+
+window.seek = (t) => {
+  pose(t);
+  const d = smooth(seg(t, 0, 4)), yaw = lerp(-5.5, 5, d) * DEG, pit = lerp(9, 7, d) * DEG;
+  camera.position.set(Math.sin(yaw) * Math.cos(pit) * 2600, Math.sin(pit) * 2600, Math.cos(yaw) * Math.cos(pit) * 2600); camera.lookAt(0, 0, 0);
+  for (let i = 0; i < SAMPLES; i++) {
+    const a = frac(0.5 + i * 0.7548776662) * TAU, r = Math.sqrt(frac(0.5 + i * 0.569840291)) * 0.065; along(sun, SUN, Math.cos(a) * r, Math.sin(a) * r, 1);
+    const b = halton(i + 1, 2) * TAU, z = lerp(0.18, 1, halton(i + 1, 3)), q = Math.sqrt(1 - z * z); along(sky, DOME, Math.cos(b) * q, Math.sin(b) * q, z);
+    for (const m of vellumCast) m.castShadow = i % 3 === 0;
+    camera.setViewOffset(PX, PY, halton(i + 1, 5) - 0.5, halton(i + 1, 7) - 0.5, PX, PY);
+    renderer.setRenderTarget(one); renderer.render(scene, camera);
+    addUp.uniforms.a.value = sum[i % 2].texture; addUp.uniforms.b.value = one.texture; addUp.uniforms.k.value = i ? 1 : 0; run(addUp, sum[(i + 1) % 2]);
+  }
+  show.uniforms.a.value = sum[SAMPLES % 2].texture; show.uniforms.k.value = SAMPLES; run(show, null);
+};
+window.seek(0);
+if (PLAY) { const t0 = performance.now(), go = () => { window.seek(((performance.now() - t0) / 1000) % 4); requestAnimationFrame(go); }; go(); }
+</script>
+</body>
+</html>
