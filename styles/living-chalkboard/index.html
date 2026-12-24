@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Living chalkboard</title>
+<style>
+html,body{margin:0;height:100%;background:#18211e;overflow:hidden}
+canvas{display:block;width:720px;height:1280px}
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script>
+// Every chalk mark here is made of grains. The grains that draw the pot are the same grains that become the dust.
+// Positions are in the 720 by 1280 frame and are scaled by S when they are laid on the board.
+const S = 1.5, W = 1080, H = 1920, N = W * H, TAU = Math.PI * 2;
+const HIT = 1.2, BACK = 2.9, CX = 360, FOOT = 950;
+const WHITE = 0, YELLOW = 1, TERRA = 2;
+const ctx = document.getElementById("c").getContext("2d", { willReadFrequently: true });
+
+// ---------- small maths ----------
+function seeded(a) { return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+let R = seeded(7);
+const gauss = () => (R() + R() + R() + R() - 2) * 1.0;
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const mix = (a, b, k) => a + (b - a) * k;
+const step = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const LAT = new Float32Array(65536); { const r = seeded(99); for (let i = 0; i < 65536; i++) LAT[i] = r(); }
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi; fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const a = LAT[(xi & 255) + ((yi & 255) << 8)], b = LAT[((xi + 1) & 255) + ((yi & 255) << 8)], c = LAT[(xi & 255) + (((yi + 1) & 255) << 8)], d = LAT[((xi + 1) & 255) + (((yi + 1) & 255) << 8)];
+  return a + (b - a) * fx + (c - a + (a - b - c + d) * fx) * fy;
+}
+
+// ---------- the slate ----------
+const base = new Float32Array(N), tooth = new Float32Array(N), vig = new Float32Array(N);
+(function slate() {
+  const g = document.createElement("canvas"); g.width = W; g.height = H; const q = g.getContext("2d", { willReadFrequently: true });
+  q.fillStyle = "#000"; q.fillRect(0, 0, W, H); q.scale(S, S); q.lineCap = "round"; R = seeded(31);
+  // Wide sweeps of the duster
+  q.filter = "blur(9px)";
+  for (let i = 0; i < 34; i++) {
+    const x = R() * 720, y = R() * 1280, r = 180 + R() * 420, a = -2.6 + R() * 1.1, w = 26 + R() * 46;
+    q.strokeStyle = `rgba(255,255,255,${0.03 + R() * 0.075})`; q.lineWidth = w; q.beginPath(); q.arc(x, y + r, r, a, a + 0.35 + R() * 0.7); q.stroke();
+  }
+  // Rubbed out writing, only loops and slants with no letters in it
+  const scrawl = (x, y, w, h, al, blur) => {
+    q.filter = `blur(${blur}px)`; q.strokeStyle = `rgba(255,255,255,${al})`; q.lineWidth = 2.8; q.beginPath(); let ph = R() * 6;
+    for (let u = 0; u <= w; u += 0.8) { const k = u / 6.4 + ph, am = 4 + h * 1.5 * Math.pow(vnoise(u / 21 + x, y), 2.2), up = Math.sin(k) * am, px = x + u + Math.cos(k) * 8.5 + up * .45, py = y - u * 0.03 - up - am * .6; if (vnoise(u / 38 + y, x) > 0.68) q.moveTo(px, py); else q.lineTo(px, py); } q.stroke();
+  };
+  for (const [x, y, w] of [[90, 330, 230], [70, 385, 300], [120, 440, 170], [450, 300, 200], [470, 352, 170], [60, 560, 110], [580, 520, 90], [70, 1160, 240], [380, 1185, 260], [110, 1220, 190]]) for (let g = 0; g < 4; g++) scrawl(x + g * 7, y + (g % 2) * 7, w, 13, 0.1, 4.5); // written over itself and rubbed, so no letter survives
+  q.filter = "blur(4px)"; q.strokeStyle = "rgba(255,255,255,.12)"; q.lineWidth = 4;
+  q.beginPath(); q.arc(600, 640, 62, 0, 5.4); q.stroke(); q.beginPath(); q.moveTo(40, 760); q.lineTo(150, 640); q.lineTo(170, 780); q.closePath(); q.stroke();
+  q.filter = "none";
+  const m = q.getImageData(0, 0, W, H).data;
+  for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < W; x++, i++) {
+    const cloud = vnoise(x / 260, y / 260) * 0.55 + vnoise(x / 90 + 40, y / 70) * 0.3 + vnoise(x / 26, y / 22 + 70) * 0.15;
+    const fine = vnoise(x / 1.7 + 11, y / 1.7) * 0.6 + LAT[(Math.imul(x, 73) + Math.imul(y, 1931) + (x * y >> 3)) & 65535] * 0.4;
+    tooth[i] = clamp(fine * 0.78 + vnoise(x / 5, y / 4 + 9) * 0.3 - 0.04);
+    const sm = m[i * 4] / 255;
+    base[i] = 0.78 + cloud * 0.42 + (fine - 0.5) * 0.16 + sm * (0.5 + fine * 1.5) * 2.1;
+    const dx = (x / W - 0.5) * 1.15, dy = (y / H - 0.5) * 1.05; vig[i] = 1.07 - 1.05 * Math.pow(dx * dx + dy * dy, 1.1);
+  }
+})();
+
+// Window light, four tall panes thrown at a slant. It drifts and comes back once per loop.
+const LW = W + 120, light = new Float32Array(LW * H);
+for (let y = 0, i = 0; y < H; y++) for (let x = 0; x < LW; x++, i++) {
+  const X = (x - 60) / S, Y = y / S, u = (X - 330 + (Y - 640) * 0.34) / 205, v = (Y - 560 - (X - 360) * 0.16) / 400;
+  const e = 0.16, bx = step(-1 - e, -1 + e, u) * step(1 + e, 1 - e, u), by = step(-1 - e / 2, -1 + e / 2, v) * step(1 + e / 2, 1 - e / 2, v);
+  const bars = (1 - 0.62 * step(0.11, 0.0, Math.abs(u))) * (1 - 0.62 * step(0.06, 0.0, Math.abs(v + 0.12)));
+  light[i] = bx * by * bars * (0.82 + 0.3 * vnoise(X / 90, Y / 90)) + 0.16 * Math.exp(-(u * u + v * v) * 0.6);
+}
+
+// ---------- grains ----------
+const MAX = 260000;
+const F = () => new Float32Array(MAX);
+const hx = F(), hy = F(), sz = F(), den = F(), ord = F(), sid = new Int32Array(MAX), col = new Uint8Array(MAX); let n = 0;
+let segN = 0, inSlot = null, dryBias = 0;
+// Lay one stroke. pts gives [x, y] for k from 0 to 1. Ragged edge, uneven pressure and small breaks come from noise.
+function stroke(pts, len, w, press, c, o0 = 0, o1 = 1, frag = 34) {
+  const st = Math.max(2, Math.ceil(len / 0.9)), sd = R() * 200, per = 0.9 * w * 1.15; let seg = segN++, run = 0;
+  for (let j = 0; j < st; j++) {
+    const k = j / st, [x, y] = pts(k), [x2, y2] = pts(Math.min(1, k + 0.01)); let tx = x2 - x, ty = y2 - y; const l = Math.hypot(tx, ty) || 1; tx /= l; ty /= l;
+    run += 0.9; if (run > frag) { run = 0; seg = segN++; }
+    const wob = vnoise(sd, k * len / 22), skip = vnoise(sd + 50, k * len / 9), taper = Math.min(1, k * len / 9 + 0.35, (1 - k) * len / 14 + 0.15);
+    const p = press * (0.62 + 0.6 * wob) * taper * (skip < 0.2 + dryBias ? 0.25 : 1), cnt = per * p; let m = Math.floor(cnt) + (R() < cnt % 1 ? 1 : 0);
+    while (m-- > 0) {
+      const u = (R() - 0.5) * w * (0.8 + 0.4 * vnoise(sd + 90, k * len / 6)) + gauss() * 0.5, gx = x - ty * u + (R() - .5), gy = y + tx * u + (R() - .5);
+      add(gx, gy, 0.75 + R() * R() * 0.9, 0.55 + 0.6 * R(), c, seg, mix(o0, o1, k));
+    }
+  }
+}
+function add(x, y, s, d, c, seg, o) { if (n >= MAX || (inSlot && inSlot(x, y))) return; hx[n] = x; hy[n] = y; sz[n] = s; den[n] = d; col[n] = c; sid[n] = seg; ord[n] = o; n++; }
+
+// ---------- the gullak ----------
+// Half width of the body at height y. The crown is round, the base tucks in to a small foot.
+function half(y) {
+  if (y < 664 || y > 936) return 0;
+  const v = y < 802 ? (802 - y) / 138 : (y - 802) / 164; return 166 * Math.pow(Math.max(0, 1 - Math.pow(v, 2.25)), y < 802 ? 0.52 : 0.6);
+}
+const SLOTY = 728, slotBend = (x) => 5 * (1 - ((x - CX) / 60) ** 2);
+const inTheSlot = (x, y) => { const u = (x - CX) / 53; return Math.abs(u) < 1 && Math.abs(y - SLOTY - slotBend(x)) < 6.5 * Math.pow(1 - u * u, 0.4); };
+// A line round the belly, seen a little from above, so the front bows down
+const ring = (y, a, b, bow = 17) => (k) => { const th = mix(a, b, k), w = half(y) * 0.992; return [CX + Math.sin(th) * w, y + Math.cos(th) * bow - bow * 0.35]; };
+R = seeded(1234); inSlot = inTheSlot;
+const potStart = 0;
+{
+  const side = (sg, y0, y1, off, jit) => { const s1 = R() * 90; return (k) => { const y = mix(y0, y1, k); return [CX + sg * (half(y) + off) + (vnoise(s1, k * 5) - .5) * jit, y + (vnoise(s1 + 9, k * 4) - .5) * jit]; }; };
+  // Outline as two sweeps from the crown, gone over again loosely
+  for (let g = 0; g < 3; g++) for (const sg of [-1, 1]) {
+    const arc = (k) => { const th = mix(0.12, 2.62, k), v = -Math.cos(th); const y = v < 0 ? 802 + v * 138 : 802 + v * 164 * 0.945; const [x] = side(sg, y, y, g ? (g - 1.5) * 2.4 : 0, 0)(0); return [x + (vnoise(g * 7 + sg + 5, k * 6) - .5) * (g ? 4.5 : 1.5), y]; };
+    stroke(arc, 420, g ? 3 : 6.2, g ? 0.75 : 1.15, WHITE, g * 0.05, 0.13 + g * 0.05, 62);
+  }
+  // Foot
+  for (let g = 0; g < 3; g++) stroke((k) => [CX + mix(-78, 78, k), 946 + Math.sin(k * Math.PI) * 4 + g * 1.4 - 1], 156, g ? 3 : 6, 1, WHITE, 0.12, 0.17);
+  for (const sg of [-1, 1]) stroke((k) => [CX + sg * mix(71, 78, k), mix(927, 947, k)], 22, 5, 1.1, WHITE, 0.12, 0.15);
+  for (let j = 0; j < 17; j++) { const x = CX - 72 + j * 8.4 + R() * 3; stroke((k) => [x + k * 5, mix(932, 945, k)], 14, 3, 0.75 - j * 0.03, WHITE, 0.15, 0.18); }
+  // Knob and its collar
+  for (let g = 0; g < 3; g++) stroke((k) => { const a = -4.2 + k * 5.25; return [CX + Math.cos(a) * (18 + g * .8), 648 + Math.sin(a) * (16.5 + g * .6)]; }, 96, g ? 3 : 5.4, 1.1, WHITE, 0.1, 0.17);
+  for (let j = 0; j < 7; j++) stroke((k) => [CX - 14 + j * 3.4 + k * 5, 640 + j * 1 + k * 11], 13, 3, 0.95 - j * .08, WHITE, 0.16, 0.2);
+  for (let g = 0; g < 2; g++) stroke((k) => [CX + mix(-27, 27, k), 668 + g * 4 + Math.sin(k * Math.PI) * 5], 56, 4, 1, WHITE, 0.14, 0.19);
+  // Side of the chalk, rubbed on softly. It gives the clay its volume. Lit from the upper left.
+  const lit = (x, y) => { const w = half(y) || 1, u = (x - CX) / w, v = (y - 802) / 158; const nz = Math.sqrt(Math.max(0, 1 - Math.min(1, u * u * .9 + v * v * .72))); return clamp((-0.56 * u - 0.5 * v + 0.62 * nz) * 1.12 + .03); };
+  for (let j = 0; j < 210000 && n < MAX; j++) {
+    const y = 668 + R() * 270, x = CX + (R() * 2 - 1) * 166; if (Math.abs(x - CX) > half(y) - 2) continue;
+    const L = lit(x, y), streak = 0.45 + 1.1 * vnoise((x * .62 + y * .78) / 3.2, (x * .78 - y * .62) / 46); if (y > 791 && y < 868) continue;
+    if (R() < Math.pow(L, 1.35) * 0.9 * streak + 0.05) add(x, y, 0.7 + R() * .5, 0.4 + .3 * R(), WHITE, 100000 + ((x / 26) | 0) + 40 * ((y / 22) | 0), 0.5 + 0.45 * clamp((y - 660) / 290) * (0.8 + .2 * R()));
+  }
+  // Loose hatching on the lit side, long confident slants, pressure follows the light
+  const hatch = (ang, gap, w, k0, from, to, o0, o1) => {
+    const c = Math.cos(ang), s = Math.sin(ang);
+    for (let d = -230, j = 0; d < 230; d += gap * (0.7 + R() * 0.6), j++) {
+      let a = null; const flush = (b) => {
+        if (a === null || b - a < 20) { a = null; return; } let p0 = a + R() * 12, p1 = b - R() * 16; a = null; if (p1 - p0 < 12) return; const bow = 5 + R() * 6;
+        const f = (k) => { const m = mix(p0, p1, k), q = d + Math.sin(k * Math.PI) * bow; return [CX + c * m - s * q, 802 + s * m + c * q]; };
+        const [mx, my] = f(.5), L = lit(mx, my); stroke(f, p1 - p0, w * (0.8 + .4 * R()), k0 * mix(from, to, L), WHITE, mix(o0, o1, (d + 230) / 460), mix(o0, o1, (d + 230) / 460) + 0.06, 60);
+      };
+      for (let m = -230; m < 230; m += 4) { const x = CX + c * m - s * d, y = 802 + s * m + c * d; const ok = Math.abs(x - CX) < half(y) - 6 && y < 930 && y > 672 && !(y > 787 && y < 872) && lit(x, y) > 0.2 + 0.1 * vnoise(j * 3.3, m / 40) && !(Math.abs(x - CX) < 68 && Math.abs(y - SLOTY - 3) < 20); if (ok) { if (a === null) a = m; } else flush(m); } flush(230);
+    }
+  };
+  hatch(2.18, 7.6, 4.6, 1, 0.42, 1.15, 0.42, 0.86);
+  hatch(2.52, 21, 3.4, .8, 0.2, 1, 0.6, 0.94);
+  // Light bounced back up the shadow side
+  for (let j = 0; j < 17; j++) { const y = 742 + j * 10.5, w = half(y); if (y > 786 && y < 874) continue; stroke((k) => [CX + w - 6 - k * (17 + 12 * vnoise(j, 3)), y + 8 - k * 9], 26, 3, 0.55, WHITE, 0.7 + j * .01, 0.74 + j * .01); }
+  // Slot, a dark cut with a bright lip
+  inSlot = null;
+  for (let g = 0; g < 3; g++) stroke((k) => { const a = k * TAU + 2.6, u = Math.cos(a), x = CX + u * (57 + g * .8); return [x, SLOTY + slotBend(x) + Math.sign(Math.sin(a)) * Math.pow(Math.abs(Math.sin(a)), .8) * (9.5 + g * .7)]; }, 250, g ? 3 : 5, 1.15, WHITE, 0.2, 0.29);
+  stroke((k) => { const x = CX + mix(-50, 54, k); return [x, SLOTY + slotBend(x) + 14]; }, 108, 6, 1.1, WHITE, 0.27, 0.3);
+  // Painted band in terracotta, with white seeds in it
+  const A = 1.5, bandTop = 797, bandBot = 859;
+  for (const y of [bandTop, bandBot]) for (let g = 0; g < 3; g++) stroke(ring(y + (g - 1) * 1.6, -A, A), 440, g ? 4 : 6, 1.1, TERRA, 0.3 + (y > 800) * .06, 0.4 + (y > 800) * .06, 54);
+  const at = (th, y) => ring(y, th, th)(0);
+  for (let j = 0; j < 11; j++) {
+    const a = -1.36 + j * 0.2475, b = a + 0.2475, m = (a + b) / 2, o = 0.4 + j * 0.018;
+    const pa = at(a, bandBot - 5), pm = at(m, bandTop + 8), pb = at(b, bandBot - 5), ln = (p, q) => (k) => [mix(p[0], q[0], k), mix(p[1], q[1], k)];
+    stroke(ln(pa, pm), Math.hypot(pa[0] - pm[0], pa[1] - pm[1]), 4.6, 1.15, TERRA, o, o + .02); stroke(ln(pm, pb), Math.hypot(pb[0] - pm[0], pb[1] - pm[1]), 4.6, 1.15, TERRA, o + .02, o + .04);
+    for (let h = 1; h < 7; h++) { const k = h / 7, p = ln(pm, pa)(k), q = ln(pm, pb)(k * .96); stroke(ln([p[0], p[1] - 1], [q[0], q[1] + 2]), Math.max(3, q[0] - p[0]), 3.6, 0.85, TERRA, o + .03, o + .05); }
+    if (j < 10) { const d = at(b, bandTop + 19), s = Math.cos(b); for (let q = 0; q < 95; q++) { const r = Math.sqrt(R()) * 5.2, an = R() * TAU; add(d[0] + Math.cos(an) * r * (0.35 + .65 * s), d[1] + Math.sin(an) * r, 1, 1, WHITE, 200000 + j, o + .06); } }
+  }
+}
+const potN = n;
+// Fine dust knocked out of the drawing. It has no place in the pot at rest and only shows in the air.
+const FINE = 34000; R = seeded(555);
+for (let g = 0; g < 250; g++) { const p = (R() * potN) | 0; for (let k = 0; k < FINE / 250; k++) add(hx[p] + gauss() * 4.5, hy[p] + gauss() * 4.5, 0.7 + R() * .7, 0.5 + .5 * R(), col[p], 300000 + g, ord[p]); } // each group flies as one long ray
+const dustN = n;
+
+// ---------- coins ----------
+// One coin drawn once on a unit disc, then bent into place for each coin.
+function coinGrains(cnt, seed) {
+  R = seeded(seed); const out = [];
+  const put = (u, v, d, edge = 0) => out.push([u, v, d, (Math.atan2(v, u) / TAU + 1.25) % 1, edge]);
+  for (let i = 0; i < cnt; i++) {
+    const k = R();
+    if (k < .30) { const a = R() * TAU, r = 1 + gauss() * .045 - .02; if (vnoise(a * 7, seed) > .16) put(Math.cos(a) * r, Math.sin(a) * r, 1); }
+    else if (k < .42) { const a = R() * TAU, r = .76 + gauss() * .035; if (vnoise(a * 5, seed + 9) > .25) put(Math.cos(a) * r, Math.sin(a) * r, .9); }
+    else if (k < .53) { const a = R() * TAU; put(Math.cos(a), Math.sin(a), .85, .3 + R() * .7); }
+    else if (k < .66) { const j = (R() * 8) | 0, a = j * TAU / 8 + .2, r = .12 + R() * .36, w = gauss() * .045; put(Math.cos(a) * r - Math.sin(a) * w, Math.sin(a) * r + Math.cos(a) * w, 1); }
+    else { const a = R() * TAU, r = Math.sqrt(R()) * .97, u = Math.cos(a) * r, v = Math.sin(a) * r, h = Math.abs((((u + v * .8) * 6.2 + 40) % 1) - .5) * 2; if (R() < clamp(.86 - (u + v) * .4) * (h > .36 ? 1 : .5)) put(u, v, .8); }
+  }
+  return out;
+}
+const NC = 16, coins = [], cg = [], CG = 3300;
+R = seeded(4242);
+// Resting places, [x, y, tilt, lean, radius, flight seconds, top of flight]
+const rest = [
+  [74, 951, .34, -.1, 33, .78, 560], [648, 953, .36, .1, 33, .8, 590], [152, 940, .9, -.3, 35, .66, 470], [574, 939, .86, .35, 35, .7, 400], [232, 946, .36, .05, 34, .6, 520], [494, 947, .35, -.06, 34, .62, 640],
+  [330, 938, .38, .04, 35, .74, 345], [404, 941, .37, -.1, 35, .72, 380], [284, 956, .4, -.05, 35, .58, 610], [446, 960, .38, .08, 35, .56, 545], [366, 931, .93, .2, 37, .8, 440], [196, 966, .38, .1, 35, .7, 650],
+  [534, 969, .4, -.07, 35, .67, 500], [118, 974, .42, .06, 35, .74, 400], [340, 972, .4, .02, 36, .64, 480], [610, 978, .42, .05, 35, .76, 455]];
+for (let c = 0; c < NC; c++) {
+  const [x, y, tilt, lean, r, T1, top] = rest[c], y0 = 790, g = (Math.sqrt(2 * (y0 - top)) + Math.sqrt(2 * (y - top))) ** 2 / (T1 * T1);
+  const C = { x, y, tilt, lean, r, T1, top, g, y0, v0: Math.sqrt(2 * g * (y0 - top)), spin: 9 + R() * 8, ph: R() * TAU, x0: CX + (R() - .5) * 60, roll: tilt > .8 ? (x < CX ? -1 : 1) * 2.3 : 0, b1: 44 + R() * 34, form: R() * .05, gr: coinGrains(CG, 60 + c), start: 0 };
+  coins.push(C);
+}
+const order = coins.map((_, i) => i).sort((a, b) => coins[a].y - coins[b].y);
+const dropCoin = coinGrains(5200, 5);
+// Where coin c is at s seconds after the hit
+const CO = { x: 0, y: 0, tilt: 1, lean: 0, rot: 0 };
+function coinAt(C, s) {
+  const T1 = C.T1, T2 = T1 + .3, T3 = T2 + .19; let y;
+  if (s < T1) y = C.y0 - C.v0 * s + C.g * s * s / 2; else if (s < T2) { const k = (s - T1) / .3; y = C.y - C.b1 * 4 * k * (1 - k); } else if (s < T3) { const k = (s - T2) / .19; y = C.y - C.b1 * .24 * 4 * k * (1 - k); } else y = C.y;
+  const far = C.x - C.x0, e = s < T1 ? .84 * (1 - Math.exp(-5 * s)) / (1 - Math.exp(-5 * T1)) : 1 - .16 * Math.pow(1 - clamp((s - T1) / .85), 2.4);
+  CO.x = C.x0 + far * e; CO.y = y;
+  const calm = step(T1 - .12, T3 + .05, s), ring = Math.exp(-Math.max(0, s - T3) * 7) * Math.sin((s - T3) * 38) * .13 * calm * (s < 1.7 ? step(1.7, 1.3, s) : 0);
+  const air = .3 + .7 * Math.abs(Math.cos(C.spin * s + C.ph)); CO.tilt = mix(air, C.tilt, calm) + ring; CO.lean = mix(C.lean + Math.sin(C.ph + s * 5) * .7, C.lean, calm) + ring * .6; CO.rot = (C.roll + 1) * (1 - e) * far / C.r;
+}
+
+// ---------- mallet ----------
+// Local frame. The head runs along v and strikes with its +v face. The handle runs along +u, away from the head.
+const mal = []; {
+  const keep = n; R = seeded(808); inSlot = null; dryBias = 0; const L = (a, b, c, d) => (k) => [mix(a, c, k), mix(b, d, k)];
+  const hd = 43, hl = 57;
+  for (let g = 0; g < 3; g++) { const j = g * 1.5; stroke(L(-hd - j * .4, -hl, -hd - j * .4, hl - 6), 110, g ? 3 : 5.6, 1.1, 0); stroke(L(hd + j * .4, -hl, hd + j * .4, hl - 6), 110, g ? 3 : 5.6, 1.1, 0); stroke((k) => [Math.cos(k * TAU) * (hd + j * .3), -hl + Math.sin(k * TAU) * 12], 185, g ? 2.6 : 5, 1.1, 0); stroke((k) => [Math.cos(k * Math.PI) * hd, hl - 6 + Math.sin(k * Math.PI) * 12], 105, g ? 3 : 6, 1.2, 0); }
+  for (const v of [-34, 32]) for (let g = 0; g < 2; g++) stroke((k) => [Math.cos(k * Math.PI) * hd, v + g * 5 + Math.sin(k * Math.PI) * 12], 105, 3, .95, 0);
+  for (let j = 0; j < 23; j++) { const v = -46 + j * 4.3; stroke(L(-39, v, -39 + (j % 3 ? 30 : 48) * (.8 + R() * .4), v + 13), 40, 4, .95, 0); }
+  for (let j = 0; j < 9; j++) { const v = -28 + j * 7; stroke(L(39, v + 9, 25, v + 13), 15, 3, .6, 0); }
+  for (let j = 0; j < 8; j++) stroke((k) => [Math.cos(k * TAU) * (4 + j * 4.4), -hl + Math.sin(k * TAU) * (1 + j * 1.2)], 12 + j * 18, 2.2, .7, 0);
+  for (let g = 0; g < 2; g++) { stroke(L(hd + 2, -14 - g, 560, -15 - g), 518, g ? 3 : 5, 1.05, 0); stroke(L(hd + 2, 13 + g, 560, 15 + g), 518, g ? 3 : 5, 1.05, 0); }
+  for (let j = 0; j < 58; j++) { const u = hd + 8 + j * 9; stroke(L(u + 9, -12, u, j % 4 ? -2 : 8), 14, 3.4, .85, 0); }
+  for (let i = keep; i < n; i++) mal.push([hx[i], hy[i], sz[i], den[i]]);
+  n = keep;
+}
+const PX = 800, PY = 712, ML = 352, A1 = Math.atan2(-78, -343); // pivot of the swing and the angle of the handle at the hit
+const MP = { x: 0, y: 0, a: 0 };
+function malletAt(t) {
+  // Swing is measured back from the hit, positive is raised
+  let sw, off;
+  if (t < 1.03) { sw = mix(.42, .8, step(.72, 1.0, t)) + .03 * Math.sin((t - .7) * 9); off = 520 * Math.pow(1 - clamp((t - .66) / .3), 2.2); }
+  else if (t < HIT) { const k = (t - 1.03) / (HIT - 1.03); sw = .8 * (1 - Math.pow(k, 2.5)) + .05 * Math.sin(k * Math.PI) * (1 - k); off = 0; }
+  else { const s = t - HIT; sw = -.17 * Math.sin(Math.min(1, s / .07) * Math.PI / 2) * Math.exp(-s * 5) + .3 * step(.1, .5, s) + .16 * step(.6, 1.1, s); off = 640 * Math.pow(clamp((s - .55) / .8), 2.1); }
+  MP.a = A1 + sw; MP.x = PX + off; MP.y = PY - (t < 1 ? 0 : off * .06);
+}
+
+// ---------- still chalk that never moves, the table and the dust already on it ----------
+const still = new Float32Array(N), ghost = new Float32Array(N);
+function dot(buf, x, y, r, d) { // lay one grain, x and y in board pixels
+  if (r <= 1.15) { const xi = Math.floor(x - .5), yi = Math.floor(y - .5); if (xi < 0 || yi < 0 || xi >= W - 1 || yi >= H - 1) return; const fx = x - .5 - xi, fy = y - .5 - yi, i = yi * W + xi; d *= r; buf[i] += d * (1 - fx) * (1 - fy); buf[i + 1] += d * fx * (1 - fy); buf[i + W] += d * (1 - fx) * fy; buf[i + W + 1] += d * fx * fy; return; }
+  const x0 = Math.max(0, Math.floor(x - r)), x1 = Math.min(W - 1, Math.ceil(x + r)), y0 = Math.max(0, Math.floor(y - r)), y1 = Math.min(H - 1, Math.ceil(y + r));
+  for (let j = y0; j <= y1; j++) for (let i = x0; i <= x1; i++) { const q = r + .5 - Math.hypot(i + .5 - x, j + .5 - y); if (q > 0) buf[j * W + i] += d * Math.min(1, q); }
+}
+{
+  const keep = n; R = seeded(2024); dryBias = .06;
+  for (let g = 0; g < 4; g++) stroke((k) => [k * 740 - 10, 930 + (vnoise(g * 9 + 3, k * 5) - .5) * 4 + g * .9], 740, g ? 3 : 5.5, g ? .8 : 1.1, 0);
+  for (let j = 0; j < 46; j++) { const y = 936 + Math.pow(R(), 1.5) * 66, x = R() * 700 - 40, l = 90 + R() * 260; stroke((k) => [x + k * l, y + k * 3 - 1], l, 5 + R() * 6, .2 * (1 - (y - 936) / 90), 0); }
+  dryBias = 0;
+  for (let i = keep; i < n; i++) dot(still, hx[i] * S, hy[i] * S, sz[i] * 1.0, den[i] * .8); n = keep;
+  for (let i = 0; i < 9000; i++) dot(still, R() * W, (934 + Math.pow(R(), 2) * 44) * S, .8, .5);
+  for (let i = 0; i < potN; i += 5) dot(ghost, (hx[i] + gauss() * 1.6) * S, (hy[i] + gauss() * 1.6) * S, .9, .3);
+}
+
+// ---------- how each grain flies ----------
+const K = 4.4, gx = F(), gy = F(), vt = F(), ry = F(), landT = F(), lx = F(), depT = F(), arrT = F(), rx0 = F(), ry0 = F(), arm = F(), bul = F(), jit = F(), hold = F(), str = F();
+const segs = new Map();
+R = seeded(9001);
+function segOf(id, x, y) {
+  let s = segs.get(id); if (s) return s; let dx = x - CX, dy = y - 830, l = Math.hypot(dx, dy) || 1; const near = Math.exp(-Math.hypot(x - 440, y - 700) / 170), a = Math.atan2(dy, dx) + gauss() * .3, fin = .45 + .95 * Math.pow(Math.abs(Math.sin(a * 5.5 + .6)), 1.6), v = (330 + 1080 * Math.pow(R(), 1.1)) * fin + near * 300;
+  const kk = id < 100000 ? .7 : id >= 300000 && id < 400000 ? 1.25 : 1; s = { x, y, vx: Math.cos(a) * v * 1.12 * kk - near * 200, vy: Math.sin(a) * v * .84 * kk - 300 - 220 * R(), sp: gauss() * 11, solid: id < 100000 ? (R() < .25 ? .3 : .86 + .14 * R()) : id < 300000 ? .25 : 0, vt: 260 + R() * 260 }; segs.set(id, s); return s;
+}
+const P = [0, 0];
+function fly(i, s) { // free path at s seconds after the hit, before it meets the table
+  const g = segRef[i], f = 1 - Math.exp(-K * s), e = f / K, a = g.sp * e, ox = hx[i] - g.x, oy = hy[i] - g.y, c = Math.cos(a), q = Math.sin(a);
+  const loose = Math.max(1 - g.solid, step(.34, .85, s)) * e, fall = vt[i] * (s - e) * 1.25 * step(0, .8, s);
+  const st = 1 + str[i] * Math.max(1 - g.solid, step(.3, .9, s)); let x = g.x + g.vx * e * st + ox * c - oy * q + gx[i] * loose, y = g.y + g.vy * e * st + ox * q + oy * c + gy[i] * loose + fall;
+  const w = 58 * step(.08, .9, s) * hold[i]; // eddies in the air, neighbours turn together
+  x += w * (Math.sin(y * .0135 + s * 2.1) + .6 * Math.sin(x * .021 - y * .017 + 2.2 * s + 1)); y += w * .6 * (Math.cos(x * .0155 - s * 1.7) + .5 * Math.sin(x * .029 + y * .011));
+  const d = x - CX; if (d > 230) x = CX + 230 + 150 * Math.tanh((d - 230) / 190); else if (d < -230) x = CX - 230 - 150 * Math.tanh((-d - 230) / 190);
+  if (y < 400) y = 400 - 130 * Math.tanh((400 - y) / 170); P[0] = x; P[1] = y;
+}
+const segRef = new Array(MAX);
+function launch(i) {
+  segRef[i] = segOf(sid[i], hx[i], hy[i]); const a = R() * TAU, v = 25 + 300 * Math.pow(R(), 2.6); gx[i] = Math.cos(a) * v; gy[i] = Math.sin(a) * v * .8;
+  const hang = R() < .07; vt[i] = hang ? 14 + R() * 60 : mix(segRef[i].vt, 200 + R() * 420, .45); hold[i] = .55 + .7 * R(); jit[i] = R(); str[i] = sid[i] >= 300000 && sid[i] < 400000 ? .5 - 1.35 * Math.pow(R(), .8) : gauss() * .55 - .12;
+  const m = R(); ry[i] = 936 + 48 * m * m; landT[i] = 9;
+  let top = -1; for (let s = .06; s < 2.3; s += .04) { fly(i, s); if (P[1] > ry[i]) { let a = Math.max(.02, s - .04), b = s; for (let q = 0; q < 6; q++) { const m = (a + b) / 2; fly(i, m); if (P[1] > ry[i]) b = m; else a = m; } landT[i] = b; fly(i, b); lx[i] = P[0] + gauss() * 5; if (P[1] > ry[i] + 6) ry[i] = Math.min(990, P[1]); break; } }
+}
+function settle(i, home) { // set the way back, home is the order in which its line is drawn
+  arrT[i] = 3.3 + .54 * Math.pow(home, .8) + .03 * jit[i]; depT[i] = Math.max(2.9 + .12 * jit[i], arrT[i] - .52 + .12 * jit[i]); arm[i] = ((jit[i] * 977 | 0) % 3) * TAU / 3 + gauss() * .42; bul[i] = 96 + 60 * R() + gauss() * 14;
+  if (landT[i] < 9) { rx0[i] = lx[i]; ry0[i] = ry[i]; } else { fly(i, depT[i] - HIT); rx0[i] = P[0]; ry0[i] = P[1]; }
+}
+for (let i = 0; i < dustN; i++) { launch(i); settle(i, clamp(ord[i])); }
+// Coin grains start inside the pot as plain dust, and go back there
+for (const C of coins) {
+  C.start = n;
+  for (const g of C.gr) { const p = (R() * potN) | 0; add(hx[p], hy[p], .85 + R() * .6, g[2], YELLOW, 400000 + (R() * 400 | 0), g[3]); }
+}
+for (let i = dustN; i < n; i++) { launch(i); settle(i, .15 + .5 * jit[i]); }
+function swirl(i, t, fx, fy) { // off the ledge, round and up a column in three arms, then into the line it belongs to
+  const u = clamp((t - depT[i]) / (arrT[i] - depT[i])), q = Math.pow(u, 1.5), ph = arm[i] + 7.2 * q + 5 * (t - BACK), wide = bul[i] * (1.75 - 1.1 * q), up = 925 - 640 * Math.pow(q, .85) * (.72 + .28 * jit[i]);
+  const lift = step(0, .5, u), home = Math.pow(step(.5, 1.06, u) / step(.5, 1.06, 1), 1.25), x = mix(fx, CX + Math.cos(ph) * wide, lift), y = mix(fy, up + Math.sin(ph) * wide * .24, lift);
+  P[0] = mix(x, hx[i], home); P[1] = mix(y, hy[i], home); return u;
+}
+
+// ---------- one frame ----------
+const B = [new Float32Array(N), new Float32Array(N), new Float32Array(N)], A = [new Float32Array(N), new Float32Array(N), new Float32Array(N)];
+const HW = 180, HH = 320, CELL = 6, hz = new Float32Array(HW * HH), hy2 = new Float32Array(HW * HH), tmp = new Float32Array(HW * HH);
+const img = ctx.createImageData(W, H), out = img.data;
+function wipe(cx, cy, a, b, rot, k, shape) { // rub out an ellipse or a box so what is behind does not show through
+  const c = Math.cos(rot), s = Math.sin(rot), r = Math.max(a, b) * 1.5; cx *= S; cy *= S; a *= S; b *= S;
+  const x0 = Math.max(0, Math.floor(cx - r * S)), x1 = Math.min(W - 1, Math.ceil(cx + r * S)), y0 = Math.max(0, Math.floor(cy - r * S)), y1 = Math.min(H - 1, Math.ceil(cy + r * S));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const dx = x - cx, dy = y - cy, u = (dx * c + dy * s) / a, v = (-dx * s + dy * c) / b; if (shape ? Math.abs(u) < 1 && Math.abs(v) < 1 : u * u + v * v < 1) { const i = y * W + x; B[0][i] *= k; B[1][i] *= k; B[2][i] *= k; } }
+}
+function blur(a, r) { // box blur both ways
+  for (let y = 0; y < HH; y++) { let s = 0; for (let x = -r; x < HW; x++) { if (x + r < HW) s += a[y * HW + x + r]; if (x - r - 1 >= 0) s -= a[y * HW + x - r - 1]; if (x >= 0) tmp[y * HW + x] = s / (2 * r + 1); } }
+  for (let x = 0; x < HW; x++) { let s = 0; for (let y = -r; y < HH; y++) { if (y + r < HH) s += tmp[(y + r) * HW + x]; if (y - r - 1 >= 0) s -= tmp[(y - r - 1) * HW + x]; if (y >= 0) a[y * HW + x] = s / (2 * r + 1); } }
+}
+function airDot(c, x, y, r, d, haze) { dot(A[c], x * S, y * S, r, d); const i = (x * S / CELL) | 0, j = (y * S / CELL) | 0; if (i >= 0 && j >= 0 && i < HW && j < HH) (c === YELLOW ? hy2 : hz)[j * HW + i] += haze; }
+function streak(c, x, y, qx, qy, r, d, haze) { // a fast grain leaves a short streak
+  const l = Math.hypot(x - qx, y - qy); if (l < 1.6) return airDot(c, x, y, r, d, haze); const m = Math.min(9, 1 + (l / 1.7 | 0)); for (let j = 0; j < m; j++) { const k = j / (m - 1 || 1); airDot(c, mix(qx, x, k), mix(qy, y, k), r, d * (.25 + .75 * k) * 1.9 / Math.sqrt(m * 2.2), haze / m); }
+}
+
+window.seek = function (t) {
+  t = clamp(t, 0, 4.5); const s = t - HIT;
+  B[0].set(still); B[1].fill(0); B[2].fill(0); for (const a of A) a.fill(0); hz.fill(0); hy2.fill(0);
+  const whole = t < HIT ? 1 : step(3.55, 3.84, t), smear = t < HIT ? 0 : 1 - step(3.6, 4.3, t);
+  if (smear) for (let i = 660 * W * 1, e = 1440 * W; i < e; i++) B[0][i] += ghost[i] * smear;
+  // The pot keeps the table line from showing through it
+  let rock = 0, sq = 0;
+  if (t > .33 && t < .76) { const k = t - .33; rock = .092 * Math.sin(k * 17.5) * Math.exp(-k * 4.6) * step(.76, .6, t); sq = .05 * Math.sin(k * 26) * Math.exp(-k * 9) * step(.76, .6, t); }
+  if (t > 1.17 && t < HIT + .001) sq = .03 * step(1.17, 1.2, t);
+  if (t > 3.84 && t < 4.42) { const k = t - 3.84; sq = .055 * Math.sin(k * 21) * Math.exp(-k * 7.5) * step(4.42, 4.2, t); rock = .012 * Math.sin(k * 15) * Math.exp(-k * 6) * step(4.42, 4.2, t); }
+  const cr = Math.cos(rock), sr = Math.sin(rock), piv = CX + (rock > 0 ? 62 : -62) * step(0, .03, Math.abs(rock)), kx = 1 + sq * .7, ky = 1 - sq;
+  const put = (x, y) => { x = CX + (x - CX) * kx; y = FOOT + (y - FOOT) * ky; const dx = x - piv, dy = y - FOOT; P[0] = piv + dx * cr - dy * sr; P[1] = FOOT + dx * sr + dy * cr; };
+  if (whole) { put(CX, 805); wipe(P[0], P[1], 160, 138, rock, 1 - whole * .94); put(CX, 936); wipe(P[0], P[1], 77, 13, rock, 1 - whole * .95); }
+
+  // White and terracotta grains
+  for (let i = 0; i < dustN; i++) {
+    const fine = i >= potN, c = col[i];
+    if (s <= 0 || t >= arrT[i]) {
+      if (fine) continue; put(hx[i], hy[i]); let d = den[i], r = sz[i];
+      if (s > 0) { const k = t - arrT[i]; if (k < .09) d *= 1 + 1.1 * (1 - k / .09); }
+      dot(B[c], P[0] * S, P[1] * S, r, d); continue;
+    }
+    if (t < BACK || t < depT[i]) {
+      if (s >= landT[i]) { const k = s - landT[i]; dot(B[c], lx[i] * S, ry[i] * S, sz[i], den[i] * (fine ? .3 : .55)); if (k < .22 && jit[i] < .25) { const v = k / .22; airDot(c, lx[i] + (jit[i] * 8 - 1) * 16 * v, ry[i] - 30 * jit[i] * 4 * v * (1 - v) * 2, .9, .5, .3); } continue; }
+      fly(i, s); const x = P[0], y = P[1], big = jit[i] > .985 ? 2.1 : jit[i] > .93 ? 1.35 : 1, q = Math.max(0, s - .011);
+      const dim = 1 - .35 * step(.5, 1.6, s); if (s < .75) { fly(i, q); streak(c, x, y, P[0], P[1], sz[i] * big, den[i] * (sid[i] < 100000 ? 1.25 : .7) * dim, (fine ? .55 : .3) * step(-.06, .2, s)); } else airDot(c, x, y, sz[i] * big, den[i] * .72 * dim, fine ? 1 : .25);
+      continue;
+    }
+    const u = swirl(i, t, rx0[i], ry0[i]), x = P[0], y = P[1]; if (u < .02) { dot(B[c], x * S, y * S, sz[i], den[i] * .55); continue; }
+    swirl(i, t - .012, rx0[i], ry0[i]); streak(c, x, y, P[0], P[1], sz[i] * (jit[i] > .97 ? 1.7 : 1), den[i] * .42 * (fine ? step(.95, .6, u) : 1), fine ? .3 * (1 - u) : .05);
+  }
+
+  // The coin that drops in. Its lower half passes behind the front lip of the slot.
+  if (t < .37) {
+    const k = t / .35, y = 330 + 420 * (k * .22 + .78 * k * k), turn = Math.cos(1.0 + t * 15.5), tl = Math.max(.16, Math.abs(turn)), r = 37, edge = step(.7, .95, k), lip = (X, Y) => Y > SLOTY + slotBend(X) + 7 && Math.abs(X - CX) < 90 && Y > 700;
+    const hgt = mix(1, 1, edge), wid = mix(tl, 1, edge); if (y < 745) wipe(CX, Math.min(y, SLOTY - 30), r * wid, r * .98 * (y > 690 ? .8 : 1), 0, .1);
+    const g = dropCoin, sw = [0, 1]; for (const p of g) { if (p[4] && wid > .95) continue; const X = CX + p[0] * r * wid + (p[4] ? p[4] * 7 * Math.sqrt(1 - wid * wid) * Math.sign(turn || 1) : 0), Y = y + p[1] * r * hgt; if (lip(X, Y)) continue; dot(B[1], X * S, Y * S, 1.2, p[2] * 1.4); }
+    for (let j = 0; j < 700; j++) { const a = LAT[j], b = LAT[j + 900], tt = t - b * .13; if (tt < 0) continue; const q = tt / .35, yy = 330 + 420 * (q * .22 + .78 * q * q) - 20; if (yy < SLOTY - 6) airDot(YELLOW, CX + (a - .5) * 62 + (LAT[j + 2000] - .5) * 60 * b, yy, .95, .6 * (1 - b), .5); }
+  }
+  if (t > .33 && t < .8) for (let j = 0; j < 1500; j++) { const a = LAT[j + 3000] - .5, b = LAT[j + 5000], k = t - .335 - b * .04; if (k < 0) continue; const e = 1 - Math.exp(-6 * k); airDot(LAT[j + 100] > .7 ? YELLOW : WHITE, CX + a * 90 + a * 170 * e * b, SLOTY - 4 - (30 + 110 * b) * e * (1 - Math.abs(a)) + 60 * k * k, .9, .7 * step(.45, .12, k), .8 * step(.45, .1, k)); }
+
+  // The coins, drawn by the dust itself
+  if (s > 0 && t < 3.9) for (const c of order) {
+    const C = coins[c]; coinAt(C, Math.min(s, 1.72)); const lift = step(2.92, 3.2, t), x = CO.x, y = CO.y - 0, tl = CO.tilt, ln = CO.lean, rot = CO.rot, t0 = .03 + C.form, span = .25;
+    const drawn = clamp((s - t0) / span), un = clamp((t - 2.92 - C.form * 1.5) / .34), solid = Math.min(drawn, 1 - un);
+    if (solid > .02) wipe(x, y + 1, C.r * .98, C.r * tl * .98 + 2, ln, 1 - .9 * solid);
+    const cs = Math.cos(ln), sn = Math.sin(ln), cr2 = Math.cos(rot), sr2 = Math.sin(rot), th = C.r * .22 * Math.sqrt(Math.max(0, 1 - tl * tl)) + 1.5;
+    for (let j = 0; j < C.gr.length; j++) {
+      const g = C.gr[j], i = C.start + j, back = g[4] > 0; if (back && g[1] < 0) continue;
+      let u = g[0], v = g[1]; if (!back) { u = g[0] * cr2 - g[1] * sr2; v = g[0] * sr2 + g[1] * cr2; } const a = u * C.r, b = v * C.r * tl, X = x + a * cs - b * sn, Y = y + a * sn + b * cs + (back ? th * g[4] : 0);
+      const join = t0 + g[3] * span + jit[i] * .05, leave = 2.92 + C.form * 1.5 + (1 - g[3]) * .32 + jit[i] * .04;
+      if (t > leave) { depT[i] = leave; if (t >= arrT[i]) continue; const w = swirl(i, t, X, Y); if (w > .55 && jit[i] < (w - .55) * 3.4) continue; const px = P[0], py = P[1]; swirl(i, t - .012, X, Y); streak(YELLOW, px, py, P[0], P[1], sz[i], den[i] * .42 * step(1, .6, w), .04 * (1 - w)); continue; }
+      if (s >= join) { const k = s - join; dot(B[1], X * S, Y * S, 1.14 + (j % 5 === 0 ? .32 : 0), g[2] * (1.5 + (k < .06 ? .8 * (1 - k / .06) : 0))); continue; }
+      fly(i, s); P[1] = Math.min(P[1], 940 + 45 * jit[i]); const w = Math.pow(clamp((s - join + .2) / .2), 1.7), ang = (1 - w) * w * 2.6, dx = P[0] - X, dy = P[1] - Y, px = X + (dx * Math.cos(ang) - dy * Math.sin(ang)) * (1 - w), py = Y + (dx * Math.sin(ang) + dy * Math.cos(ang)) * (1 - w);
+      airDot(jit[i] < s * 9 ? YELLOW : WHITE, px, py, sz[i], den[i] * .9, .6);
+    }
+  }
+
+  // The mallet, with a rubbed smear behind it when it is moving fast
+  if (t > .66 && t < 2.45) {
+    for (let e = 5; e >= 0; e--) {
+      const tt = t - e * .011; if (e && Math.abs(t - 1.13) > .12) continue; malletAt(tt); const c = Math.cos(MP.a), q = Math.sin(MP.a), X = MP.x + c * ML, Y = MP.y + q * ML; // ux points from head to handle, vx is the striking way
+      const ux = -c, uy = -q, vx = q, vy = -c; if (X > 860) continue;
+      if (!e) { const ro = Math.atan2(uy, ux); wipe(X, Y, 43, 60, ro, .07, 1); wipe(X + vx * 52, Y + vy * 52, 42, 12, ro, .07); wipe(X - vx * 57, Y - vy * 57, 42, 12, ro, .07); wipe(X + ux * 290, Y + uy * 290, 248, 13, ro, .07, 1); }
+      for (let j = e; j < mal.length; j += e ? 7 : 1) { const g = mal[j]; if (e && g[0] > 90) continue; dot(B[0], (X + g[0] * ux + g[1] * vx) * S, (Y + g[0] * uy + g[1] * vy) * S, g[2] * 1.05, g[3] * (e ? .5 - e * .06 : 1)); }
+    }
+  }
+
+  // Dust that always hangs in the light, each mote on a closed path
+  for (let j = 0; j < 520; j++) { const a = LAT[j + 9000], b = LAT[j + 11000], c = LAT[j + 13000], w = TAU * t / 4.5; const x = a * 720 + 16 * Math.sin(w + c * 6) + 7 * Math.sin(2 * w + a * 40), y = 150 + b * 800 + 20 * Math.cos(w + a * 30) + 5 * Math.sin(3 * w + b * 50), X = x * S + 60 | 0, Y = y * S | 0, l = light[Y * LW + clamp(X, 0, LW - 1)]; dot(A[0], x * S, y * S, .9 + 1.5 * c * c * c, l * (.35 + .5 * c)); }
+
+  // Lay it all on the slate
+  blur(hz, 2); blur(hz, 3); blur(hz, 3); blur(hy2, 2); blur(hy2, 3);
+  const shift = 60 + 24 * Math.sin(TAU * t / 4.5), sh = Math.floor(shift), sf = shift - sh, flash = s > 0 && s < .25 ? Math.exp(-s * 14) : 0;
+  const [bw, by, bt] = B, [aw, ay, at2] = A;
+  for (let y = 0, i = 0; y < H; y++) {
+    const fy = clamp(y / CELL - .5, 0, HH - 1.001), yi = fy | 0, yf = fy - yi, r0 = yi * HW, l0 = y * LW + sh;
+    for (let x = 0; x < W; x++, i++) {
+      const L = (light[l0 + x] * (1 - sf) + light[l0 + x + 1] * sf), v = vig[i], b = base[i], T = tooth[i], amb = (.84 + .8 * L) * v;
+      let r = 33 * b * amb * (1 + .2 * L), g = 42 * b * amb * (1 + .1 * L), bl = 37.5 * b * amb;
+      const d = bw[i] + by[i] + bt[i];
+      if (d > .01) { // chalk on the board only takes on the tooth
+        let a = (d * 1.25 - T * .8) * 1.35; if (a > 0) { if (a > 1) a = 1; a *= .93 - T * .2; const k = 1 / d, w = bw[i] * k, yy = by[i] * k, tt = bt[i] * k, z = (.76 + .27 * L) * (.55 + .45 * v); r += ((236 * w + 247 * yy + 212 * tt) * z - r) * a; g += ((233 * w + 198 * yy + 112 * tt) * z - g) * a; bl += ((222 * w + 74 * yy + 78 * tt) * z - bl) * a; }
+      }
+      const e = aw[i] + ay[i] + at2[i];
+      if (e > .004) { const a = 1 - Math.exp(-e * 1.25), k = 1 / e, w = aw[i] * k, yy = ay[i] * k, tt = at2[i] * k, z = .74 + .36 * L; r += ((240 * w + 252 * yy + 216 * tt) * z - r) * a; g += ((237 * w + 202 * yy + 122 * tt) * z - g) * a; bl += ((226 * w + 78 * yy + 88 * tt) * z - bl) * a; }
+      const fx = x < 3 ? 0 : x > W - 4 ? HW - 1.001 : x / CELL - .417, xi = fx | 0, xf = fx - xi, p = r0 + xi, h = (hz[p] * (1 - xf) + hz[p + 1] * xf) * (1 - yf) + (hz[p + HW] * (1 - xf) + hz[p + HW + 1] * xf) * yf, hh = (hy2[p] * (1 - xf) + hy2[p + 1] * xf) * (1 - yf) + (hy2[p + HW] * (1 - xf) + hy2[p + HW + 1] * xf) * yf;
+      if (h + hh > .002) { const a = (1 - Math.exp(-h * .13)) * (.5 + .55 * L) * (1 + flash * .4), a2 = (1 - Math.exp(-hh * .1)) * (.4 + .4 * L); r += (222 - r) * a * .62; g += (222 - g) * a * .62; bl += (210 - bl) * a * .62; r += (240 - r) * a2 * .5; g += (190 - g) * a2 * .5; bl += (80 - bl) * a2 * .5; }
+      const o = i * 4; out[o] = r; out[o + 1] = g; out[o + 2] = bl; out[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+};
+window.info = { grains: n, pot: potN };
+window.seek(0);
+if (location.hash === "#play") { const go = (ms) => { window.seek((ms / 1000) % 4.5); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script>
+</body>
+</html>

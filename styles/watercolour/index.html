@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Watercolour storybook</title>
+<style>html,body{margin:0;background:#f7f2e6;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style></head>
+<body><canvas id="c" width="1080" height="1920"></canvas>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script>
+// A wet Indian street painted in code. Flat glazes are laid on 2D canvases as light passing
+// through pigment, then one shader settles that pigment into rough paper.
+const R = 1.5, VW = 720, VH = 1280, TAU = Math.PI * 2;
+const SX = 150, SY = 1400, SW = 1100, SH = 2700;          // the tall street sheet and its offset
+const GROUND = 935, VX = 400, VY = 770;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const sm = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const h1 = (n) => { let x = Math.imul((n * 1000 | 0) ^ 0x9e3779b9, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); x ^= x >>> 16; return (x >>> 0) / 4294967296; };
+const hh = (n, m = 0) => h1(n * 7.131 + m * 131.7 + 3.3);
+const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const rot = (x, y, a) => [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+const add = (p, q) => [p[0] + q[0], p[1] + q[1]];
+// Keys with smooth tangents, flat at turning points
+function K(t, k) {
+  if (t <= k[0][0]) return k[0][1];
+  const n = k.length; if (t >= k[n - 1][0]) return k[n - 1][1];
+  let i = 0; while (t > k[i + 1][0]) i++;
+  const sl = (j) => (k[j + 1][1] - k[j][1]) / (k[j + 1][0] - k[j][0]);
+  const tan = (j) => { if (j === 0) return k[0][2] ?? 0; if (j === n - 1) return sl(n - 2); const a = sl(j - 1), b = sl(j); return a * b <= 0 ? 0 : 2 * a * b / (a + b); };
+  const h = k[i + 1][0] - k[i][0], u = (t - k[i][0]) / h, m0 = tan(i) * h, m1 = tan(i + 1) * h, u2 = u * u, u3 = u2 * u;
+  return (2 * u3 - 3 * u2 + 1) * k[i][1] + (u3 - 2 * u2 + u) * m0 + (3 * u2 - 2 * u3) * k[i + 1][1] + (u3 - u2) * m1;
+}
+const spring = (t, t0, f, d) => t < t0 ? 0 : Math.exp(-(t - t0) * d) * Math.sin((t - t0) * f);
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c.getContext('2d'); };
+
+// ---------- brushes ----------
+const poly = (pts) => { const p = new Path2D(); pts.forEach((q, i) => i ? p.lineTo(q[0], q[1]) : p.moveTo(q[0], q[1])); p.closePath(); return p; };
+const smooth = (pts) => { const p = new Path2D(), n = pts.length, m = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]; let s = m(pts[n - 1], pts[0]); p.moveTo(...s); for (let i = 0; i < n; i++) { const e = m(pts[i], pts[(i + 1) % n]); p.quadraticCurveTo(...pts[i], ...e); } p.closePath(); return p; };
+function blobPts(x, y, rx, ry, seed, rough = .35, n = 14) { const o = []; for (let i = 0; i < n; i++) { const a = i / n * TAU, r = 1 - rough / 2 + rough * hh(seed, i); o.push([x + Math.cos(a) * rx * r, y + Math.sin(a) * ry * r]); } return o; }
+const blob = (...a) => smooth(blobPts(...a));
+// Wobbles a straight edged shape so it looks brushed
+function rough(pts, amp, seed) { const o = []; for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length], L = Math.hypot(b[0] - a[0], b[1] - a[1]), n = Math.max(1, Math.min(14, L / 16 | 0)); for (let j = 0; j < n; j++) { const u = j / n; o.push([lerp(a[0], b[0], u) + (hh(seed + i * 3.7, j) - .5) * amp, lerp(a[1], b[1], u) + (hh(seed + i * 5.1, j + 50) - .5) * amp]); } } return o; }
+// One dried wash. b is the box that anchors its pools and blooms, so they stay with the shape.
+function wash(c, path, b, col, seed, o = {}) {
+  const { a = .8, rim = 1, reserve = false, pool = .4, bloom = 0, glaze = 3, dark = col, lw = 1 } = o, [x, y, w, h] = b, sz = Math.max(w, h);
+  if (reserve) { c.globalCompositeOperation = 'source-over'; c.fillStyle = '#fff'; c.fill(path); c.strokeStyle = '#fff'; c.lineWidth = 2.2; c.stroke(path); }
+  c.save(); c.clip(path); c.globalCompositeOperation = 'multiply';
+  c.fillStyle = rgba(col, a); c.fill(path);
+  for (let i = 0; i < glaze; i++) {
+    c.fillStyle = rgba(i % 2 ? dark : col, .16 + .2 * hh(seed, i + 9));
+    c.fill(blob(x + w * hh(seed, i), y + h * (.25 + .75 * hh(seed, i + 20)), w * (.35 + .3 * hh(seed, i + 30)), h * (.25 + .3 * hh(seed, i + 40)), seed + i, .5, 16));
+  }
+  if (pool) { const g = c.createLinearGradient(x, y, x + w * .15, y + h); g.addColorStop(0, rgba(dark, 0)); g.addColorStop(.55, rgba(dark, pool * .25)); g.addColorStop(1, rgba(dark, pool)); c.fillStyle = g; c.fillRect(x - w, y - h, w * 3, h * 3); }
+  for (let i = 0; i < bloom; i++) { // a back run, pale inside with a ragged dark rim
+    const p = blob(x + w * (.2 + .6 * hh(seed, i + 60)), y + h * (.15 + .6 * hh(seed, i + 70)), sz * (.09 + .1 * hh(seed, i + 80)), sz * (.08 + .08 * hh(seed, i + 90)), seed + i * 9, .55, 22);
+    c.globalCompositeOperation = 'source-over'; c.fillStyle = 'rgba(255,253,246,.33)'; c.fill(p); c.globalCompositeOperation = 'multiply'; c.strokeStyle = rgba(dark, .4); c.lineWidth = 1.6 * lw; c.stroke(p);
+  }
+  if (rim) { c.lineJoin = 'round'; for (const [q, al] of [[10, .13], [5, .26], [2.2, .5]]) { c.strokeStyle = rgba(dark, al * rim); c.lineWidth = q * lw; c.stroke(path); } }
+  c.restore(); c.globalCompositeOperation = 'source-over';
+}
+function pencil(c, path, seed, o = {}) {
+  const { erase = false, a = .6, off = 1.6, w = 1.15 } = o;
+  if (erase) { c.globalCompositeOperation = 'destination-out'; c.fill(path); c.globalCompositeOperation = 'source-over'; }
+  c.lineJoin = c.lineCap = 'round';
+  for (let i = 0; i < 2; i++) { c.save(); c.translate((hh(seed, i) - .5) * off * 2, (hh(seed, i + 5) - .5) * off * 2); c.strokeStyle = `rgba(255,0,0,${i ? a * .5 : a})`; c.lineWidth = w; c.stroke(path); c.restore(); }
+}
+function line(c, pts, w, col, a) { c.globalCompositeOperation = 'multiply'; c.strokeStyle = rgba(col, a); c.lineWidth = w; c.lineCap = c.lineJoin = 'round'; c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(...p) : c.moveTo(...p)); c.stroke(); c.globalCompositeOperation = 'source-over'; }
+
+// ---------- the street, painted once ----------
+const st = mk(SW * R, SH * R), sp = mk(SW * R, SH * R);   // pigment, then pencil in red and puddles in green
+const drips = [];
+const PAY = [72, 84, 100], IND = [92, 112, 138], SEP = [122, 98, 82], GRN = [96, 128, 118], ROSE = [176, 138, 128], STONE = [168, 160, 146], TEAL = [104, 142, 148], UMB = [92, 76, 70];
+const PUD = [[375, 1125, 330, 118], [70, 1012, 110, 20], [650, 990, 95, 18]];
+(function paintStreet() {
+  for (const c of [st, sp]) c.setTransform(R, 0, 0, R, SX * R, SY * R);
+  st.fillStyle = '#fff'; st.fillRect(-SX, -SY, SW, SH); sp.fillStyle = '#000'; sp.fillRect(-SX, -SY, SW, SH);
+  // Sky, wet in wet, with white paper left between the clouds
+  for (let i = 0; i < 74; i++) {
+    const x = -150 + 1100 * hh(i, 1), y = -1400 + 1900 * hh(i, 2), up = clamp((300 - y) / 1500), r = 90 + 170 * hh(i, 3), c = [IND, PAY, TEAL, IND][i % 4];
+    const g = st.createRadialGradient(x, y, r * .1, x, y, r); g.addColorStop(0, rgba(c, .1 + .2 * up)); g.addColorStop(.62, rgba(c, .07 + .13 * up)); g.addColorStop(1, rgba(c, 0));
+    st.globalCompositeOperation = 'multiply'; st.save(); st.translate(x, y); st.scale(1.5, .62); st.translate(-x, -y); st.fillStyle = g; st.fillRect(x - r, y - r, r * 2, r * 2); st.restore();
+  }
+  for (let i = 0; i < 17; i++) { // cloud crowns with a dried edge, their feet washed away with clean water
+    const x = -90 + 980 * hh(i, 11), y = -1300 + i * 88 + 40 * hh(i, 12), w = 170 + 170 * hh(i, 13), h = 100 + 80 * hh(i, 14), q = new Path2D(), n = 5 + (i % 3), c = i % 3 ? IND : PAY;
+    q.moveTo(x - w, y + h); for (let j = 0; j < n; j++) { const u = j / (n - 1), px = x + (u - .5) * 1.7 * w, py = y + h * .35 - Math.sin(u * Math.PI) * h * (.55 + .5 * hh(i, j + 20)), r = w / n * (1 + .5 * hh(i, j + 30)); q.quadraticCurveTo(px - r * 1.15, py - r * .1, px - r * .2, py - r * .55); q.quadraticCurveTo(px + r * .9, py - r * .7, px + r * .75, py + r * .25); } q.quadraticCurveTo(x + w * 1.05, y + h * .4, x + w, y + h); q.closePath();
+    st.save(); st.clip(q); st.globalCompositeOperation = 'multiply'; for (const [e, al] of [[1, .26], [.6, .2]]) { const g = st.createLinearGradient(0, y - h * .7, 0, y - h * .7 + h * 1.5 * e); g.addColorStop(0, rgba(c, al)); g.addColorStop(.35, rgba(c, al * .8)); g.addColorStop(1, rgba(c, 0)); st.fillStyle = g; st.fillRect(x - w * 1.5, y - h * 2, w * 3, h * 4); st.lineWidth = 5 * e; st.strokeStyle = g; st.stroke(q); } st.restore();
+    for (let j = 0; j < 2; j++) drips.push({ x: x + (hh(i, j + 60) - .5) * w * 1.2, y: y + h * .35, c, n: .8, sky: 1 });
+  }
+  { const g = st.createRadialGradient(400, 700, 20, 400, 700, 420); g.addColorStop(0, 'rgba(246,206,160,.5)'); g.addColorStop(.5, 'rgba(244,214,184,.28)'); g.addColorStop(1, 'rgba(244,214,184,0)'); st.globalCompositeOperation = 'multiply'; st.fillStyle = g; st.fillRect(-150, 200, 1100, 700); st.globalCompositeOperation = 'source-over'; }
+  // Far end of the lane, a dome and towers lost in the rain
+  const far = (pts, col, a, s) => { const p = poly(rough(pts, 4, s)); wash(st, p, [300, 560, 200, 220], col, s, { a: a * .8, rim: .45, pool: 0, glaze: 0 }); };
+  far([[270, 812], [270, 640], [322, 636], [324, 668], [352, 664], [352, 812]], TEAL, .22, 31);
+  far([[452, 812], [452, 652], [480, 650], [482, 612], [530, 606], [540, 812]], IND, .24, 33);
+  { const p = new Path2D('M352 810 L352 690 L364 690 L364 664 C352 636 372 616 398 604 L400 582 L402 604 C430 616 448 636 436 664 L436 690 L450 690 L450 810 L424 810 L424 730 Q401 694 378 730 L378 810 Z'); wash(st, p, [350, 580, 100, 195], IND, 35, { a: .4, rim: .6, glaze: 0, pool: 0 }); pencil(sp, p, 35, { a: .35 }); }
+  // A row of houses on each side. d is distance from the vanishing point, so walls recede properly.
+  const house = (sd, d0, d1, k, col, seed, kind) => {
+    const at = (u, v) => { const d = 1 / lerp(1 / d0, 1 / d1, u); return [VX + sd * d, VY + d * (.345 - v * (.345 + k))]; };
+    const quad = (u0, v0, u1, v1) => [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
+    const box = (p) => { const xs = p.map((q) => q[0]), ys = p.map((q) => q[1]), a = Math.min(...xs), b = Math.min(...ys); return [a, b, Math.max(...xs) - a, Math.max(...ys) - b]; };
+    const near = clamp(d0 / 500, .22, 1), W = (pts, c, s, o) => { const p = poly(rough(pts, 3.4 * near, seed * 10 + s)); wash(st, p, box(pts), c, seed * 10 + s, { lw: .5 + .5 * near, ...o }); pencil(sp, poly(pts), seed * 10 + s, { a: .3 + .3 * near, off: 2.2 * near }); };
+    const wall = quad(0, 0, 1, 1);
+    { const a = at(0, 0), b = at(0, 1.02), o = sd * 330 * near, e = [a, [a[0] + o, a[1]], [b[0] + o, b[1] - 4], b]; st.fillStyle = '#fff'; st.fill(poly(e)); sp.fillStyle = '#000'; sp.fill(poly(e)); W(e, col, 5, { a: .3, dark: PAY, bloom: 1, pool: .5, glaze: 4 }); W([b, [b[0] + o, b[1] - 4], [b[0] + o, b[1] + 14 * near], [b[0], b[1] + 18 * near]], UMB, 6, { a: .45 }); }
+    st.fillStyle = '#fff'; st.fill(poly(wall)); sp.fillStyle = '#000'; sp.fill(poly(wall));
+    W(wall, col, 1, { a: .5 * (.5 + .5 * near), bloom: near > .5 ? 4 : 1, pool: .45, glaze: 5, dark: PAY });
+    // damp stains under the parapet
+    for (let i = 0; i < 9; i++) { const u = hh(seed, i + 100), a = at(u, .97), b = at(u, .97 - .1 - .22 * hh(seed, i + 120)), w = (6 + 14 * hh(seed, i + 140)) * near; wash(st, smooth([[a[0] - w, a[1]], [a[0] + w, a[1]], [b[0] + w * .5, b[1]], [b[0], b[1] + w], [b[0] - w * .4, b[1]]]), [a[0] - w, a[1], w * 2, b[1] - a[1]], PAY, seed + i, { a: .1, rim: .35, glaze: 0, pool: .12 }); }
+    // parapet and cornices
+    W(quad(-.03, .965, 1.0, 1.03), UMB, 2, { a: .45 }); W(quad(-.02, .39, 1, .425), UMB, 3, { a: .5 }); if (kind !== 2) W(quad(0, .69, 1, .71), UMB, 4, { a: .4 });
+    // shop mouths, dark and warm inside, under a cloth awning
+    const n = 2;
+    for (let i = 0; i < n; i++) {
+      const u0 = .06 + i / n * .94, u1 = u0 + .36;
+      W(quad(u0, .02, u1, .3), UMB, 10 + i, { a: .74, pool: .6, dark: PAY, bloom: 1 });
+      for (let j = 0; j < 5; j++) { const p = at(u0 + .04 + .07 * j, .045 + .02 * hh(seed + i, j)), r = (9 + 7 * hh(seed + i, j + 9)) * near, q = smooth([[p[0] - r, p[1] + r * .8], [p[0] - r * .9, p[1] - r * .2], [p[0], p[1] - r * (1 + hh(seed, j))], [p[0] + r * .9, p[1] - r * .1], [p[0] + r, p[1] + r * .8]]); st.fillStyle = 'rgba(236,226,210,.72)'; st.fill(q); wash(st, q, [p[0] - r, p[1] - r, r * 2, r * 2], [SEP, ROSE, STONE][(j + i) % 3], seed + j, { a: .6, glaze: 1, rim: .7, lw: .6 * near }); }
+      { const p = at(u0 + .19, .22), r = 30 * near, g = st.createRadialGradient(p[0], p[1], 1, p[0], p[1], r); g.addColorStop(0, 'rgba(255,240,196,.98)'); g.addColorStop(.3, 'rgba(246,196,122,.8)'); g.addColorStop(1, 'rgba(214,142,80,0)'); st.fillStyle = g; st.fillRect(p[0] - r, p[1] - r, r * 2, r * 2); }
+      const a = at(u0 - .03, .345), b = at(u1 + .03, .345), dp = 34 * near, c1 = [b[0] - sd * dp * .5, b[1] + dp * 1.0], c0 = [a[0] - sd * dp * .8, a[1] + dp * 1.25], AC = [GRN, IND, ROSE, TEAL][(seed + i) % 4], aw = [a, b, c1, c0];
+      st.fillStyle = '#fff'; st.fill(poly(aw)); sp.fillStyle = '#000'; sp.fill(poly(aw)); W(aw, AC, 20 + i, { a: .4, pool: .3 });
+      for (let j = 0; j < 6; j += 2) { const f = (u) => [lerp(a[0], b[0], u), lerp(a[1], b[1], u)], g = (u) => [lerp(c0[0], c1[0], u), lerp(c0[1], c1[1], u) + 4 * near]; W([f(j / 6), f((j + 1) / 6), g((j + 1) / 6), g(j / 6)], AC, 30 + i * 8 + j, { a: .62, glaze: 1 }); }
+      if (near > .4) for (let j = 0; j < 4; j++) { const u = hh(seed + i, j + 200); drips.push({ x: lerp(c0[0], c1[0], u), y: lerp(c0[1], c1[1], u), c: AC, n: near }); }
+    }
+    // windows with cusped arches, green shutters thrown open
+    for (const [v0, v1] of kind === 2 ? [[.5, .86]] : [[.47, .65], [.745, .92]]) for (let i = 0; i < 3; i++) {
+      const u0 = .1 + i * .3, u1 = u0 + .15, a = at(u0, v0), b = at(u1, v0), c = at(u1, v1 - .05), d = at(u0, v1 - .05), m = at((u0 + u1) / 2, v1 + .015), q = [(d[0] + m[0]) / 2, (d[1] + m[1]) / 2 - 3 * near], q2 = [(c[0] + m[0]) / 2, (c[1] + m[1]) / 2 - 3 * near];
+      const p = new Path2D(); p.moveTo(...a); p.lineTo(...b); p.lineTo(...c); p.quadraticCurveTo(c[0], q2[1], ...q2); p.quadraticCurveTo(m[0], m[1] + 6 * near, ...m); p.quadraticCurveTo(m[0], m[1] + 6 * near, ...q); p.quadraticCurveTo(d[0], q[1], ...d); p.closePath();
+      const bx = box([a, b, c, d, m]); wash(st, p, bx, PAY, seed * 7 + i, { a: .72, pool: .5, bloom: 1, lw: .5 + .5 * near, reserve: true }); pencil(sp, p, seed * 7 + i, { a: .55 * near });
+      for (const [e, f] of [[u0 - .075, u0 - .01], [u1 + .01, u1 + .075]]) W(quad(e, v0, f, v1 - .05), GRN, 60 + i, { a: .62, glaze: 1 });
+      W(quad(u0 - .03, v0 - .02, u1 + .03, v0), UMB, 70 + i, { a: .5, glaze: 0 });
+      if (near > .4) { const s = at(lerp(u0, u1, hh(seed, i + 300)), v0 - .02); drips.push({ x: s[0], y: s[1], c: i % 2 ? PAY : GRN, n: near }); }
+    }
+    // balcony with thin rails
+    if (kind) { const v = .425, a = at(.28, v), b = at(.72, v), o = -sd * 26 * near, y = 30 * near, f = [[a[0] + o, a[1] + 9 * near], [b[0] + o, b[1] + 7 * near]]; const rail = [a, f[0], f[1], b, [b[0], b[1] - y], [f[1][0], f[1][1] - y], [f[0][0], f[0][1] - y], [a[0], a[1] - y]]; line(st, [rail[7], rail[6], rail[5], rail[4]], 3.4 * near, UMB, .85); line(st, [a, f[0], f[1], b], 6 * near, UMB, .8); for (let j = 0; j <= 9; j++) { const x = lerp(f[0][0], f[1][0], j / 9), yy = lerp(f[0][1], f[1][1], j / 9); line(st, [[x, yy], [x, yy - y]], 1.6 * near, UMB, .8); } }
+    // roof, a water tank and a stair room
+    const r0 = at(.16, 1.03), r1 = at(.4, 1.03), th = 52 * near; W([r0, r1, [r1[0], r1[1] - th * .9], [r0[0], r0[1] - th]], kind === 1 ? PAY : ROSE, 80, { a: .55, bloom: 1 });
+    if (near > .4) for (let i = 0; i < 9; i++) { const p = at(.03 + .94 * hh(seed, i + 400), 1.0 - .06 * (i % 2)); drips.push({ x: p[0], y: p[1], c: i % 3 ? col : PAY, n: near }); }
+  };
+  house(-1, 178, 120, 1.05, ROSE, 1, 2); house(1, 180, 122, .95, STONE, 2, 1);
+  house(-1, 290, 180, 1.32, STONE, 3, 1); house(1, 296, 182, 1.42, TEAL, 4, 2);
+  house(-1, 560, 296, 1.16, TEAL, 5, 1); house(1, 560, 300, 1.12, ROSE, 6, 1);
+  // Wet road in long level strokes
+  const road = [[-150, 960], [285, 806], [515, 806], [950, 960], [950, 1300], [-150, 1300]];
+  st.fillStyle = '#fff'; st.fill(poly([[285, 806], [515, 806], [950, 962], [950, 1300], [-150, 1300], [-150, 962]]));
+  st.save(); st.clip(poly([[285, 806], [515, 806], [950, 962], [950, 1300], [-150, 1300], [-150, 962]]));
+  wash(st, poly(road), [-150, 780, 1100, 520], STONE, 90, { a: .3, pool: .3, dark: IND, glaze: 2 });
+  for (let i = 0; i < 60; i++) { const y = 800 + 480 * Math.pow(hh(i, 60), .8), n = (y - 770) / 400, w = (40 + 170 * hh(i, 61)) * n + 12, x = -100 + 1000 * hh(i, 62), h = (3 + 9 * hh(i, 63)) * n + 1; wash(st, blob(x, y, w, h, i + 700, .5, 18), [x - w, y - h, w * 2, h * 2], [IND, PAY, SEP][i % 3], i, { a: .1 + .12 * hh(i, 64), rim: .4, glaze: 0, pool: 0 }); }
+  for (let i = 0; i < 26; i++) { // house colours standing on the wet road
+    const sd = i % 2 ? 1 : -1, d = 90 + 450 * hh(i, 71), x = VX + sd * d, y = VY + d * .345 + 3, w = 6 + 22 * hh(i, 72) * d / 400, L = d * (.25 + .4 * hh(i, 73)), c = [ROSE, TEAL, UMB, GRN, PAY][i % 5];
+    wash(st, smooth([[x - w, y], [x + w, y + 2], [x + w * .8, y + L * .5], [x + w * .9, y + L], [x - w * .3, y + L * 1.05], [x - w * .8, y + L * .6]]), [x - w, y, w * 2, L], c, i + 740, { a: .2, rim: .5, glaze: 1, pool: -0 });
+  }
+  st.restore();
+  PUD.forEach(([x, y, w, h], i) => { // puddles, light sky with a dark dried lip
+    const F = [[-1, .02], [-.72, -.3], [-.84, -.52], [-.46, -.6], [-.2, -.84], [.3, -.8], [.72, -.6], [.64, -.4], [1.02, -.14], [.86, .14], [1.12, .4], [.72, .54], [.62, .84], [.14, .94], [-.2, .84], [-.56, .95], [-.92, .66], [-.76, .46], [-1.1, .26]], p = smooth(F.map(([a, q]) => [x + a * w, y + q * h]));
+    st.save(); st.clip(p); const g = st.createLinearGradient(0, y - h, 0, y + h); g.addColorStop(0, 'rgba(252,240,222,.93)'); g.addColorStop(.5, 'rgba(236,240,240,.88)'); g.addColorStop(1, 'rgba(196,210,222,.8)'); st.fillStyle = g; st.fillRect(x - w * 1.3, y - h, w * 2.6, h * 2);
+    for (let j = 0; j < (i ? 3 : 22); j++) { const yy = y - h * .8 + 1.75 * h * hh(j, 830 + i), sd = j % 2 ? 1 : -1, xx = x + sd * w * (.5 + .5 * hh(j, 831)), ww = w * (.12 + .3 * hh(j, 832)), q = 2.5 + 5 * hh(j, 833); wash(st, blob(xx, yy, ww, q, 840 + j, .5, 16), [xx - ww, yy - q, ww * 2, q * 2], [TEAL, IND, PAY][j % 3], 850 + j, { a: .2, glaze: 0, pool: 0, rim: .4 }); }
+    st.restore(); wash(st, p, [x - w, y - h, w * 2, h * 2], IND, 810 + i, { a: .04, pool: .05, glaze: 0, rim: .8, dark: PAY, lw: i ? .4 : .75 });
+    sp.globalCompositeOperation = 'lighter'; sp.fillStyle = '#0f0'; sp.fill(p); sp.globalCompositeOperation = 'source-over'; pencil(sp, p, 820 + i, { a: .22 });
+  });
+  // Wires sagging over the lane
+  for (const [x0, y0, x1, y1, s] of [[-150, 250, 950, 330, 90], [-20, 420, 760, 372, 60], [60, 120, 950, 40, 110]]) { const p = []; for (let i = 0; i <= 30; i++) { const u = i / 30; p.push([lerp(x0, x1, u), lerp(y0, y1, u) + s * 4 * u * (1 - u) + hh(i, s) * 1.5]); } line(st, p, 1.5, PAY, .7); }
+})();
+
+// ---------- timing ----------
+const scroll = (t) => K(t, [[1.5, 0], [1.9, 24], [2.4, 200], [2.9, 390], [3.4, 510], [3.9, 590], [4.5, 650]]);
+const view = (t) => ({ s: scroll(t), z: K(t, [[1.6, 1], [2.4, .93], [3.4, .82], [4.5, .78]]), px: K(t, [[1.5, 0], [2.4, 14], [3.4, 40], [4.5, 60]]) });
+const toScreen = (v, X, Y) => [360 + (X - 360 - v.px) * v.z, 900 + (Y - 900 + v.s) * v.z];
+const wind = (t) => K(t, [[0, -.36], [.88, -.4], [1.02, -.5], [1.2, .62], [1.5, .5], [2.2, .3], [4.5, .36]]);
+
+function pose(t) {
+  const p = {}, T1 = 51, T2 = 51;
+  const foot = (ph) => { ph = ((ph % 1) + 1) % 1; if (ph < .5) return [lerp(30, -30, ph / .5), 0, ph > .36 ? (ph - .36) * 3.4 : 0]; const u = (ph - .5) / .5; return [lerp(-30, 30, sm(0, 1, u)), -Math.sin(u * Math.PI) * 17, lerp(.5, -.3, u)]; };
+  const wt = Math.min(t, .9), ph = wt / .8 + .03, stop = sm(.88, 1.06, t), crouch = K(t, [[.9, 0], [1.08, 27], [1.24, -13], [1.4, -17]]);
+  const hipX = 178 + 150 * wt + K(t, [[.9, 0, 60], [1.08, -7], [1.3, 24], [1.6, 40]]), bob = 3.5 * Math.cos(ph * 2 * TAU) * (1 - stop);
+  let hip = [hipX, GROUND - 107 + bob + crouch], a = K(t, [[0, .2], [.85, .23], [1.08, .02], [1.28, .12], [2, .1]]) + .025 * Math.sin(ph * 2 * TAU) * (1 - stop);
+  let sh = add(hip, rot(0, -80, a));
+  let hand = add(sh, [38 + K(t, [[.9, 0], [1.08, -10], [1.24, -14]]), 24 + 2 * bob + K(t, [[.9, 0], [1.08, 10], [1.2, -118], [1.3, -126]])]);
+  // In flight the umbrella leads, the body swings late, the legs later still
+  const F = sm(1.13, 1.36, t);
+  const fh = [K(t, [[1.1, 366], [1.5, 378], [1.9, 408], [2.6, 448], [3.4, 470], [4.5, 575]]) + 7 * Math.sin(t * 3.1), K(t, [[1.1, 640], [1.34, 624], [1.5, 596], [1.9, 482], [2.4, 506], [2.9, 474], [3.38, 516], [3.7, 410], [4.1, 100], [4.5, -290]])];
+  const swing = .17 + .3 * spring(t, 1.34, 5.2, 1.3) + .06 * Math.sin(t * 2.7 + 1);
+  const fs = add(fh, rot(13, 108, swing)), fhip = add(fs, rot(0, 80, swing + .05 + .1 * Math.sin(t * 5.2)));
+  hand = [lerp(hand[0], fh[0], F), lerp(hand[1], fh[1], F)]; sh = [lerp(sh[0], fs[0], F), lerp(sh[1], fs[1], F)]; hip = [lerp(hip[0], fhip[0], F), lerp(hip[1], fhip[1], F)];
+  p.F = F; p.torso = Math.atan2(sh[0] - hip[0], hip[1] - sh[1]); p.hip = hip; p.sh = sh; p.hand = hand;
+  p.tilt = K(t, [[0, .47], [.85, .52], [1.07, .74], [1.21, -.12], [1.4, .16], [1.9, .13], [3.3, .15], [3.8, .3], [4.5, .34]]) + .035 * Math.sin(t * 8) + .06 * spring(t, 1.4, 6.5, 1);
+  p.fill = K(t, [[0, .9], [.84, .88], [1.07, .58], [1.2, 1.36], [1.3, 1.02], [1.4, 1.17], [1.54, 1.07], [1.9, 1.1], [4.5, 1.08]]) + .022 * Math.sin(t * 12);
+  p.wide = K(t, [[0, .97], [.84, .97], [1.07, .86], [1.2, 1.1], [1.32, .99], [1.44, 1.03], [4.5, 1.02]]);
+  p.slack = K(t, [[0, .35], [.9, .4], [1.07, 1], [1.17, 0], [4.5, 0]]);
+  // Legs
+  const lift = sm(1.3, 1.62, t), kick = sm(1.5, 1.95, t);
+  const leg = (off, side) => {
+    const f = foot(ph + off), g = [hipX - 4 + side * 17, 0, 0], w = stop, raise = sm(1.14, 1.32, t) * 14;
+    const x = lerp(hipX + f[0], g[0], w), y = GROUND - 9 + lerp(f[1], 0, w) - raise, fa = lerp(f[2], 0, w) + raise * .06;
+    let dx = x - hip[0], dy = y - hip[1], D = Math.min(Math.hypot(dx, dy), T1 + T2 - .6), an = Math.atan2(dy, dx), be = Math.acos(clamp((T1 * T1 + D * D - T2 * T2) / (2 * T1 * D), -1, 1));
+    const k1 = [hip[0] + Math.cos(an - be) * T1, hip[1] + Math.sin(an - be) * T1], a1 = [hip[0] + Math.cos(an) * D, hip[1] + Math.sin(an) * D];
+    const q = (t - 1.9) * 8.2 + (side > 0 ? 0 : Math.PI), th = p.torso * .8 + -.3 + (side > 0 ? -1 : 1) * .1 - .62 * Math.cos(q) * kick, kn = .62 + .42 * Math.sin(q + .5) * kick + (side > 0 ? .1 : 0), sa = th + kn;
+    const k2 = add(hip, rot(0, T1, th)), a2 = add(k2, rot(0, T2, sa));
+    return { k: [lerp(k1[0], k2[0], lift), lerp(k1[1], k2[1], lift)], a: [lerp(a1[0], a2[0], lift), lerp(a1[1], a2[1], lift)], f: lerp(fa, sa * .7 + .55, lift) };
+  };
+  p.near = leg(0, 1); p.far = leg(.5, -1);
+  p.wow = sm(1.08, 1.2, t) * (1 - sm(2.15, 2.5, t)); p.joy = sm(2.15, 2.5, t); p.dangle = sm(1.42, 1.62, t);
+  p.look = K(t, [[0, .1], [1.05, .05], [1.25, -.32], [1.9, -.2], [2.2, .22], [2.6, -.12], [4.5, -.3]]);
+  p.apex = add(hand, rot(0, -198, p.tilt)); return p;
+}
+
+// ---------- the man and the umbrella ----------
+const RED = [206, 34, 30], REDD = [138, 14, 30], MUS = [226, 158, 22], MUSD = [176, 98, 22], SKIN = [204, 142, 102], SKIND = [150, 88, 62], TRO = [62, 68, 88], TROD = [36, 40, 60], SAN = [122, 74, 44], HAIR = [36, 32, 40], WOOD = [150, 92, 48];
+const fc = mk(1080, 1920), fp = mk(1080, 1920), lc = mk(1080, 1920), dc = mk(1080, 1920);
+function shape(path, box, col, seed, o) { wash(fc, path, box, col, seed, { reserve: true, ...o }); pencil(fp, path, seed, { erase: true, a: .75, ...(o && o.pen) }); }
+function limb(pts, ws, col, seed, o) {
+  // a soft tube through three joints, painted as one stroke
+  const L = [], Rr = [], n = 12, q = (u) => { const [a, b, c] = pts, m = [2 * b[0] - (a[0] + c[0]) / 2, 2 * b[1] - (a[1] + c[1]) / 2], k = [lerp(b[0], m[0], .62), lerp(b[1], m[1], .62)], v = 1 - u; return [v * v * a[0] + 2 * v * u * k[0] + u * u * c[0], v * v * a[1] + 2 * v * u * k[1] + u * u * c[1]]; };
+  for (let i = 0; i <= n; i++) { const u = i / n, c = q(u), e = q(Math.min(1, u + .02)), s = q(Math.max(0, u - .02)), dx = e[0] - s[0], dy = e[1] - s[1], l = Math.hypot(dx, dy) || 1, w = u < .5 ? lerp(ws[0], ws[1], u * 2) : lerp(ws[1], ws[2], u * 2 - 1); L.push([c[0] - dy / l * w, c[1] + dx / l * w]); Rr.push([c[0] + dy / l * w, c[1] - dx / l * w]); }
+  const p = smooth([...L, ...Rr.reverse()]), xs = pts.map((v) => v[0]), ys = pts.map((v) => v[1]), x = Math.min(...xs) - ws[0], y = Math.min(...ys) - ws[0];
+  shape(p, [x, y, Math.max(...xs) + ws[0] - x, Math.max(...ys) + ws[0] - y], col, seed, o); return q;
+}
+const both = (f) => { f(fc); f(fp); };
+function local(o, a, f) { both((c) => { c.save(); c.translate(...o); c.rotate(a); }); f(); both((c) => c.restore()); }
+function drawLeg(L, hip, seed, far, dangle, t) {
+  const cut = [lerp(L.k[0], L.a[0], .56), lerp(L.k[1], L.a[1], .56)];
+  limb([[lerp(L.k[0], L.a[0], .3), lerp(L.k[1], L.a[1], .3)], [lerp(L.k[0], L.a[0], .65), lerp(L.k[1], L.a[1], .65)], L.a], [8.5, 8, 6.5], SKIN, seed + 1, { a: far ? .95 : .8, dark: SKIND, glaze: 1, lw: .5 });
+  local(L.a, L.f, () => {
+    shape(new Path2D('M-9 -5 C-12 4 -9 9 -3 9 L22 9 C29 9 29 3 23 2 C15 0 9 -3 7 -7 Z'), [-10, -6, 36, 15], SKIN, seed + 2, { a: far ? .95 : .8, dark: SKIND, glaze: 1, lw: .45, pool: .3 });
+    const d = dangle ? -dangle * (.85 + .28 * Math.sin(t * 9.4)) : 0; // the loose sandal swings from the toe
+    local([22, 8], d, () => { shape(new Path2D('M-34 0 L6 0 C9 1 9 6 5 6.5 L-33 6.5 C-37 6 -37 1 -34 0 Z'), [-36, 0, 44, 7], SAN, seed + 3, { a: .95, dark: UMB, glaze: 1, lw: .4, pool: .5 }); });
+    const s = d ? rot(-15, 1, d) : [-15, 1]; line(fc, [[2, 9], [9, -2.5], [16, 8]], 4, SAN, .9); if (!d) line(fc, [[-9, 8], [-5, -3], [6, -2]], 3, SAN, .8); else line(fc, [[14, 6], add([22, 8], s)], 2.4, SAN, .9);
+  });
+  limb([hip, L.k, cut], [21, 17, 14.5], TRO, seed, { a: .93, dark: TROD, bloom: 1, glaze: 3, lw: .8 });
+  const dx = L.a[0] - L.k[0], dy = L.a[1] - L.k[1]; local(cut, Math.atan2(dy, dx) - Math.PI / 2, () => shape(new Path2D('M-16 -7 Q0 -3 15 -7 Q18 0 15 6 Q0 10 -16 6 Q-18 0 -16 -7 Z'), [-16, -7, 32, 14], [104, 112, 134], seed + 5, { a: .85, dark: TROD, glaze: 1, lw: .5 }));
+}
+function drawArm(sh, hand, seed, far, F) {
+  const A = 61, B = 59, dx = hand[0] - sh[0], dy = hand[1] - sh[1], D = Math.min(Math.hypot(dx, dy), A + B - 1), an = Math.atan2(dy, dx), be = Math.acos(clamp((A * A + D * D - B * B) / (2 * A * D), -1, 1)), s = far ? 1 : lerp(1, -1, F), e = [sh[0] + Math.cos(an + be * s) * A, sh[1] + Math.sin(an + be * s) * A];
+  const q = limb([sh, e, hand], [9.5, 8, 6], SKIN, seed, { a: .82, dark: SKIND, glaze: 1, lw: .5 });
+  limb([sh, q(.2), q(.4)], [14, 12.5, 11.5], MUS, seed + 1, { a: .92, dark: MUSD, glaze: 2, lw: .7 });
+}
+const fist = (x, y, seed) => shape(new Path2D(`M${x - 8} ${y - 6} Q${x} ${y - 11} ${x + 8} ${y - 6} Q${x + 12} ${y + 2} ${x + 7} ${y + 8} Q${x - 1} ${y + 11} ${x - 8} ${y + 7} Q${x - 11} ${y} ${x - 8} ${y - 6} Z`), [x - 9, y - 9, 18, 18], SKIN, seed, { a: .84, dark: SKIND, glaze: 1, lw: .45 });
+const RIBS = [-1.571, -.98, -.34, .34, .98, 1.571];
+function rimAt(p, f, back) { const w = 168 * p.wide; return [w * Math.sin(f), 96 * p.fill + (back ? 13 : -9) * Math.cos(f)]; }
+function ribPath(P, H, back) { return [[P[0] * .5, -H * .05 - 2], [P[0] * .97, H * (back ? .5 : .34)], P]; }
+function canopy(p, t, back) {
+  const H = 96 * p.fill;
+  local(p.apex, p.tilt, () => {
+    if (back) {
+      const q = new Path2D(); q.moveTo(...rimAt(p, -1.571, 1)); for (let i = 0; i < 5; i++) { const a = rimAt(p, RIBS[i], 1), b = rimAt(p, RIBS[i + 1], 1); q.quadraticCurveTo((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - 9, ...b); } q.quadraticCurveTo(0, H * .3, ...rimAt(p, -1.571, 1)); q.closePath();
+      shape(q, [-168, H * .5, 336, H * .6], REDD, 301, { a: .92, dark: [84, 8, 28], glaze: 3, pool: .2 });
+      for (const f of [-.75, -.2, .35, .85]) line(fc, [[0, H * .55], rimAt(p, f, 1)], 1.8, [70, 10, 24], .8); return;
+    }
+    for (const i of [0, 4, 1, 3, 2]) {
+      const a = rimAt(p, RIBS[i]), b = rimAt(p, RIBS[i + 1]), ca = ribPath(a, H), cb = ribPath(b, H), fl = 3 * p.slack * Math.sin(t * 26 + i * 2), up = 15 - 9 * p.slack + fl, q = new Path2D();
+      const puff = (i === 0 ? -1 : i === 4 ? 1 : 0) * 7 * (p.fill - 1) * 3;
+      q.moveTo(0, 0); q.bezierCurveTo(ca[0][0] + puff, ca[0][1], ca[1][0] + puff, ca[1][1], ...a); q.quadraticCurveTo((a[0] + b[0]) / 2, (a[1] + b[1]) / 2 - up, ...b); q.bezierCurveTo(cb[1][0] + puff, cb[1][1], cb[0][0] + puff, cb[0][1], 0, 0); q.closePath();
+      const x = Math.min(a[0], b[0]), w = Math.abs(b[0] - a[0]);
+      shape(q, [x, 0, w, H], i === 1 || i === 2 ? [220, 44, 32] : RED, 310 + i, { a: [.9, .84, .88, .95, 1][i], dark: REDD, bloom: 1, glaze: 4, pool: [.5, .3, .4, .6, .75][i], rim: 1.15 });
+      if (i < 3) { // white paper left for the wet shine
+        const m = (u, k) => { const X = lerp(a[0], b[0], k), c0 = X * .5, c1 = X * .97, v = 1 - u; return [3 * v * v * u * c0 + 3 * v * u * u * c1 + u * u * u * X, 3 * v * v * u * (-H * .05) + 3 * v * u * u * H * .34 + u * u * u * H * .9]; }, l = [], r = [];
+        for (let j = 0; j <= 6; j++) { const u = .42 + j * .055; l.push(m(u, .34)); r.push(m(u + .012, .34 + .16 * Math.sin(j / 6 * Math.PI))); }
+        fc.fillStyle = 'rgba(255,250,240,.86)'; fc.fill(smooth([...l, ...r.reverse()]));
+      }
+    }
+    shape(new Path2D('M-4 2 L-2 -17 L2 -17 L4 2 Z'), [-4, -17, 8, 19], WOOD, 330, { a: .95, dark: UMB, glaze: 0, lw: .4 });
+  });
+}
+function drawHead(p, t) {
+  const n = add(p.sh, rot(4, -4, p.torso)), blink = 0;
+  local(n, p.torso * .45 + p.look, () => {
+    shape(new Path2D('M-9 -14 L11 -14 L12 7 Q2 13 -10 6 Z'), [-10, -14, 22, 24], SKIN, 201, { a: .95, dark: SKIND, glaze: 1, lw: .5 });
+    shape(new Path2D('M-25 -44 C-27 -66 -8 -76 8 -74 C26 -72 32 -58 31 -45 C32 -42 38 -36 37 -33 C36 -30 32 -30 31 -29 C31 -16 22 -6 8 -6 C-10 -6 -23 -22 -25 -44 Z'), [-26, -74, 62, 68], SKIN, 202, { a: .76, dark: SKIND, glaze: 2, pool: .35, lw: .75 });
+    fc.save(); fc.globalCompositeOperation = 'multiply'; fc.fillStyle = `rgba(214,92,70,${.3 + .25 * p.joy})`; fc.fill(blob(16, -28, 8, 6, 203)); fc.restore();
+    shape(new Path2D('M-22 -30 C-33 -42 -32 -64 -18 -74 C-4 -86 22 -84 31 -68 C33 -63 31 -59 28 -58 C18 -64 6 -65 -3 -61 C-8 -56 -10 -50 -10 -42 L-14 -42 C-16 -36 -18 -32 -22 -30 Z'), [-31, -82, 64, 52], HAIR, 204, { a: .95, dark: [24, 22, 34], glaze: 2, lw: .6, bloom: 1 });
+    fc.strokeStyle = 'rgba(255,255,255,.6)'; fc.lineWidth = 2; fc.lineCap = 'round'; fc.beginPath(); fc.arc(-2, -58, 19, -2.2, -1.2); fc.stroke();
+    shape(new Path2D('M-14 -42 C-21 -44 -22 -32 -15 -29 C-11 -28 -10 -40 -14 -42 Z'), [-20, -43, 10, 15], SKIN, 205, { a: .92, dark: SKIND, glaze: 0, lw: .4 });
+    const ink = [40, 26, 30], br = -6 * p.wow - 2 * p.joy;
+    line(fc, [[4, -51 + br], [9, -54 + br], [14, -52 + br]], 3, ink, .9); line(fc, [[22, -53 + br], [27, -54 + br], [30, -51 + br]], 2.8, ink, .9);
+    for (const x of [10, 26]) { // eyes
+      if (p.joy > .5) line(fc, [[x - 4.5, -41], [x, -45.5], [x + 4, -41]], 2.6, ink, .95);
+      else { const r = lerp(2.6, 5.4, p.wow); if (p.wow > .1) { fc.fillStyle = '#fff'; fc.beginPath(); fc.ellipse(x, -43, r * .95, r * 1.1, 0, 0, TAU); fc.fill(); fc.strokeStyle = rgba(ink, .7); fc.lineWidth = 1; fc.stroke(); } fc.fillStyle = rgba(ink, .95); fc.beginPath(); fc.arc(x + .8, -43 - p.wow, 2.6, 0, TAU); fc.fill(); }
+    }
+    line(fc, [[30, -44], [36, -34], [30, -31]], 1.8, SKIND, .8);
+    if (p.joy > .3) { const j = p.joy; fc.fillStyle = 'rgb(112,28,34)'; fc.fill(new Path2D(`M7 -21 Q18 -17 30 -22 Q28 ${-20 + 11 * j} 18 ${-20 + 12 * j} Q9 ${-20 + 10 * j} 7 -21 Z`)); fc.fillStyle = '#fff'; fc.fill(new Path2D('M10 -20 Q18 -17 28 -21 L27 -17 Q18 -14 11 -17 Z')); }
+    else if (p.wow > .2) { fc.fillStyle = 'rgb(108,30,34)'; fc.beginPath(); fc.ellipse(20, -16, 4.8 * p.wow, 6 * p.wow, 0, 0, TAU); fc.fill(); }
+    else line(fc, [[13, -17], [20, -18.5], [26, -17]], 2.2, [110, 40, 40], .8);
+    fc.fillStyle = rgba(HAIR, .95); fc.fill(new Path2D(`M20 -29 C14 -31 9 -27 5 -22 C12 -21 17 -22 21 -25 C25 -22 30 -23 33 -25 C30 -30 25 -31 20 -29 Z`));
+  });
+}
+function drawFigure(p, t) {
+  canopy(p, t, true);
+  const hs = (d) => add(p.hand, rot(0, d, p.tilt)), ns = add(p.sh, rot(lerp(-8, -20, p.F), 6, p.torso)), fs = add(p.sh, rot(lerp(12, 22, p.F), 5, p.torso));
+  drawArm(fs, hs(-15), 120, true, p.F);
+  local(p.apex, p.tilt, () => { shape(new Path2D('M-2.6 60 L2.6 60 L3.4 222 C3.4 236 22 236 22 221 L28 221 C29 247 -3.4 247 -3.4 222 Z'), [-4, 60, 30, 198], WOOD, 331, { a: .95, dark: UMB, glaze: 1, lw: .45, pool: .5 }); });
+  drawLeg(p.far, add(p.hip, [5, -2]), 130, true, p.dangle, t);
+  drawLeg(p.near, add(p.hip, [-5, 0]), 140, false, 0, t);
+  local(p.hip, p.torso, () => {
+    shape(new Path2D('M-10 -87 C-28 -84 -33 -62 -33 -40 C-34 -18 -33 4 -28 13 C-10 19 20 18 36 11 C46 -8 45 -40 33 -60 C29 -74 24 -84 12 -87 Q2 -90 -10 -87 Z'), [-33, -87, 78, 102], MUS, 150, { a: .9, dark: MUSD, glaze: 4, pool: .5 });
+    line(fc, [[17, -82], [31, -50], [35, -20], [31, 11]], 1.6, MUSD, .8); for (const [x, y] of [[27, -56], [33, -36], [34, -14]]) { fc.fillStyle = rgba(UMB, .8); fc.beginPath(); fc.arc(x - 4, y, 1.8, 0, TAU); fc.fill(); }
+    for (const l of [[[-26, -20], [-14, -26], [-6, -24]], [[-24, 0], [-8, -5], [4, -3]], [[-18, -66], [-12, -54], [-14, -42]]]) line(fc, l, 2.4, MUSD, .5);
+    shape(new Path2D('M-9 -88 L2 -80 L14 -88 L20 -80 L8 -71 L-13 -80 Z'), [-13, -88, 33, 17], MUS, 151, { a: .8, dark: MUSD, glaze: 0, lw: .5 });
+  });
+  drawArm(ns, p.hand, 124, false, p.F);
+  drawHead(p, t);
+  local(p.hand, p.tilt, () => fist(1, -15, 160));
+  local(p.hand, p.tilt, () => fist(-1, 1, 161));
+  canopy(p, t, false);
+}
+
+// ---------- rain, blooms, running paint ----------
+drips.forEach((d, i) => { d.t0 = d.sky ? 1.9 + 1.7 * hh(i, 900) : 1.35 + 1.1 * hh(i, 900); d.w = (3.2 + 4.8 * hh(i, 901)) * (.6 + .5 * d.n); d.L = 150 + 420 * hh(i, 902); d.i = i; });
+function drawDrips(t, v) {
+  dc.globalCompositeOperation = 'source-over'; dc.setTransform(R, 0, 0, R, 0, 0); dc.fillStyle = '#fff'; dc.fillRect(0, 0, VW, VH);
+  for (const d of drips) {
+    const q = t - d.t0; if (q <= 0) continue;
+    // a drip hangs, lets go, then runs in uneven surges
+    const run = d.L * (.1 * sm(0, .3, q) + .5 * Math.pow(clamp((q - .15) / 1.5), 1.6) + .28 * sm(.8, 1.3, q) + .2 * clamp(q / 3)), wig = (u) => 5 * Math.sin(u * .021 + d.i) + 2.5 * Math.sin(u * .06 + d.i * 2);
+    const [x, y] = toScreen(v, d.x, d.y); if (y > VH + 20 || y + run < -30) continue;
+    const L = [], Q = [], n = Math.max(3, run / 22 | 0), w = d.w * .5;
+    for (let i = 0; i <= n; i++) { const u = i / n * run, W = w * (.75 + .3 * hh(d.i, i % 17) + (i < 2 ? .9 - i * .4 : 0)); L.push([x + wig(u) - W, y + u]); Q.push([x + wig(u) + W, y + u]); }
+    const e = [x + wig(run), y + run], b = w * 1.75, p = smooth([...L, [e[0] - b, e[1] + b * .4], [e[0] - b * .7, e[1] + b * 1.9], [e[0] + b * .7, e[1] + b * 1.9], [e[0] + b, e[1] + b * .4], ...Q.reverse()]);
+    dc.save(); dc.globalCompositeOperation = 'multiply'; const g = dc.createLinearGradient(0, y, 0, e[1] + b * 2); g.addColorStop(0, rgba(d.c, .3)); g.addColorStop(.8, rgba(d.c, .5)); g.addColorStop(1, rgba(d.c, .95)); dc.fillStyle = g; dc.fill(p); dc.clip(p); dc.strokeStyle = rgba(d.c, .8); dc.lineWidth = 2.4; dc.stroke(p); dc.restore();
+  }
+}
+const add1 = (c, r, g, b) => `rgb(${r * 255 | 0},${g * 255 | 0},${b * 255 | 0})`;
+function bloomAt(x, y, r, age, life, seed) {
+  if (age <= 0 || age > life || r < 1) return; const k = 1 - Math.pow(1 - clamp(age / (life * .7)), 3), fade = 1 - sm(.6, 1, age / life), q = r * (.2 + .8 * k), p = blob(x, y, q * 1.1, q * .85, seed, .34, 13);
+  lc.fillStyle = add1(0, .5 * fade, 0, 0); lc.fill(p); lc.strokeStyle = add1(0, 0, .75 * fade, 0); lc.lineWidth = 2.2; lc.stroke(p);
+  const w = q * .22, l = q * 1.5 * k; lc.fillStyle = add1(0, .4 * fade, 0, 0); lc.fill(smooth([[x - w, y], [x + w, y], [x + w * .7, y + q + l], [x, y + q + l + w * 2], [x - w * .7, y + q + l]])); // it runs a little
+}
+function drawWater(t, v, p) {
+  lc.setTransform(R, 0, 0, R, 0, 0); lc.globalCompositeOperation = 'source-over'; lc.fillStyle = '#000'; lc.fillRect(0, 0, VW, VH); lc.globalCompositeOperation = 'lighter';
+  // drops that land on the street stay with the street
+  for (let i = 0; i < 190; i++) { const life = 1.1 + .8 * hh(i, 1), pd = 2.1, o = hh(i, 2) * pd, cyc = Math.floor((t + o) / pd), age = (t + o) - cyc * pd, sd = i + cyc * 211, yy = hh(sd, 4) * 1.15 * VH - 60, bt = cyc * pd - o, vb = view(clamp(bt, 0, 4.5)), Y = 900 + (yy - 900) / vb.z - vb.s, X = 360 + (hh(sd, 3) * VW - 360) / vb.z + vb.px; const [x, y] = toScreen(v, X, Y); bloomAt(x, y, (8 + 24 * Math.pow(hh(sd, 5), 2)) * (Y > 960 ? .5 : 1), age, life, sd); }
+  // rings on the puddles
+  for (let i = 0; i < 26; i++) { const pd = .75 + .4 * hh(i, 21), o = hh(i, 22) * pd, cyc = Math.floor((t + o) / pd), age = ((t + o) - cyc * pd) / pd, sd = i + cyc * 57, k = PUD[i % 5 ? 0 : 1 + i % 2], a = hh(sd, 23) * TAU, r = Math.sqrt(hh(sd, 24)) * .8, [x, y] = toScreen(v, k[0] + Math.cos(a) * r * k[2], k[1] + Math.sin(a) * r * k[3]);
+    for (const m of [1, .55]) { lc.strokeStyle = add1(0, .75 * (1 - age), 0, 0); lc.lineWidth = 2.6 * v.z; lc.beginPath(); lc.ellipse(x, y, (4 + 34 * age) * m, (1.4 + 10 * age) * m, 0, 0, TAU); lc.stroke(); } }
+  // drops that land on the canopy and shirt stay with them
+  for (let i = 0; i < 15; i++) { const pd = .9, o = hh(i, 31) * pd, cyc = Math.floor((t + o) / pd), age = (t + o) - cyc * pd, sd = i + cyc * 37, f = -1 + 2 * hh(sd, 32), q = i < 11 ? add(p.apex, rot(f * 125, (34 + 40 * f * f) * p.fill, p.tilt)) : add(p.hip, rot(-14 + 34 * hh(sd, 33), -18 - 48 * hh(sd, 34), p.torso)); bloomAt(q[0], q[1], i < 11 ? 9 + 7 * hh(sd, 35) : 7, age, .9, sd); }
+  // splash crowns along the top of the canopy
+  for (let i = 0; i < 22; i++) { const pd = .3, o = hh(i, 41) * pd, cyc = Math.floor((t + o) / pd), age = ((t + o) - cyc * pd) / pd, sd = i + cyc * 91, f = -.95 + 1.9 * hh(sd, 42), b = add(p.apex, rot(f * 160, (4 + 80 * Math.pow(Math.abs(f), 2.3)) * p.fill - 3, p.tilt)); for (const s of [-1, 0, 1]) { lc.fillStyle = add1(0, 0, 0, .9 * (1 - age)); lc.beginPath(); lc.arc(b[0] + s * 13 * age + f * 9 * age, b[1] - 22 * age * (1.2 - Math.abs(s) * .4) + 22 * age * age, 2.2 * (1 - age * .5), 0, TAU); lc.fill(); } }
+  // the gust throws a sheet of spray to the upper right
+  const g = t - 1.12; if (g > 0 && g < .9) for (let i = 0; i < 70; i++) { const f = -1 + 2 * hh(i, 51), b = add([368, 455], [f * 160, 60 * f * f]), vx = 160 + 420 * hh(i, 52), vy = -260 - 420 * hh(i, 53), x = b[0] + vx * g, y = b[1] + vy * g + 900 * g * g, s = (2.2 + 6.5 * hh(i, 54)) * (1 - g / .9); lc.fillStyle = add1(0, 0, 0, .95); lc.beginPath(); lc.ellipse(x, y, s, s * 1.7, Math.atan2(vx, -(vy + 1800 * g)), 0, TAU); lc.fill(); }
+  // slanting rain, left as bare paper
+  let X = 0; const dt = .02; for (let q = 0; q < t; q += dt) { const w = Math.min(dt, t - q); X += Math.tan(wind(q)) * 1350 * w; }
+  const cam = scroll(t) * .8, sl = Math.tan(wind(t));
+  for (let i = 0; i < 190; i++) { const z = .6 + .7 * hh(i, 61), y = ((hh(i, 62) * 1500 + (1350 * t + cam) * z) % 1500) - 120, x = (((hh(i, 63) * 1000 + X * z) % 1000) + 1000) % 1000 - 140, l = (60 + 110 * hh(i, 64)) * z, w = (1.1 + 1.9 * hh(i, 65)) * z; lc.fillStyle = add1(0, 0, 0, .62 + .38 * hh(i, 66)); lc.beginPath(); lc.moveTo(x - sl * l, y - l); lc.quadraticCurveTo(x - sl * l * .4 + w, y - l * .4, x + w, y); lc.quadraticCurveTo(x, y + w * 2, x - w, y); lc.quadraticCurveTo(x - sl * l * .4 - w * .4, y - l * .4, x - sl * l, y - l); lc.fill(); }
+}
+function drawLoose(t, v) {
+  // leaves and a scrap of paper caught by the gust
+  for (let i = 0; i < 13; i++) { const q = t - .9 - .4 * hh(i, 71); if (q < 0) continue; const x = -40 + 260 * hh(i, 72) + 520 * q + 40 * Math.sin(q * 9 + i), y = 1000 - 170 * hh(i, 73) - 240 * q - 260 * q * q + 36 * Math.sin(q * 7 + i * 2); if (x > 780 || y < -40) continue; const f = Math.cos(q * 13 + i), s = 8 + 7 * hh(i, 74);
+    both((c) => { c.save(); c.translate(x, y); c.rotate(q * 6 + i); c.scale(1, .3 + .7 * Math.abs(f)); }); shape(i % 5 ? new Path2D(`M${-s} 0 Q0 ${-s * .8} ${s} 0 Q0 ${s * .8} ${-s} 0 Z`) : poly([[-s, -s * .7], [s, -s * .6], [s * .9, s * .8], [-s * .9, s * .7]]), [-s, -s, s * 2, s * 2], i % 5 ? [GRN, SEP][i % 2] : STONE, 400 + i, { a: i % 5 ? .9 : .3, glaze: 1, lw: .4 }); both((c) => c.restore()); }
+  // pigeons leave the parapet as he goes by
+  for (let i = 0; i < 6; i++) { const q = t - 2.05 - .13 * i; if (q < 0) continue; const [x0, y0] = toScreen(v, 612 + i * 26, 318 - i * 12), x = x0 - 40 * q - 95 * q * q * (.6 + .6 * hh(i, 81)), y = y0 - (150 + 60 * hh(i, 82)) * q - 90 * q * q; if (y < -50) continue; const f = Math.sin(t * 21 + i * 1.7), s = 1 - .08 * i, w = -24 * f;
+    both((c) => { c.save(); c.translate(x, y); c.scale(-s, s); c.rotate(-.35); });
+    shape(new Path2D(`M2 -2 Q-12 ${w - 8} -24 ${w} Q-14 ${w * .3 + 2} -5 3 Z`), [-24, -24, 26, 30], IND, 430 + i, { a: .75, glaze: 0, lw: .45, dark: PAY }); shape(new Path2D('M-20 5 Q-8 -6 8 -5 Q15 -8 18 -3 L22 -1 L17 1 Q8 8 -8 5 Z'), [-20, -6, 42, 13], PAY, 440 + i, { a: .8, glaze: 1, lw: .45 }); shape(new Path2D(`M6 -2 Q4 ${w - 8} -8 ${w * 1.2} Q-8 ${w * .3} -4 2 Z`), [-8, -24, 16, 30], IND, 450 + i, { a: .65, glaze: 0, lw: .45, dark: PAY }); both((c) => c.restore()); }
+}
+
+// ---------- paper and pigment ----------
+const gl = document.getElementById('c').getContext('webgl2', { preserveDrawingBuffer: true, antialias: false, alpha: false });
+const FS = `#version 300 es
+precision highp float; uniform sampler2D uS,uP,uF,uN,uL,uD; uniform vec4 uV; uniform vec2 uO; uniform float uT,uK,uAx; out vec4 o;
+float h(vec2 p){ uvec2 q=uvec2(ivec2(p)+32768); q=q*uvec2(1597334677u,3812015801u); uint n=(q.x^q.y)*1597334677u; n^=n>>15; n*=2246822519u; n^=n>>13; return float(n)*(1./4294967295.); }
+float n2(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x),f.y); }
+float fb(vec2 p){ float s=0.,a=.5; for(int i=0;i<5;i++){ s+=a*n2(p); p=mat2(1.6,1.2,-1.2,1.6)*p+7.3; a*=.5; } return s; }
+vec2 w2(vec2 p){ return vec2(n2(p),n2(p+41.7))-.5; }
+float gn(vec2 p){ vec2 i=floor(p),f=fract(p),u=f*f*(3.-2.*f); 
+#define G(o) dot(vec2(cos(6.2832*h(i+o)),sin(6.2832*h(i+o))),f-o)
+ return mix(mix(G(vec2(0)),G(vec2(1,0)),u.x),mix(G(vec2(0,1)),G(vec2(1,1)),u.x),u.y); }
+float tooth(vec2 p){ mat2 m=mat2(.8,.6,-.6,.8); p+=2.5*vec2(gn(p*.09),gn(p*.09+31.)); return clamp(.48+.62*gn(m*p*.27)+.5*gn(m*m*p*.52+9.)+.3*gn(p*.8+3.),0.,1.); }
+vec3 den(vec3 t){ return -log(clamp(t,.012,1.)); }
+void main(){
+  vec2 px=vec2(gl_FragCoord.x,1920.-gl_FragCoord.y)/1.5; // design pixels, down is positive
+  vec2 st=vec2(360.+(px.x-360.)/uV.y+uV.z, 900.+(px.y-900.)/uV.y-uV.x);
+  float tt=tooth(px), tx=tooth(px+vec2(.8,0)), ty=tooth(px+vec2(0,.8));
+  // street pigment, its ragged edges stay with the street
+  vec2 sq=st+w2(st*.035)*6.+w2(st*.11)*2.4+w2(st*.4)*.5; vec2 su=(sq+vec2(150,1400))/vec2(1100,2700);
+  vec3 S=texture(uS,su).rgb, P=texture(uP,(st+w2(st*.03)*2.+vec2(150,1400))/vec2(1100,2700)).rgb; float pud=texture(uP,su).g;
+  vec3 D=den(S), Db=den(textureLod(uS,su,4.).rgb);
+  vec3 L=texture(uL,(px+w2(px*.13)*4.)/vec2(720,1280)).rgb;
+  // wet paint runs, each narrow channel carries the darkest colour from above it
+  float mc=n2(vec2(st.x*.075+w2(st*.02).x*1.2,3.)); mc=smoothstep(.52,.78,mc); float run=smoothstep(1.5,3.9,uT)*(90.+330.*n2(vec2(st.x*.03,17.)))*mc;
+  if(run>4.&&st.y>60.){ vec3 M=vec3(0); for(int i=1;i<=14;i++){ float q=float(i)/14.; vec2 y=sq-vec2(sin(st.y*.03+st.x)*1.5,run*q); vec3 e=den(textureLod(uS,(y+vec2(150,1400))/vec2(1100,2700),1.).rgb); M=max(M,e*(1.-.45*q)*smoothstep(0.,40.,y.y-775.+abs(y.x-400.)*1.12)*smoothstep(108.,135.,abs(y.x-400.))); } float on=smoothstep(4.,60.,run); D=mix(D,max(D*.42,min(M,vec3(1.35))*.72),on*smoothstep(.05,.3,dot(M,vec3(.33)))); D*=1.+.9*on*(1.-smoothstep(.0,.5,abs(mc-.45)*2.))*smoothstep(.1,.4,dot(M,vec3(.33))); }
+  float pool=fb(st*.011+3.), pf=fb(st*.05+11.), gr=smoothstep(.62,.2,tt);
+  float k=.62+.85*pool+.35*(pf-.5);
+  // wet street lets go of its paint, a ragged tide with a dark lip climbs through it
+  float tide=n2(st*.006+20.)*.55+.33*n2(st*.017+5.)+.12*n2(st*.05), lv=smoothstep(1.6,4.5,uT)*.66; float wet=smoothstep(lv+.012,lv-.03,tide), lip=smoothstep(.022,0.,abs(tide-lv))*step(.02,lv);
+  k*=1.-.55*wet; k+=.4*lip;
+  D=D*k+clamp(D-Db,0.,1.)*.8; D*=1.+vec3(.42,.5,.34)*(gr*.95-.3);
+  D+=den(texture(uD,(px+w2(px*.09)*3.)/vec2(720,1280)).rgb)*(.75+.5*gr);
+  // his reflection, squashed and broken by the ripples
+  float ax=uAx, dy=px.y-ax; pud*=1.-smoothstep(2.3,2.8,uT); if(pud>.02&&dy>0.){ float br=(n2(vec2(px.x*.012,px.y*.13+uT*3.))-.5); vec2 r=vec2(px.x+br*24.+sin(px.y*.22+uK*1.3)*3.5, ax-dy/.36); if(r.y>0.){ vec4 f=texture(uF,r/vec2(720,1280)); vec3 F=f.rgb+(1.-f.a); float gap=smoothstep(.2,.34,n2(vec2(px.x*.02+4.,px.y*.2-uT*1.5))); float pm=smoothstep(.3,.8,pud)*gap; D=mix(D,D*.55,f.a*pm*.8); D+=den(F)*.62*pm*(.7+.7*n2(px*.06)); } }
+  float lift=clamp(L.r,0.,1.); D*=1.-.72*lift; D*=1.+.75*L.g;
+  // the man and umbrella, on paper kept white for them
+  vec2 fl=px-uO; vec2 b=vec2(uK*17.3,uK*9.1); vec2 fq=px+w2(fl*.05+50.)*3.4+w2(fl*.14+9.)*1.5+w2(fl*.12+b)*1.1; vec4 f=texture(uF,fq/vec2(720,1280)); vec3 F=f.rgb+(1.-f.a); vec4 fm=textureLod(uF,fq/vec2(720,1280),3.); vec3 E=den(F), Eb=den(fm.rgb+(1.-fm.a));
+  float fk=.72+.62*fb(fl*.03+8.)+.3*(fb(fl*.11)-.5); E=E*fk+clamp(E-Eb,0.,1.)*.55; E*=1.+vec3(.3,.42,.38)*(gr*.8-.25); E*=1.-.55*lift; E*=1.+.5*L.g;
+  float a=smoothstep(.25,.75,f.a); D=mix(D,E,a);
+  D*=1.-L.b*mix(.8,.42,a);
+  vec3 paper=vec3(.985,.968,.925)*(1.+.16*(tx-tt)+.16*(ty-tt))*(1.-.035*fb(px*.006)); 
+  vec3 c=paper*exp(-D);
+  float g1=P.r*(1.-a), g2=texture(uN,(px+w2(px*.07+b)*1.6)/vec2(720,1280)).r; float g=max(g1*(1.-.5*wet),g2); g*=smoothstep(.24,.62,tt+.12); c=mix(c,vec3(.24,.23,.25),g*.62);
+  o=vec4(c,1);
+}`;
+const sh = (ty, s) => { const x = gl.createShader(ty); gl.shaderSource(x, s); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
+const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}')); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr)); gl.useProgram(pr); gl.bindVertexArray(gl.createVertexArray());
+const U = (n) => gl.getUniformLocation(pr, n); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+const tex = ['uS', 'uP', 'uF', 'uN', 'uL', 'uD'].map((n, i) => { const x = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, x); for (const q of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, q, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, i === 0 || i === 2 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.uniform1i(U(n), i); return x; });
+const up = (i, c, mip) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex[i]); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c.canvas); if (mip) gl.generateMipmap(gl.TEXTURE_2D); };
+up(0, st, true); up(1, sp, false);
+
+window.seek = (t) => {
+  t = clamp(t, 0, 4.5); const v = view(t), p = pose(t);
+  for (const c of [fc, fp]) { c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-over'; c.clearRect(0, 0, 1080, 1920); c.setTransform(R, 0, 0, R, 0, 0); }
+  drawLoose(t, v); drawFigure(p, t); drawDrips(t, v); drawWater(t, v, p);
+  up(2, fc, true); up(3, fp, false); up(4, lc, false); up(5, dc, false);
+  gl.viewport(0, 0, 1080, 1920); gl.uniform4f(U('uV'), v.s, v.z, v.px, 0); gl.uniform2f(U('uO'), p.hand[0], p.hand[1]); gl.uniform1f(U('uT'), t); gl.uniform1f(U('uK'), Math.floor(t * 8 + 1e-6)); gl.uniform1f(U('uAx'), toScreen(v, 0, GROUND + 14)[1]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3); gl.finish();
+};
+seek(0);
+if (location.hash === '#play') { let s = 0; const f = (n) => { s ||= n; seek(((n - s) / 1000) % 4.5); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+</script></body></html>

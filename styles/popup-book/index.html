@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Pop-up book</title>
+<style>html,body{margin:0;background:#1a100b;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style></head>
+<body><script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script type="module">
+import * as T from '/tools/three.module.js';
+
+// ---------- small tools ----------
+const W = 720, H = 1280, PR = 1.5, PI = Math.PI, SAMPLES = 48;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const ramp = (t, a, b) => clamp((t - a) / (b - a));
+const smooth = (t, a, b) => { const k = ramp(t, a, b); return k * k * (3 - 2 * k); };
+const easeIn = (k, p = 2) => Math.pow(k, p), easeOut = (k, p = 3) => 1 - Math.pow(1 - k, p);
+const spring = (t, t0, f, d) => t < t0 ? 0 : Math.exp(-(t - t0) * d) * Math.sin((t - t0) * f * 2 * PI);
+const settle = (t, t0, f, d) => t < t0 ? 1 : Math.exp(-(t - t0) * d) * Math.cos((t - t0) * f * 2 * PI);
+const rng = (s) => () => { s = (s + 0x6D2B79F5) | 0; let x = Math.imul(s ^ (s >>> 15), 1 | s); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+const V = (x, y, z) => new T.Vector3(x, y, z);
+
+// smooth path through keys [t, a, b, c], tangents by finite difference
+function path(keys, t) {
+  const n = keys.length; if (t <= keys[0][0]) return keys[0].slice(1); if (t >= keys[n - 1][0]) return keys[n - 1].slice(1);
+  let i = 0; while (t > keys[i + 1][0]) i++;
+  const k0 = keys[i], k1 = keys[i + 1], h = k1[0] - k0[0], u = (t - k0[0]) / h, out = [];
+  const tan = (j, c) => j === 0 ? .35 * (keys[1][c] - keys[0][c]) / (keys[1][0] - keys[0][0]) : j === n - 1 ? (keys[j][c] - keys[j - 1][c]) / (keys[j][0] - keys[j - 1][0]) : (keys[j + 1][c] - keys[j - 1][c]) / (keys[j + 1][0] - keys[j - 1][0]);
+  for (let c = 1; c < k0.length; c++) { const u2 = u * u, u3 = u2 * u; out.push((2 * u3 - 3 * u2 + 1) * k0[c] + (u3 - 2 * u2 + u) * h * tan(i, c) + (3 * u2 - 2 * u3) * k1[c] + (u3 - u2) * h * tan(i + 1, c)); }
+  return out;
+}
+
+// ---------- print colours ----------
+const C = { cream: '#f6ead0', white: '#fffaf0', sky: '#7cc4e4', skyD: '#3f93c4', skyL: '#b9e1ee', coral: '#f0644a', coralD: '#c8412f', yellow: '#fbcb4a', yellowD: '#e59d23', green: '#5fae5a', greenD: '#34803f', ink: '#22262e', night: '#2c6c9f', wood: '#e2b27a' };
+
+// ---------- renderer ----------
+const renderer = new T.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(PR); renderer.setSize(W, H); renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.PCFShadowMap;
+document.body.appendChild(renderer.domElement);
+const scene = new T.Scene(); scene.background = new T.Color('#120a06');
+const cam = new T.PerspectiveCamera(27, W / H, 1, 80);
+
+// ---------- printed paper ----------
+const grainCv = (() => { // paper fibre, tiled, used as bump and as print wear
+  const S = 512, c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d'), r = rng(11);
+  g.fillStyle = '#808080'; g.fillRect(0, 0, S, S);
+  const im = g.getImageData(0, 0, S, S); for (let i = 0; i < im.data.length; i += 4) { const v = 128 + (r() - .5) * 60; im.data[i] = im.data[i + 1] = im.data[i + 2] = v; } g.putImageData(im, 0, 0);
+  for (let i = 0; i < 1500; i++) { const x = r() * S, y = r() * S, a = r() * 6.3, l = 5 + r() * 16; g.strokeStyle = r() < .5 ? 'rgba(255,255,255,.17)' : 'rgba(0,0,0,.15)'; g.lineWidth = .6 + r(); g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + Math.cos(a) * l * .5 + 2, y + Math.sin(a) * l * .5, x + Math.cos(a + .5) * l, y + Math.sin(a + .5) * l); g.stroke(); }
+  return c; })();
+const bump = new T.CanvasTexture(grainCv); bump.wrapS = bump.wrapT = T.RepeatWrapping;
+
+// draw(g) works in the piece's own units with y up. px is pixels per unit.
+function print(b, px, draw, wear = 1) {
+  const [x0, y0, x1, y1] = b, c = document.createElement('canvas'); c.width = Math.ceil((x1 - x0) * px); c.height = Math.ceil((y1 - y0) * px);
+  const g = c.getContext('2d'); g.save(); g.scale(px, -px); g.translate(-x0, -y1); draw(g); g.restore();
+  g.globalCompositeOperation = 'soft-light'; g.globalAlpha = .55 * wear; g.fillStyle = g.createPattern(grainCv, 'repeat'); g.fillRect(0, 0, c.width, c.height);
+  g.globalCompositeOperation = 'source-over'; g.globalAlpha = .5 * wear; const r = rng(c.width * 7 + c.height); g.fillStyle = C.white; // flecks where the ink missed
+  for (let i = 0; i < c.width * c.height / 2600; i++) g.fillRect(r() * c.width, r() * c.height, .7 + r() * 1.4, .7 + r() * 1.1);
+  const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+const fill = (g, col, b) => { g.fillStyle = col; g.fillRect(b[0], b[1], b[2] - b[0], b[3] - b[1]); };
+function dots(g, b, col, step, rad) { g.fillStyle = col; g.beginPath(); let row = 0; for (let y = b[1]; y < b[3]; y += step * .707, row++) for (let x = b[0] + (row % 2) * step * .5; x < b[2]; x += step) { const r = rad(x, y) * step * .5; if (r > .002) { g.moveTo(x + r, y); g.arc(x, y, r, 0, 7); } } g.fill(); }
+const disc = (g, x, y, r, col) => { g.fillStyle = col; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); };
+function txt(g, s, x, y, size, col, rot = 0) { g.save(); g.translate(x, y); g.rotate(rot); g.scale(size / 100, -size / 100); g.font = '700 100px "Rockwell","Georgia",serif'; g.textAlign = 'center'; g.textBaseline = 'alphabetic'; const m = g.measureText(s); g.fillStyle = col; g.fillText(s, 0, (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2); g.restore(); }
+
+// cut triangles along axis planes so flat card can fold and bend
+function slice(tris, axis, c) { const out = []; for (const t of tris) { const s = t.map((p) => p[axis] - c), pos = s.some((v) => v > 1e-5), neg = s.some((v) => v < -1e-5); if (!(pos && neg)) { out.push(t); continue; }
+  const A = [], B = []; for (let i = 0; i < 3; i++) { const p = t[i], q = t[(i + 1) % 3], a = s[i], b = s[(i + 1) % 3]; if (a >= 0) A.push(p); if (a <= 0) B.push(p); if (a * b < 0) { const k = a / (a - b), m = p.map((v, j) => v + (q[j] - v) * k); A.push(m); B.push(m); } }
+  for (const P of [A, B]) for (let i = 1; i + 1 < P.length; i++) out.push([P[0], P[i], P[i + 1]]); } return out; }
+
+// one cut piece of thick paper, printed on the front, raw board on its cut edge
+const DEF = { uFold: { value: 0 }, uKnee: { value: 0 }, uBendY: { value: 0 }, uBendX: { value: 0 }, uTwist: { value: 0 } };
+const GLSL = `uniform mat4 uPart; uniform float uFold,uKnee,uBendY,uBendX,uTwist;
+void paper(inout vec3 p, inout vec3 n){ p=(uPart*vec4(p,1.)).xyz; n=mat3(uPart)*n;
+ float h=.62; float s=clamp(p.y/h,0.,1.); float a=uKnee>0.? h*.62*sqrt(1.-(1.-uKnee)*(1.-uKnee)) : 0.;
+ float dz=p.y<h? a*cos(3.14159*s)*3.14159/h : 0.; p.z+=a*sin(3.14159*s); p.y= p.y<h? p.y*(1.-uKnee) : p.y-h*uKnee; n.y-=dz*n.z*.8;
+ float q=p.y-1.4; p.z+=uBendY*q*q; n.y-=2.*uBendY*q*n.z; p.z+=uBendX*p.x*p.x; n.x-=2.*uBendX*p.x*n.z; p.z+=uTwist*p.x*q; n.x-=uTwist*q*n.z; n.y-=uTwist*p.x*n.z;
+ float c=cos(uFold), k=sin(uFold), g=sign(p.x); p=vec3(p.x*c,p.y,p.z+abs(p.x)*k); n=vec3(n.x*c-g*k*n.z,n.y,g*k*n.x+c*n.z); n=normalize(n); }\n`;
+function patch(m, part, depth) { m.onBeforeCompile = (s) => { Object.assign(s.uniforms, DEF, { uPart: part });
+    s.vertexShader = GLSL + (depth ? s.vertexShader.replace('#include <begin_vertex>', 'vec3 transformed=position; vec3 nn=vec3(0.,0.,1.); paper(transformed,nn);')
+      : s.vertexShader.replace('#include <beginnormal_vertex>', 'vec3 pp=position; vec3 objectNormal=normal; paper(pp,objectNormal);').replace('#include <begin_vertex>', 'vec3 transformed=pp;')); };
+  m.customProgramCacheKey = () => 'paper' + depth; }
+const edgeMat = (col = '#f3e6cb') => new T.MeshStandardMaterial({ color: col, roughness: .95 });
+function card(shape, o) { // o.z back of the card, o.d thickness, o.px, o.draw, o.sx/o.sy extra cuts, o.back raw board colour
+  const d = o.d ?? .05, ex = new T.ExtrudeGeometry(shape, { depth: d, bevelEnabled: false, curveSegments: o.seg ?? 40 }).toNonIndexed();
+  const P = ex.attributes.position, N = ex.attributes.normal; ex.computeBoundingBox(); const bb = ex.boundingBox, b = o.b ?? [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
+  const sets = [[], [], []];
+  for (const gr of ex.groups) for (let i = gr.start; i < gr.start + gr.count; i += 3) { const t = [0, 1, 2].map((j) => [P.getX(i + j), P.getY(i + j), P.getZ(i + j) + (o.z ?? 0), N.getX(i + j), N.getY(i + j), N.getZ(i + j)]); sets[gr.materialIndex === 1 ? 1 : t[0][5] > 0 ? 0 : 2].push(t); }
+  const pos = [], nor = [], uv = [], geo = new T.BufferGeometry(); let n = 0;
+  sets.forEach((S, i) => { for (const x of o.sx ?? []) S = slice(S, 0, x); for (const y of o.sy ?? []) S = slice(S, 1, y); for (const t of S) for (const p of t) { pos.push(p[0], p[1], p[2]); nor.push(p[3], p[4], p[5]); uv.push((p[0] - b[0]) / (b[2] - b[0]), (p[1] - b[1]) / (b[3] - b[1])); } geo.addGroup(n, S.length * 3, i); n += S.length * 3; });
+  geo.setAttribute('position', new T.Float32BufferAttribute(pos, 3)); geo.setAttribute('normal', new T.Float32BufferAttribute(nor, 3)); geo.setAttribute('uv', new T.Float32BufferAttribute(uv, 2));
+  const bt = bump.clone(); bt.repeat.set((b[2] - b[0]) * .55, (b[3] - b[1]) * .55); bt.needsUpdate = true;
+  const side = T.DoubleSide, front = new T.MeshStandardMaterial({ map: print(b, o.px ?? 220, (g) => o.draw(g, b)), bumpMap: bt, bumpScale: .9, roughness: o.rough ?? .82 }), raw = new T.MeshStandardMaterial({ color: o.backDraw ? '#fff' : o.back ?? '#e9d9b8', map: o.backDraw ? print(b, 260, (g) => o.backDraw(g, b)) : null, bumpMap: bt, bumpScale: 1, roughness: .95 });
+  const mesh = new T.Mesh(geo, [front, edgeMat(o.edge), raw]); mesh.castShadow = mesh.receiveShadow = true;
+  if (o.part) { mesh.userData.part = { value: new T.Matrix4() }; mesh.material.forEach((m) => patch(m, mesh.userData.part, false)); const dm = new T.MeshDepthMaterial({ side }); patch(dm, mesh.userData.part, true); mesh.customDepthMaterial = dm; mesh.frustumCulled = false; }
+  return mesh; }
+const poly = (pts) => { const s = new T.Shape(); pts.forEach((p, i) => i ? s.lineTo(p[0], p[1]) : s.moveTo(p[0], p[1])); return s; };
+const rect = (x0, y0, x1, y1, r = .03) => { const s = new T.Shape(); s.moveTo(x0 + r, y0); s.lineTo(x1 - r, y0); s.quadraticCurveTo(x1, y0, x1, y0 + r); s.lineTo(x1, y1 - r); s.quadraticCurveTo(x1, y1, x1 - r, y1); s.lineTo(x0 + r, y1); s.quadraticCurveTo(x0, y1, x0, y1 - r); s.lineTo(x0, y0 + r); s.quadraticCurveTo(x0, y0, x0 + r, y0); return s; };
+const circle = (x, y, r, hole) => { const s = new T.Shape(); s.absarc(x, y, r, 0, 2 * PI); if (hole) { const h = new T.Path(); h.absarc(x, y, hole, 0, 2 * PI, true); s.holes.push(h); } return s; };
+const mat = (x, y, rz = 0, sx = 1, sy = sx) => new T.Matrix4().makeTranslation(x, y, 0).multiply(new T.Matrix4().makeRotationZ(rz)).multiply(new T.Matrix4().makeScale(sx, sy, 1));
+
+// ---------- the book ----------
+const ZC = .95, PW = 2.95, ZB = -3.6, ZF = 2.45, TH = .045, BLOCK = .5; // clock line on the page, page width, back and front of the page
+const world = new T.Group(), book = new T.Group(); scene.add(world); world.add(book);
+
+// right half of the clock's outline, feet at y 0. The page is cut along it
+const half = (() => { const p = [], cy = 1.6, R = 1.14, arc = (cx, y, r, a, b, n) => { for (let i = 0; i <= n; i++) { const q = (a + (b - a) * i / n) * PI / 180; p.push([cx + Math.cos(q) * r, y + Math.sin(q) * r]); } };
+  arc(0, cy, R, -90, -66, 6); p.push([.6, .0], [1.04, .0], [1.04, .12]); arc(0, cy, R, -46, 50, 26); arc(.66, 2.75, .5, -30, 118, 22); arc(0, 3.2, .42, 4, 90, 12); return p; })();
+function pageShape(side, notch, inset = 0) { // in shape space y is minus world z
+  const w = PW - inset, f = -(ZF - inset), k = -(ZB + inset), p = [[0, f], [w - .1, f], [w - .03, f + .03], [w, f + .1], [w, k - .1], [w - .03, k - .03], [w - .1, k], [0, k]];
+  if (notch) for (let i = half.length - 1; i >= 0; i--) p.push([Math.max(0, half[i][0]), half[i][1] - ZC]);
+  return poly(side > 0 ? p : p.map(([x, y]) => [-x, y]).reverse()); }
+const lay = (m, y = 0) => { m.rotation.x = -PI / 2; m.position.y = y; return m; };
+const GX = [.05, .1, .17, .26, .4], gut = (s) => ({ sx: GX.map((x) => x * s) });
+function dip(m, y0) { const P = m.geometry.attributes.position; for (let i = 0; i < P.count; i++) P.setZ(i, P.getZ(i) - .1 * Math.exp(-Math.pow(P.getX(i) / .17, 2)) * (y0 ?? 1)); m.geometry.computeVertexNormals(); return m; }
+
+function floor(g, b) { // bedroom floor, printed boards, then the rug
+  fill(g, '#f3dcae', b); const r = rng(5);
+  for (let i = -7; i < 7; i++) { const x = i * .46; g.fillStyle = ['#f6e2b8', '#eed29c', '#f2d8a6'][(i + 7) % 3]; g.fillRect(x, b[1], .46, b[3] - b[1]); g.strokeStyle = 'rgba(178,120,60,.5)'; g.lineWidth = .016; g.beginPath(); g.moveTo(x, b[1]); g.lineTo(x, b[3]); g.stroke();
+    for (let j = 0; j < 4; j++) { const y = b[1] + ((j + (i % 2 ? .5 : .1)) * 1.6); g.beginPath(); g.moveTo(x, y); g.lineTo(x + .46, y); g.stroke(); disc(g, x + .07, y + .08, .018, 'rgba(150,95,45,.6)'); disc(g, x + .39, y + .08, .018, 'rgba(150,95,45,.6)'); }
+    g.strokeStyle = 'rgba(190,130,66,.28)'; g.lineWidth = .01; for (let j = 0; j < 7; j++) { const y = b[1] + r() * 6, xx = x + .08 + r() * .3; g.beginPath(); g.moveTo(xx, y); g.bezierCurveTo(xx + .05, y + .2, xx - .05, y + .4, xx + .02, y + .7); g.stroke(); } }
+  g.save(); g.translate(0, .55); g.scale(1, .92); const R = 2.32; // rug
+  g.strokeStyle = C.cream; g.lineWidth = .035; for (let i = 0; i < 110; i++) { const a = i / 110 * 2 * PI; g.beginPath(); g.moveTo(Math.cos(a) * R, Math.sin(a) * R); g.lineTo(Math.cos(a + .012) * (R + .15), Math.sin(a + .012) * (R + .15)); g.stroke(); }
+  [[R, C.coral], [R - .16, C.cream], [R - .24, C.skyD], [R - .52, C.yellow], [R - .62, C.coral], [R - .95, C.cream], [R - 1.03, C.green], [R - 1.3, C.yellow]].forEach(([q, c]) => disc(g, 0, 0, q, c));
+  for (let i = 0; i < 40; i++) { const a = i / 40 * 2 * PI; g.save(); g.rotate(a); g.fillStyle = C.skyL; g.beginPath(); g.moveTo(R - .3, -.09); g.lineTo(R - .46, 0); g.lineTo(R - .3, .09); g.fill(); g.restore(); disc(g, Math.cos(a) * (R - .79), Math.sin(a) * (R - .79), .055, C.cream); }
+  g.restore(); dots(g, b, 'rgba(190,90,50,.13)', .055, (x, y) => .95 - Math.min(.7, Math.abs(y) * .2)); }
+function night(g, b) { // the page before, still night
+  fill(g, C.night, b); dots(g, b, '#1f5583', .07, (x, y) => clamp(.2 + (y + 2) * .16, 0, 1)); const r = rng(9);
+  const star = (x, y, s) => { g.fillStyle = C.yellow; g.beginPath(); for (let i = 0; i < 10; i++) { const a = i * PI / 5 + .3, q = i % 2 ? s * .45 : s; g.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q); } g.fill(); };
+  const s = b[0] < -.5 ? -1 : 1; disc(g, s * 1.55, 1.3, .85, C.yellow); disc(g, s * 1.9, 1.55, .72, '#27638f'); for (let i = 0; i < 17; i++) star(s * (.35 + r() * 2.3), -1.1 + r() * 4.2, .06 + r() * .1);
+  g.fillStyle = C.greenD; g.beginPath(); g.moveTo(b[0], b[1]); for (let i = 0; i <= 20; i++) g.lineTo(lerp(b[0], b[2], i / 20), -1.45 + Math.sin(i * .55) * .22); g.lineTo(b[2], b[1]); g.fill(); disc(g, s * .9, -1.75, .1, C.yellow);
+  g.strokeStyle = C.cream; g.lineWidth = .05; g.strokeRect(b[0] + .16, b[1] + .16, b[2] - b[0] - .32, b[3] - b[1] - .32); }
+const stack = (g, b) => fill(g, '#efe0bd', b);
+
+// page blocks, their cut sides show every sheet
+const sheets = (() => { const c = document.createElement('canvas'); c.width = 8; c.height = 128; const g = c.getContext('2d'), r = rng(3); for (let y = 0; y < 128; y++) { const v = y % 11 < 2 ? .5 + r() * .15 : .88 + r() * .12; g.fillStyle = `rgb(${246 * v | 0},${230 * v | 0},${198 * v | 0})`; g.fillRect(0, y, 8, 1); } const t = new T.CanvasTexture(c); t.colorSpace = T.SRGBColorSpace; t.wrapT = t.wrapS = T.RepeatWrapping; return t; })();
+for (const s of [-1, 1]) { const m = card(pageShape(s, true, .05), { d: BLOCK, z: -BLOCK - TH, draw: stack, px: 30, ...gut(s) }); const uv = m.geometry.attributes.uv, P = m.geometry.attributes.position, g1 = m.geometry.groups[1]; for (let i = g1.start; i < g1.start + g1.count; i++) uv.setXY(i, 0, P.getZ(i) / BLOCK); m.material[1] = new T.MeshStandardMaterial({ map: sheets, roughness: .95 }); book.add(lay(dip(m))); }
+{ // deep floor of the cut, then the cover
+  const deep = card(rect(-2, -2.2, 2, 3.4), { d: .02, z: 0, px: 60, draw: (g, b) => { fill(g, '#1d3f5c', b); dots(g, b, '#2a5a80', .1, () => .5); } }); book.add(lay(deep, -BLOCK - TH + .015));
+  const cov = card(rect(-PW - .13, -ZF - .13, PW + .13, -ZB + .13, .08), { d: .09, z: 0, px: 90, edge: C.coralD, draw: (g, b) => { fill(g, C.coral, b); dots(g, b, C.coralD, .06, () => .5); } }); book.add(lay(cov, -BLOCK - TH - .09)); }
+const rightPage = lay(dip(card(pageShape(1, true), { d: TH, z: -TH, draw: floor, px: 300, b: [0, -ZF, PW, -ZB], ...gut(1) }))); book.add(rightPage);
+const prevPage = lay(dip(card(pageShape(-1, false, .02), { d: .012, z: -TH + .003, draw: night, px: 160, ...gut(-1) }))); book.add(prevPage);
+const leaf = new T.Group(); book.add(leaf);
+leaf.add(lay(dip(card(pageShape(-1, true), { d: TH * .7, z: -TH * .7, draw: floor, px: 300, b: [-PW, -ZF, 0, -ZB], ...gut(-1) }))));
+{ const under = card(pageShape(1, true), { d: TH * .3, z: 0, draw: night, px: 160, b: [0, -ZF, PW, -ZB], ...gut(1) }); const whole = card(pageShape(1, false), { d: TH * .3, z: 0, draw: night, px: 160, b: [0, -ZF, PW, -ZB], ...gut(1) }); // seen until the leaf passes upright
+  const flip = new T.Group(); flip.rotation.z = PI; flip.position.y = -TH * .72; for (const m of [under, whole]) flip.add(lay(dip(m, -1))); leaf.add(flip); leaf.userData = { under, whole }; }
+
+// ---------- the room that folds up, two V folds on the gutter ----------
+const vfold = (z) => { const o = { spin: new T.Group(), tilt: new T.Group(), L: new T.Group(), R: new T.Group() }; o.spin.position.z = z; o.spin.add(o.tilt); o.tilt.add(o.L, o.R); book.add(o.spin); return o; };
+// exact paper geometry of a V fold. phi is how far the book is open, a the angle of the glue line from the gutter
+function foldV(phi, a) { const c = Math.cos(phi / 2), A = Math.cos(a), B = Math.sin(a) * c; const th = Math.atan2(B, A) + PI / 2; return { spin: phi / 2 - PI / 2, lean: -(th - PI / 2), gam: Math.acos(clamp(Math.sin(a) * Math.sin(phi / 2), -1, 1)) }; }
+const setV = (o, phi, a, wob = 0) => { const f = foldV(phi, a); o.spin.rotation.z = f.spin; o.tilt.rotation.x = f.lean + wob * .5; o.R.rotation.y = -(f.gam + wob); o.L.rotation.y = f.gam + wob; };
+const room = vfold(-3.35), sky = vfold(-3.52), WL = 3.18, WH = 3.05;
+
+function wallpaper(g, b, m) { fill(g, C.sky, b); dots(g, b, C.skyD, .06, (x, y) => clamp(.62 - y * .17, 0, 1)); // stripes and sprigs
+  for (let x = -.1; x < 3.6; x += .5) { g.fillStyle = 'rgba(255,250,240,.32)'; g.fillRect(m * x - .09, b[1], .18, 5); for (let y = .75; y < 4; y += .5) { const X = m * (x + .25), Y = y + (Math.round(x * 2) % 2) * .25; g.fillStyle = C.greenD; g.beginPath(); g.ellipse(X - .05, Y - .06, .055, .025, .7, 0, 7); g.ellipse(X + .05, Y - .06, .055, .025, -.7, 0, 7); g.fill(); for (let i = 0; i < 5; i++) disc(g, X + Math.cos(i * 1.257) * .042, Y + .02 + Math.sin(i * 1.257) * .042, .03, C.white); disc(g, X, Y + .02, .026, C.coral); } }
+  g.fillStyle = C.white; g.fillRect(b[0], 0, 4, .42); g.fillStyle = C.yellow; g.fillRect(b[0], .42, 4, .06); g.strokeStyle = 'rgba(63,147,196,.5)'; g.lineWidth = .02; for (let x = 0; x < 3.4; x += .36) g.strokeRect(m * x + (m < 0 ? -.3 : .04), .08, .26, .26); }
+const top = (x) => WH + .75 * (1 - x / WL); // gable
+const scallop = (m) => { const p = [[0, 0], [WL, 0], [WL, top(WL)]]; for (let i = 1; i <= 60; i++) { const x = WL * (1 - i / 60); p.push([x, top(x) + .07 * Math.abs(Math.sin(i / 60 * PI * 9))]); } return m > 0 ? p : p.map(([x, y]) => [-x, y]).reverse(); };
+const WIN = [1.12, 1.12, 2.62, 2.72];
+{ // right wall with a real opening and the morning behind it
+  const s = poly(scallop(1)), h = new T.Path(); h.moveTo(WIN[0], WIN[1]); h.lineTo(WIN[0], WIN[3]); h.lineTo(WIN[2], WIN[3]); h.lineTo(WIN[2], WIN[1]); h.closePath(); s.holes.push(h);
+  room.R.add(card(s, { d: .05, z: -.05, draw: (g, b) => wallpaper(g, b, 1), px: 260 }));
+  room.R.add(card(rect(.95, .95, 2.8, 2.9), { d: .02, z: -.2, px: 300, draw: (g, b) => { fill(g, '#ffe3a0', b); g.fillStyle = '#ffc9a0'; g.fillRect(b[0], 2.15, 3, 1); g.fillStyle = C.skyL; g.fillRect(b[0], 2.5, 3, 1); dots(g, b, '#ff9e6a', .055, (x, y) => clamp(1.1 - Math.abs(y - 1.95) * 1.2, 0, .9));
+    g.fillStyle = 'rgba(255,255,255,.55)'; for (let i = 0; i < 18; i++) { const a = i / 18 * 2 * PI; g.beginPath(); g.moveTo(1.8, 1.78); g.lineTo(1.8 + Math.cos(a) * 2, 1.78 + Math.sin(a) * 2); g.lineTo(1.8 + Math.cos(a + .16) * 2, 1.78 + Math.sin(a + .16) * 2); g.fill(); } } }));
+  room.R.add(card(circle(1.8, 1.72, .34), { d: .02, z: -.17, px: 300, draw: (g, b) => { fill(g, C.coral, b); dots(g, b, C.yellow, .05, (x, y) => clamp((y - 1.5) * 1.8, 0, 1)); } }));
+  const hill = (y, a, f, col, d2, z) => { const p = [[.95, .95], [2.8, .95]]; for (let i = 0; i <= 30; i++) { const x = 2.8 - i / 30 * 1.85; p.push([x, y + Math.sin(x * f) * a]); } room.R.add(card(poly(p), { d: .02, z, px: 260, draw: (g, b) => { fill(g, col, b); dots(g, b, d2, .06, (x, yy) => clamp(1.2 - (yy - .95) * 1.6, 0, .9)); } })); };
+  hill(1.62, .1, 3.1, '#8cc77a', C.green, -.145); hill(1.36, .09, 4.3, C.green, C.greenD, -.12);
+  const fr = rect(WIN[0] - .13, WIN[1] - .13, WIN[2] + .13, WIN[3] + .13), mx = (WIN[0] + WIN[2]) / 2, my = 1.98, k = .035; for (const [a, b, c, d] of [[WIN[0], WIN[1], mx - k, my - k], [mx + k, WIN[1], WIN[2], my - k], [WIN[0], my + k, mx - k, WIN[3]], [mx + k, my + k, WIN[2], WIN[3]]]) { const q = new T.Path(); q.moveTo(a, b); q.lineTo(a, d); q.lineTo(c, d); q.lineTo(c, b); q.closePath(); fr.holes.push(q); }
+  room.R.add(card(fr, { d: .06, z: .01, px: 200, draw: (g, b) => fill(g, C.white, b) })); room.R.add(card(rect(.9, .88, 2.84, 1.01), { d: .16, z: .01, px: 200, draw: (g, b) => fill(g, C.white, b) }));
+  for (const m of [0, 1]) { const x0 = m ? 2.86 : .86, d = m ? -1 : 1, p = []; for (let i = 0; i <= 16; i++) { const y = 2.86 - i / 16 * 2; p.push([x0 + d * (.62 - .4 * Math.sin(Math.min(1, i / 10) * PI / 2) + (i > 10 ? (i - 10) * .035 : 0)), y]); } p.push([x0, .86], [x0, 2.86]); room.R.add(card(poly(m ? p : p.slice().reverse()), { d: .03, z: .1, px: 260, draw: (g, b) => { fill(g, C.yellow, b); g.strokeStyle = C.yellowD; g.lineWidth = .025; for (let i = 0; i < 8; i++) { g.beginPath(); g.moveTo(b[0] + i * .1, b[3]); g.quadraticCurveTo(m ? 2.75 : .95, 1.6, b[0] + i * .1, b[1]); g.stroke(); } } })); }
+  room.R.add(card(rect(.72, 2.86, 3.0, 2.96), { d: .05, z: .12, px: 120, draw: (g, b) => fill(g, C.coral, b) })); }
+{ // left wall, two framed prints and a shelf
+  room.L.add(card(poly(scallop(-1)), { d: .05, z: -.05, draw: (g, b) => wallpaper(g, b, -1), px: 260 }));
+  room.L.add(card(rect(-2.72, 1.65, -1.72, 2.85), { d: .06, z: .01, px: 260, draw: (g, b) => { fill(g, C.coral, b); g.fillStyle = C.white; g.fillRect(-2.62, 1.75, .8, 1); disc(g, -2.22, 2.35, .24, C.yellow); g.fillStyle = C.skyD; g.beginPath(); g.moveTo(-2.62, 1.75); g.lineTo(-2.62, 2.05); g.lineTo(-2.35, 2.35); g.lineTo(-2.15, 2.1); g.lineTo(-1.98, 2.25); g.lineTo(-1.82, 2.05); g.lineTo(-1.82, 1.75); g.fill(); } }));
+  room.L.add(card(rect(-1.48, 2.1, -.88, 2.8), { d: .06, z: .01, px: 260, draw: (g, b) => { fill(g, C.yellow, b); g.fillStyle = C.white; g.fillRect(-1.4, 2.18, .44, .54); g.fillStyle = C.green; for (let i = 0; i < 5; i++) { g.beginPath(); g.ellipse(-1.18 + (i % 2 ? .07 : -.07), 2.32 + i * .07, .08, .035, i % 2 ? .6 : -.6, 0, 7); g.fill(); } } })); }
+{ // clouds and treetops standing behind the room
+  const puff = (list) => { const p = [[0, 0], [3.1, 0]]; const N = 90; for (let i = 0; i <= N; i++) { const x = 3.1 * (1 - i / N); let y = .5; for (const [cx, cy, r] of list) { const dx = Math.abs(x - cx); if (dx < r) y = Math.max(y, cy + Math.sqrt(r * r - dx * dx)); } p.push([x, y]); } return p; };
+  const mk = (o, m, list, col, dcol, z, rot) => { const p = puff(list); o.add(card(poly(m > 0 ? p : p.map(([x, y]) => [-x, y]).reverse()), { d: .04, z, px: 150, draw: (g, b) => { fill(g, col, b); dots(g, b, dcol, .08, (x, y) => clamp((b[3] - y) * .55 - .1, 0, .85)); } })); };
+  mk(sky.R, 1, [[0, 3.75, .5], [.55, 3.9, .5], [1.1, 3.75, .45], [1.6, 3.5, .4], [2.3, 3.35, .45], [2.8, 3.2, .35]], C.white, C.skyL, -.04); mk(sky.L, -1, [[0, 3.75, .5], [.5, 3.72, .5], [1.0, 3.72, .5], [1.6, 3.62, .55], [2.2, 3.35, .5], [2.75, 3.1, .4]], C.white, C.skyL, -.04); }
+
+// bed on the left page, a sheared paper box
+const bed = new T.Group(); bed.matrixAutoUpdate = false; leaf.add(bed);
+{ const X0 = -2.82, X1 = -1.42, Z0 = -1.55, Z1 = .55, quilt = (g, b) => { const cols = [C.coral, C.cream, C.yellow, C.skyL, C.green, C.white], r = rng(21); const s = .28; for (let x = b[0]; x < b[2]; x += s) for (let y = b[1]; y < b[3]; y += s) { const c = cols[r() * 6 | 0]; g.fillStyle = c; g.fillRect(x, y, s, s); const k = r(); g.fillStyle = c === C.cream || c === C.white ? C.coral : C.white; if (k < .35) { g.beginPath(); g.moveTo(x, y); g.lineTo(x + s, y); g.lineTo(x, y + s); g.fill(); } else if (k < .65) disc(g, x + s / 2, y + s / 2, s * .24, g.fillStyle); g.strokeStyle = 'rgba(120,70,40,.55)'; g.lineWidth = .012; g.setLineDash([.035, .025]); g.strokeRect(x + .015, y + .015, s - .03, s - .03); g.setLineDash([]); } };
+  const up = (s, z, o) => { const m = card(s, o); m.position.z = z; bed.add(m); return m; };
+  const arch = (x0, x1, y1, h) => { const s = new T.Shape(); s.moveTo(x0, 0); s.lineTo(x1, 0); s.lineTo(x1, y1); s.quadraticCurveTo((x0 + x1) / 2, y1 + h * 2, x0, y1); s.closePath(); return s; };
+  const board = (g, b) => { fill(g, C.coral, b); dots(g, b, C.coralD, .05, (x, y) => .75 - y * .4); g.strokeStyle = C.yellow; g.lineWidth = .035; g.strokeRect(b[0] + .1, .12, b[2] - b[0] - .2, b[3] - .42); disc(g, (b[0] + b[2]) / 2, b[3] * .52, .1, C.yellow); };
+  up(arch(X0 - .06, X1 + .06, 1.05, .2), Z0, { d: .06, draw: board }); up(arch(X0 - .06, X1 + .06, .62, .13), Z1, { d: .06, draw: board });
+  const tp = card(rect(X0, -Z1, X1, -Z0), { d: .06, z: 0, draw: (g, b) => { quilt(g, b); g.fillStyle = C.white; g.fillRect(X0, -Z0 - .8, 2, .9); g.fillStyle = C.skyL; g.fillRect(X0, -Z0 - .8, 2, .13); } }); bed.add(lay(tp, .5));
+  const sd = card(rect(Z0, 0, Z1, .56), { d: .04, z: -.04, draw: (g, b) => { quilt(g, b); } }); sd.rotation.y = PI / 2; sd.position.x = X1; bed.add(sd); // local x runs towards minus z, so mirror it
+  sd.geometry.scale(-1, 1, 1); sd.material.forEach((m) => { m.side = T.DoubleSide; });
+  const pil = card(rect(X0 + .15, -Z0 - .62, X1 - .15, -Z0 - .1, .14), { d: .14, z: 0, draw: (g, b) => { fill(g, C.white, b); dots(g, b, C.skyL, .07, (x, y) => clamp(1.2 - (y - b[1]) * 3, 0, .9)); } }); bed.add(lay(pil, .57)); }
+
+// plant on a stool, right page, hinged layers
+const stand = [];
+function hinge(parts, x, z, delay) { const g = new T.Group(); g.position.set(x, 0, z); parts.forEach((m) => g.add(m)); book.add(g); stand.push({ g, delay }); }
+{ const leafS = (x, y, l, w, a) => { const s = new T.Shape(), c = Math.cos(a), d = Math.sin(a), P = (u, v) => [x + c * u - d * v, y + d * u + c * v]; s.moveTo(...P(0, 0)); s.bezierCurveTo(...P(l * .3, w), ...P(l * .75, w), ...P(l, 0)); s.bezierCurveTo(...P(l * .75, -w), ...P(l * .3, -w), ...P(0, 0)); return s; };
+  const lf = (x, y, l, w, a, col, z) => card(leafS(x, y, l, w, a), { d: .03, z, seg: 14, draw: (g, b) => { fill(g, col, b); dots(g, b, C.greenD, .045, (X, Y) => clamp(.9 - Math.hypot(X - x, Y - y) * .9, 0, .9)); g.strokeStyle = C.cream; g.lineWidth = .018; g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a) * l * .9, y + Math.sin(a) * l * .9); g.stroke(); } });
+  const pot = poly([[-.24, .62], [.24, .62], [.33, 1.06], [.38, 1.06], [.38, 1.18], [-.38, 1.18], [-.38, 1.06], [-.33, 1.06]]);
+  const stool = poly([[-.36, 0], [-.27, 0], [-.23, .48], [.23, .48], [.27, 0], [.36, 0], [.31, .5], [.42, .5], [.42, .62], [-.42, .62], [-.42, .5], [-.31, .5]]);
+  hinge([card(stool, { d: .06, z: 0, draw: (g, b) => { fill(g, C.wood, b); dots(g, b, '#b97c40', .05, (x, y) => .8 - y); } }),
+    ...[[.12, .9, .85, .16, 2.55, C.green], [.0, .95, 1.0, .17, 1.95, '#7cc06c'], [0, .95, 1.05, .17, 1.35, C.green], [0, .95, .9, .16, .72, '#7cc06c'], [0, .95, .66, .14, .25, C.green], [0, .95, .66, .14, 2.95, '#7cc06c']].map((q, i) => lf(0, 1.05, q[2], q[3], q[4], q[5], .02 + (i % 3) * .05)),
+    card(pot, { d: .06, z: .2, draw: (g, b) => { fill(g, C.coral, b); g.fillStyle = C.cream; g.fillRect(b[0], .78, 1, .1); dots(g, b, C.coralD, .045, (x) => clamp((x + .1) * 2, 0, .85)); } })], 2.18, -.75, .05); }
+
+// ---------- the clock ----------
+const clock = new T.Group(); clock.rotation.order = 'YXZ'; scene.add(clock);
+const SX = [-.9, -.6, -.3, 0, .3, .6, .9], SY = [.1, .2, .31, .42, .52, .62, .9, 1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3, 3.3], part = {};
+const add = (name, s, o) => { const m = card(s, { sx: SX, sy: SY, part: true, ...o }); part[name] = m; clock.add(m); return m; };
+for (const s of [-1, 1]) add('leg' + s, poly([[.3, .85], [.62, .1], [.58, 0], [1.04, 0], [1.04, .13], [.86, .15], [.7, .95]].map(([x, y]) => [s * x, y])[s > 0 ? 'slice' : 'reverse']()), { d: .06, z: -.05, draw: (g, b) => { fill(g, C.skyD, b); dots(g, b, C.night, .045, (x, y) => clamp(y * .9, 0, .9)); g.fillStyle = C.yellow; g.fillRect(-2, 0, 4, .07); } });
+add('loop', (() => { const s = new T.Shape(); s.moveTo(.42, 2.6); s.lineTo(.42, 3.2); s.absarc(0, 3.2, .42, 0, PI); s.lineTo(-.42, 2.6); s.lineTo(-.27, 2.6); s.lineTo(-.27, 3.2); s.absarc(0, 3.2, .27, PI, 0, true); s.lineTo(.27, 2.6); s.closePath(); return s; })(), { d: .05, z: -.1, draw: (g, b) => { fill(g, C.skyD, b); dots(g, b, C.night, .045, (x) => clamp(.3 + x, 0, .8)); } });
+const bellS = () => { const s = new T.Shape(); s.moveTo(-.56, -.1); s.lineTo(.56, -.1); s.lineTo(.56, .02); s.lineTo(.49, .04); s.absarc(0, .04, .49, 0, PI); s.lineTo(-.56, .02); s.closePath(); return s; };
+for (const s of [-1, 1]) { add('post' + s, rect(-.06, -.34, .06, 0), { d: .05, z: -.02, draw: (g, b) => fill(g, C.skyD, b) });
+  add('bell' + s, bellS(), { d: .07, z: .03, px: 320, draw: (g, b) => { fill(g, C.yellow, b); dots(g, b, C.yellowD, .042, (x, y) => clamp((x * s + .25) * 1.5, 0, 1)); g.fillStyle = C.coral; g.fillRect(-1, -.1, 2, .12); g.strokeStyle = C.white; g.lineWidth = .055; g.lineCap = 'round'; g.beginPath(); g.arc(0, .04, .36, s > 0 ? 1.9 : 1.75, s > 0 ? 2.75 : 2.6); g.stroke(); disc(g, -.2, .16, .03, C.white); } });
+  add('knob' + s, circle(0, .55, .08), { d: .08, z: .02, draw: (g, b) => fill(g, C.coral, b) }); }
+add('body', circle(0, 1.6, 1.14), { backDraw: (g, b) => { fill(g, '#e9d5ab', b); g.strokeStyle = '#b98d56'; g.lineWidth = .022; g.setLineDash([.09, .06]); g.beginPath(); g.arc(0, 1.6, .97, 0, 7); g.moveTo(0, .4); g.lineTo(0, 2.8); g.stroke(); g.setLineDash([]);
+  for (const [x, y, a, c] of [[-.58, 1.95, .5, C.skyL], [.6, 1.92, -.5, C.skyL], [0, 1.02, .06, C.yellow], [.02, 2.3, -.1, C.coral]]) { g.save(); g.translate(x, y); g.rotate(a); g.fillStyle = 'rgba(110,70,30,.25)'; g.fillRect(-.33, -.15, .68, .27); g.fillStyle = c; g.fillRect(-.34, -.13, .68, .27); g.restore(); } disc(g, 0, 1.6, .13, C.ink); disc(g, 0, 1.6, .07, C.yellow); }, d: .1, z: 0, px: 300, seg: 90, draw: (g, b) => { fill(g, C.coral, b); dots(g, b, C.coralD, .05, (x, y) => clamp((x * .6 - (y - 1.6)) * .7 + .15, 0, 1)); g.strokeStyle = 'rgba(255,250,240,.9)'; g.lineWidth = .03; g.beginPath(); g.arc(0, 1.6, 1.09, 0, 7); g.stroke(); g.lineWidth = .05; g.lineCap = 'round'; g.beginPath(); g.arc(0, 1.6, 1.03, 2.0, 2.7); g.stroke(); } });
+add('dial', circle(0, 1.6, .93), { d: .04, z: .13, px: 420, seg: 90, draw: (g, b) => { fill(g, C.white, b); dots(g, b, '#f3dfb4', .05, (x, y) => clamp(Math.hypot(x, y - 1.6) * 1.6 - .75, 0, .9));
+  for (let i = 0; i < 60; i++) { const a = i * PI / 30, big = i % 5 === 0; g.strokeStyle = big ? C.coral : C.ink; g.lineWidth = big ? .034 : .012; g.beginPath(); g.moveTo(Math.sin(a) * (big ? .79 : .81), 1.6 + Math.cos(a) * (big ? .79 : .81)); g.lineTo(Math.sin(a) * .855, 1.6 + Math.cos(a) * .855); g.stroke(); }
+  for (let i = 1; i <= 12; i++) { const a = i * PI / 6; txt(g, String(i), Math.sin(a) * .645, 1.6 + Math.cos(a) * .645, .215, C.ink); } } });
+add('bezel', circle(0, 1.6, .985, .87), { d: .06, z: .17, px: 300, seg: 90, draw: (g, b) => { fill(g, C.yellow, b); dots(g, b, C.yellowD, .04, (x, y) => clamp((x - (y - 1.6)) * .55 + .3, 0, 1)); } });
+const hand = (l, w, tail) => poly([[-w * .7, -tail], [w * .7, -tail], [w, l * .72], [0, l], [-w, l * .72]]), inkD = (g, b) => fill(g, C.ink, b), hO = { d: .035, edge: '#4a4640', back: '#3a3834', px: 200 };
+add('hour', hand(.47, .062, .1), { ...hO, z: .2, draw: inkD }); add('min', hand(.72, .045, .13), { ...hO, z: .25, draw: inkD });
+add('sec', poly([[-.022, -.2], [.022, -.2], [.01, .76], [-.01, .76]]), { d: .02, z: .3, px: 120, draw: (g, b) => fill(g, C.coral, b) }); add('cap', circle(0, 0, .075), { d: .05, z: .3, draw: (g, b) => fill(g, C.yellow, b) });
+add('hammer', (() => { const s = new T.Shape(); s.moveTo(-.035, 0); s.lineTo(.035, 0); s.lineTo(.035, .42); s.lineTo(.17, .42); s.lineTo(.17, .62); s.lineTo(-.17, .62); s.lineTo(-.17, .42); s.lineTo(-.035, .42); s.closePath(); return s; })(), { d: .06, z: .12, draw: (g, b) => { fill(g, C.ink, b); g.fillStyle = C.coral; g.fillRect(-.2, .42, .4, .25); } });
+add('snooze', (() => { const s = new T.Shape(); s.moveTo(-.3, 0); s.lineTo(.3, 0); s.lineTo(.3, .06); s.quadraticCurveTo(.28, .22, .12, .22); s.lineTo(-.12, .22); s.quadraticCurveTo(-.28, .22, -.3, .06); s.closePath(); return s; })(), { d: .1, z: .1, draw: (g, b) => { fill(g, C.green, b); dots(g, b, C.greenD, .04, (x) => clamp(x * 2 + .4, 0, .9)); g.strokeStyle = C.white; g.lineWidth = .025; g.beginPath(); g.moveTo(-.17, .165); g.lineTo(.02, .165); g.stroke(); } });
+// paper noise, zigzag strips that spring out from behind the bells
+const zig = () => poly([[0, -.045], [.2, .05], [.25, -.07], [.62, 0], [.3, .06], [.24, .16], [.02, .06]]); const ringA = [[.98, 3.18, 48], [1.17, 2.96, 18], [1.2, 2.68, -10]];
+for (const s of [-1, 1]) ringA.forEach((q, i) => add('zig' + s + i, zig(), { d: .035, z: -.03, draw: (g, b) => fill(g, i === 1 ? C.coral : C.yellow, b) }));
+
+// ---------- paper tabs ----------
+const COLS = 9, ROWS = 18;
+function ribbon(parent, col, seed) { const g = new T.PlaneGeometry(1, 1, COLS - 1, ROWS), n = g.attributes.position.count, cols = new Float32Array(n * 3), r = rng(seed), jag = Array.from({ length: COLS }, () => r()), a = new T.Color(col), w = new T.Color('#fff6e2');
+  for (let i = 0; i < n; i++) { const v = Math.floor(i / COLS) / ROWS, c = i % COLS, k = v > .9 - jag[c] * .12 ? w : a; k.toArray(cols, i * 3); } g.setAttribute('color', new T.BufferAttribute(cols, 3)); const plain = new Float32Array(n * 3); for (let i = 0; i < n; i++) a.toArray(plain, i * 3);
+  const m = new T.Mesh(g, new T.MeshStandardMaterial({ vertexColors: true, side: T.DoubleSide, roughness: .9, bumpMap: bump })); m.castShadow = m.receiveShadow = true; m.frustumCulled = false; parent.add(m);
+  return { m, jag, torn: cols, plain, set(fn, width, across, isTorn) { const P = g.attributes.position; for (let i = 0; i < n; i++) { const c = i % COLS, v = Math.floor(i / COLS) / ROWS, u = c / (COLS - 1) - .5, vv = isTorn ? v * (1 - jag[c] * .2) : v, p = fn(vv); P.setXYZ(i, p[0] + across[0] * u * width, p[1] + across[1] * u * width, p[2] + across[2] * u * width); } P.needsUpdate = true; g.attributes.color.array.set(isTorn ? cols : plain); g.attributes.color.needsUpdate = true; g.computeVertexNormals(); } }; }
+const tabs = [-1, 1].map((s, i) => ({ s, low: ribbon(book, C.green, 31 + i), high: ribbon(clock, C.green, 41 + i), foot: ribbon(book, C.skyD, 51 + i) }));
+for (const s of [-1, 1]) { const pad = card(rect(-.26, -.17, .26, .17, .05), { d: .02, z: 0, draw: (g, b) => { fill(g, C.green, b); dots(g, b, C.greenD, .05, () => .5); g.strokeStyle = C.white; g.lineWidth = .014; g.setLineDash([.04, .03]); g.strokeRect(-.21, -.12, .42, .24); } }); lay(pad, .002); pad.position.x = s * 1.92; pad.position.z = ZC + .42; (s > 0 ? book : leaf).add(pad); }
+
+// scraps thrown by the tear
+const scraps = (() => { const r = rng(77), a = []; for (let i = 0; i < 30; i++) { const s = i % 2 ? 1 : -1, z = .035 + r() * .055, p = []; const n = 5 + (r() * 3 | 0); for (let j = 0; j < n; j++) { const q = j / n * 2 * PI, l = z * (.6 + r() * .8); p.push([Math.cos(q) * l * 1.4, Math.sin(q) * l]); } const m = card(poly(p), { d: .012, z: 0, px: 60, draw: (g, b) => fill(g, [C.green, C.white, C.skyD, C.coral, C.white][i % 5], b) }); m.visible = false; book.add(m);
+  a.push({ m, x: s * (.8 + r() * .5), y: r() * .7, z: ZC + r() * .3, vx: s * (r() * 2.6 - .5), vy: 2.2 + r() * 4, vz: r() * 3.4 - 1.5, a: r() * 6, w: (r() - .5) * 22, b: r() * 6, c: r() * 6.3 }); } return a; })();
+
+// ---------- desk ----------
+{ const b = [-9, -7, 9, 14], S = 110, r = rng(8), tex = print(b, S, (g) => { fill(g, '#4a2a19', b); for (let i = -1; i < 12; i++) { const y = -7 + i * 1.85; g.fillStyle = ['#4d2c1a', '#43261a', '#553220', '#472917'][(i + 1) % 4]; g.fillRect(-9, y, 18, 1.85);
+    for (let j = 0; j < 90; j++) { const yy = y + r() * 1.85, a = r(); g.strokeStyle = a < .6 ? `rgba(22,10,5,${.12 + r() * .25})` : `rgba(150,92,54,${.08 + r() * .14})`; g.lineWidth = .008 + r() * .03; g.beginPath(); g.moveTo(-9, yy); for (let x = -9; x < 9; x += 1.5) g.quadraticCurveTo(x + .75, yy + Math.sin(x * .7 + i * 3 + j * .02) * .1, x + 1.5, yy + Math.sin(x * .5 + i) * .05); g.stroke(); }
+    g.fillStyle = 'rgba(10,4,2,.85)'; g.fillRect(-9, y, 18, .035); } }, .4);
+  const m = new T.Mesh(new T.PlaneGeometry(30, 35), new T.MeshStandardMaterial({ map: tex, roughness: .5, bumpMap: tex, bumpScale: 1.4 })); m.rotation.x = -PI / 2; m.position.set(0, -BLOCK - TH - .092, -9); m.receiveShadow = true; world.add(m); }
+{ // a pencil left on the desk
+  const g = new T.Group(), M = (c, r = .5) => new T.MeshStandardMaterial({ color: c, roughness: r, flatShading: true }), cyl = (a, b, h, c, y, n = 6) => { const m = new T.Mesh(new T.CylinderGeometry(a, b, h, n), M(c)); m.position.y = y; m.castShadow = m.receiveShadow = true; g.add(m); };
+  cyl(.13, .13, 3.2, C.yellow, 0); cyl(.045, .13, .32, '#e8c592', 1.76, 12); cyl(.005, .045, .12, C.ink, 1.98, 12); cyl(.135, .135, .22, '#b9b3a4', -1.7, 16); cyl(.125, .125, .22, C.coral, -1.9, 16); g.rotation.set(PI / 2, 0, 0); const o = new T.Group(); o.add(g); o.rotation.y = 1.12; o.position.set(1.5, -BLOCK - .01, -6.35); world.add(o); }
+
+// ---------- light, one warm window and the room's own soft light ----------
+const key = new T.DirectionalLight('#ffecd2', 1), dome = new T.DirectionalLight('#dbe8ff', 1);
+for (const [l, s] of [[key, 2048], [dome, 1024]]) { l.castShadow = true; l.shadow.mapSize.set(s, s); Object.assign(l.shadow.camera, { left: -7, right: 7, top: 7.5, bottom: -6.5, near: 1, far: 34 }); l.shadow.bias = -.0012; l.shadow.normalBias = .018; l.shadow.radius = l === key ? 1.5 : 3; l.target.position.set(0, .8, -.5); scene.add(l, l.target); }
+scene.add(new T.HemisphereLight('#fff3e0', '#8a5a3c', .42));
+
+// ---------- pose, everything from t ----------
+const TEAR = 2.36, RAD = PI / 180, TILT = [36, 50];
+let focus = 18, lens = .055;
+function camera(t) { const push = smooth(t, 0, 2.0), over = smooth(t, 2.95, 4.15), pit = lerp(lerp(37, 35, push), 50, over) * RAD, d = lerp(lerp(20.9, 20.1, push), 19.4, over), kick = spring(t, TEAR, 5, 9) * .1; focus = d - .4; lens = lerp(.055, .034, smooth(t, TEAR, 2.5) * (1 - smooth(t, 3.0, 3.3)));
+  const tgt = V(0, lerp(1.35, .5, over) + kick, lerp(-.35, -.7, over)); const yaw = lerp(-.05, .05, smooth(t, 0, 4.5)); cam.position.set(tgt.x + Math.sin(yaw) * Math.cos(pit) * d, tgt.y + Math.sin(pit) * d, tgt.z + Math.cos(yaw) * Math.cos(pit) * d); cam.up.set(0, 1, 0); cam.lookAt(tgt); cam.updateMatrixWorld(); }
+const qa = new T.Quaternion(), qb = new T.Quaternion(), eul = new T.Euler();
+function pose(t) {
+  camera(t);
+  // the page comes over, slaps down and gives one small bounce
+  const turn = ramp(t, -.16, .56), phi0 = 180 * (turn < .5 ? 2 * turn * turn : 1 - Math.pow(-2 * turn + 2, 2.4) / 2), phi = (Math.min(180, phi0) - (t > .56 ? Math.abs(spring(t, .56, 3.2, 9)) * 7 : 0)) * RAD;
+  leaf.rotation.z = -(PI - phi); leaf.userData.whole.visible = phi < 95 * RAD; leaf.userData.under.visible = !leaf.userData.whole.visible; prevPage.visible = phi < 179 * RAD && t < .6;
+  const ring = smooth(t, .78, .98) * (1 - smooth(t, 1.94, 2.04)), grow = .55 + .45 * ramp(t, .8, 1.95), slam = spring(t, .56, 4, 7), kick = spring(t, TEAR, 4.2, 5.5);
+  const n1 = Math.sin(t * 2 * PI * 10), n2 = Math.sin(t * 2 * PI * 8.3 + 1), n3 = Math.sin(t * 2 * PI * 7.7 + 2);
+  book.position.set(n2 * .035 * ring * grow, Math.abs(Math.sin(t * PI * 7.5)) * .1 * ring * grow + Math.abs(kick) * .05, n3 * .03 * ring * grow); book.rotation.set((n3 * .012 * grow) * ring + kick * .012, n2 * .012 * ring * grow, n1 * .016 * ring * grow + slam * .006);
+  // the room, always the shape real folded paper would take, plus its shiver
+  const shiver = ring * grow * n1 * .035 + slam * .07 + kick * .09; setV(room, phi, 62 * RAD, shiver); setV(sky, phi, 66 * RAD, shiver * 1.4 + spring(t, .62, 3, 5) * .06); room.tilt.scale.y = lerp(.12, 1, smooth(phi / RAD, 24, 100)); room.L.scale.z = room.R.scale.z = lerp(.04, 1, smooth(phi / RAD, 30, 95)); sky.tilt.scale.y = lerp(.1, 1, smooth(phi / RAD, 50, 178)) + spring(t, .6, 3, 6) * .06;
+  const up = clamp((phi / RAD - 40) / 140), rise = up * PI / 2 + slam * .12 + ring * n2 * .02 + kick * .05; bed.matrix.set(1, Math.cos(rise), 0, 0, 0, Math.max(.02, Math.sin(rise)), 0, .01, 0, 0, 1, 0, 0, 0, 0, 1); bed.matrixWorldNeedsUpdate = true;
+  for (const s of stand) { const k = ramp(t, .3 + s.delay, .62 + s.delay), a = 1 - easeOut(k, 2) + spring(t, .62 + s.delay, 3.4, 6) * -.16; s.g.rotation.x = -a * 1.52 + shiver * .9; s.g.rotation.z = n2 * .03 * ring * grow; }
+
+  // ---- clock ----
+  const flat = smooth(t, .5, .66), aC = 74 * RAD, f = foldV(phi, aC), un = 1 - easeOut(ramp(t, .55, .74), 2);
+  DEF.uFold.value = phi < 179.5 * RAD && t < .56 ? f.gam : f.gam * un - spring(t, .66, 4.2, 7) * .16;
+  const crouch = smooth(t, 2.03, 2.24) - smooth(t, 2.25, 2.34), str = smooth(t, 2.25, 2.35) * (1 - smooth(t, 2.36, 2.5)), air = t >= TEAR;
+  DEF.uKnee.value = Math.max(0, .66 * crouch + ring * grow * .1 * (.5 + .5 * n3) + (air ? .42 * smooth(t, 2.42, 2.62) * (1 + .3 * Math.sin((t - 2.4) * 22)) : 0)) - .16 * str;
+  DEF.uBendY.value = -.05 * crouch + .07 * str + (air ? .055 * Math.sin((t - TEAR) * 13 + .6) : 0) + ring * n3 * .018 * grow; DEF.uBendX.value = air ? -.11 * Math.sin((t - TEAR) * 9 + .5) : ring * n2 * .02 * grow; DEF.uTwist.value = air ? .09 * Math.sin((t - TEAR) * 11) : ring * grow * n1 * .035;
+  const lean = f.lean * (1 - 0) - spring(t, .6, 3.4, 6) * .2 + ring * grow * n3 * .03 - .16 * crouch + .1 * str, side = ring * grow * n1 * .06;
+  book.updateMatrixWorld(true);
+  clock.visible = t < 3.34;
+  // standing on the page
+  eul.set(0, 0, f.spin); qa.setFromEuler(eul); eul.set(lean, 0, 0); qb.setFromEuler(eul); qa.multiply(qb); eul.set(0, side * .5, side); qb.setFromEuler(eul); qa.multiply(qb);
+  const hop = ring * grow * Math.abs(Math.sin(t * PI * 7.5 + .7)) * .09; const base = V(0, hop + .004, ZC).applyMatrix4(book.matrixWorld); qb.setFromRotationMatrix(book.matrixWorld); qa.premultiply(qb);
+  if (!air) { clock.position.copy(base); clock.quaternion.copy(qa); clock.scale.setScalar(1); }
+  else { // off the page, keyed on the picture itself: x, y in pixels and how near
+    const mid = V(0, 1.6 * Math.cos(.1), ZC + 1.6 * Math.sin(.1)), pr = mid.clone().project(cam), D0 = mid.distanceTo(cam.position), sx = (pr.x + 1) * 360, sy = (1 - pr.y) * 640;
+    const [x, y, k] = path([[TEAR, sx, sy, 1], [2.46, sx - 20, sy - 150, .82], [2.6, 356, 690, .575], [2.8, 470, 610, .44], [2.98, 660, 790, .36], [3.16, 980, 1120, .29], [3.3, 1560, 1780, .24]], t);
+    const p = V(x / 360 - 1, 1 - y / 640, .5).unproject(cam).sub(cam.position).normalize().multiplyScalar(D0 * k).add(cam.position); focus = lerp(focus, D0 * k, smooth(t, TEAR, 2.5) * (1 - smooth(t, 3.0, 3.3)));
+    const sp = ramp(t, 2.52, 3.04), yaw = -.32 * smooth(t, TEAR, 2.52) + (sp * sp * (3 - 2 * sp)) * 2 * PI * 1.0, face = smooth(t, TEAR, 2.62);
+    eul.set(.1 * (1 - face) - .42 * face + .12 * face * Math.sin((t - TEAR) * 8), 0, -.2 * smooth(t, TEAR, 2.6) - .5 * smooth(t, 2.7, 3.2)); qa.setFromEuler(eul); eul.set(0, yaw, 0); qb.setFromEuler(eul); qa.multiply(qb);
+    clock.quaternion.copy(qa); clock.scale.setScalar(1); clock.position.copy(p).sub(V(0, 1.6, 0).applyQuaternion(qa)); }
+  clock.updateMatrixWorld(true);
+  const P = (n, m) => part[n].userData.part.value.copy(m), beat = Math.sin(t * 2 * PI * 9), alive = Math.max(ring, air ? .75 * (1 - ramp(t, 2.9, 3.3)) : 0);
+  for (const s of [-1, 1]) { const hit = alive * Math.max(0, beat * s), wob = alive * Math.sin(t * 2 * PI * 18 + s) * .07; const m = mat(s * .66, 2.75, -s * (30 * RAD) - s * hit * .1 + wob, 1 + hit * .05, 1 - hit * .07); P('bell' + s, m); P('knob' + s, m); P('post' + s, mat(s * .66, 2.75, -s * 30 * RAD));
+    ringA.forEach((q, i) => { const k = ring * clamp(.35 + .75 * Math.abs(Math.sin(t * PI * 9 + i * 1.1 + (s > 0 ? 0 : 1.2)))) * grow * 1.25; P('zig' + s + i, k < .02 ? mat(0, 1.6, 0, .001) : mat(s * (q[0] + k * .1), q[1] + k * .06, s > 0 ? q[2] * RAD : PI - q[2] * RAD, k * 1.25)); }); }
+  P('hammer', mat(0, 2.86, -(alive * beat * .42 + (1 - alive) * (.1 + spring(t, .62, 5, 6) * .3)))); P('snooze', mat(0, 2.7)); for (const n of ['leg-1', 'leg1', 'loop', 'body', 'dial', 'bezel']) P(n, mat(0, 0));
+  const c0 = V(0, 1.6, 0), sec = Math.floor(t * 4) + easeOut(clamp((t * 4 % 1) * 3), 3); P('min', mat(0, c0.y, -90 * RAD + ring * n1 * .02)); P('hour', mat(0, c0.y, -187.5 * RAD + ring * n2 * .02)); P('sec', mat(0, c0.y, -(50 + sec * 6) * RAD)); P('cap', mat(0, c0.y));
+
+  // ---- tabs, from the page to the clock's sides, then torn ----
+  const after = t - TEAR, bookInv = book.matrixWorld.clone().invert();
+  for (const { s, low, high, foot } of tabs) {
+    const A = V(s * 1.92, .02, ZC + .42); if (s < 0) A.applyAxisAngle(V(0, 0, 1), leaf.rotation.z);
+    const fo = DEF.uFold.value, bx = 1.02, by = 1.18 - (DEF.uKnee.value) * .62, B = V(s * bx * Math.cos(fo), by, -.02 + bx * Math.sin(fo));
+    low.m.visible = foot.m.visible = phi > 60 * RAD; high.m.visible = air;
+    if (!air) { const E = B.clone().applyMatrix4(clock.matrixWorld).applyMatrix4(bookInv), len = A.distanceTo(E), slack = Math.max(.02, 1.75 - len) * .5 + ring * n2 * .04; low.set((v) => { const q = Math.sin(v * PI) * slack; return [lerp(A.x, E.x, v) + s * q * .55, lerp(A.y, E.y, v) - q * .2 + Math.sin(v * PI) * .05, lerp(A.z, E.z, v) + q * .75]; }, .3, [s * .8, .5, -.34], false); }
+    else { // the stub left on the page, whipping then breathing to rest
+      const w = Math.exp(-after * 1.9) * Math.sin(after * 2 * PI * 3.1 + s * .5), rest = .95 + w * .95, curl = 1.25 + w * .9; let pts = [[A.x, A.y, A.z]]; const L = .98; for (let i = 1; i <= ROWS; i++) { const a = rest + curl * (i / ROWS), q = pts[i - 1]; pts.push([q[0] - s * Math.cos(a) * L / ROWS, q[1] + Math.sin(a) * L / ROWS, q[2]]); }
+      low.set((v) => { const i = Math.min(ROWS - 1, Math.floor(v * ROWS)), k = v * ROWS - i; return pts[i].map((q, j) => lerp(q, pts[i + 1][j], k)); }, .3, [s * .8, .5, -.34], true);
+      const fl = Math.sin(after * 15 + s) * .5; high.set((v) => [B.x + s * v * .62 * Math.cos(fl * v), B.y - .25 * v + Math.sin(v * 2 + fl) * .16 * v * 2, B.z + Math.sin(fl) * v * .4], .27, [0, 1, .15], true); }
+    const F = V(s * .82, .012, ZC + .42); const w2 = air ? .75 + Math.exp(-after * 2) * Math.sin(after * 2 * PI * 4 + s) * .7 : 0, FL = air ? .4 : .42; foot.set((v) => { const a = w2 * v * 1.3; const q = [F.x, F.y + Math.sin(a) * v * FL, F.z - Math.cos(a) * v * FL]; if (s < 0) { const c = Math.cos(leaf.rotation.z), d = Math.sin(leaf.rotation.z); return [q[0] * c - q[1] * d, q[0] * d + q[1] * c, q[2]]; } return q; }, .4, [1, 0, 0], air); }
+
+  for (const q of scraps) { const u = after; q.m.visible = u > 0; if (u <= 0) continue; const dr = (1 - Math.exp(-u * 2.2)) / 2.2, g = 7.5; let lo = 0; const Y = (x) => q.y + q.vy * (1 - Math.exp(-x * 2.2)) / 2.2 - g * (x / 2.2 - (1 - Math.exp(-x * 2.2)) / 4.84); let tl = 0; while (Y(tl) > .02 && tl < 3) tl += .02; const uu = Math.min(u, tl), dd = (1 - Math.exp(-uu * 2.2)) / 2.2, land = smooth(u, tl - .15, tl);
+    q.m.position.set(clamp(q.x + q.vx * dd, -2.8, 2.8), Math.max(.012, Y(uu)), clamp(q.z + q.vz * dd, -1.2, 2.3)); q.m.rotation.set(lerp(q.a + q.w * uu, -PI / 2, land), lerp(q.b + q.w * .6 * uu, 0, land), q.c); }
+}
+
+// ---------- many exposures of one frame, moved light, lens and shutter ----------
+const RW = W * PR, RH = H * PR, rt = new T.WebGLRenderTarget(RW, RH, { type: T.HalfFloatType }), acc = new T.WebGLRenderTarget(RW, RH, { type: T.HalfFloatType, depthBuffer: false });
+const ortho = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1), qs = new T.Scene(), quad = new T.Mesh(new T.PlaneGeometry(2, 2)); quad.frustumCulled = false; qs.add(quad);
+const VS = 'varying vec2 v;void main(){v=uv;gl_Position=vec4(position.xy,0.,1.);}';
+const addM = new T.ShaderMaterial({ uniforms: { m: { value: rt.texture } }, vertexShader: VS, fragmentShader: `varying vec2 v;uniform sampler2D m;void main(){gl_FragColor=vec4(min(texture2D(m,v).rgb,vec3(6.))/${SAMPLES}.,1.);}`, blending: T.CustomBlending, blendSrc: T.OneFactor, blendDst: T.OneFactor, depthTest: false, depthWrite: false });
+const outM = new T.ShaderMaterial({ uniforms: { m: { value: acc.texture } }, vertexShader: VS, depthTest: false, fragmentShader: `varying vec2 v;uniform sampler2D m;
+float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+vec3 shoulder(vec3 x){vec3 a=vec3(.72);return mix(x,a+(1.-a)*(1.-exp(-(x-a)/(1.-a))),step(a,x));}
+void main(){vec3 c=texture2D(m,v).rgb*1.34;vec2 q=v-vec2(.5,.47);q.x*=.72;float vg=1.-smoothstep(.27,.72,length(q))*.5;c*=vg;c=shoulder(c);
+float l=dot(c,vec3(.3,.59,.11));c=max(mix(vec3(l),c,1.1),0.);c=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c));c+=(h(gl_FragCoord.xy)-.5)*.022;gl_FragColor=vec4(c,1.);}` });
+const R2 = (i, k) => (0.5 + i * [0.7548776662, 0.5698402910, 0.8191725134, 0.6710436067, 0.5497004779, 0.6180339887][k]) % 1;
+window.seek = (t) => {
+  t = clamp(t, 0, 4.5); renderer.autoClear = true; renderer.setRenderTarget(acc); renderer.setClearColor(0, 1); renderer.clear();
+  for (let i = 0; i < SAMPLES; i++) {
+    pose(Math.max(0, t + ((i + .5) / SAMPLES - .5) * .008));
+    // key light is a window sized patch, dome light walks over the whole sky
+    const a = R2(i, 0) * 2 * PI, r = Math.sqrt(R2(i, 1)) * 1.5; key.position.set(-6.2 + Math.cos(a) * r, 10.4 + Math.sin(a) * r * .7, 8.2 + Math.sin(a) * r); key.intensity = 2.75;
+    const z = Math.sqrt(1 - R2(i, 2) * .93), b = R2(i, 3) * 2 * PI, q = Math.sqrt(1 - z * z); dome.position.set(Math.cos(b) * q * 14, z * 14 + .8, Math.sin(b) * q * 14 + 1.5); dome.intensity = 1.25;
+    // lens, focused on the clock line
+    const la = R2(i, 4) * 2 * PI, lr = Math.sqrt((i + .5) / SAMPLES) * lens, ox = Math.cos(la) * lr, oy = Math.sin(la) * lr, F = focus; cam.translateX(ox); cam.translateY(oy); cam.updateMatrixWorld(); cam.updateProjectionMatrix();
+    const e = cam.projectionMatrix.elements; e[8] += -ox * e[0] / F * 1 + (R2(i, 5) - .5) * 2 / RW; e[9] += -oy * e[5] / F * 1 + (R2(i, 1) - .5) * 2 / RH; cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+    renderer.autoClear = true; renderer.setRenderTarget(rt); renderer.render(scene, cam);
+    cam.updateProjectionMatrix(); quad.material = addM; renderer.autoClear = false; renderer.setRenderTarget(acc); renderer.render(qs, ortho); }
+  quad.material = outM; renderer.setRenderTarget(null); renderer.render(qs, ortho);
+};
+seek(0);
+if (location.hash === '#play') { const loop = (n) => { seek(n / 1000 % 4.5); requestAnimationFrame(loop); }; requestAnimationFrame(loop); }
+</script></body></html>

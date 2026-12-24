@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Glowing particles</title>
+<style>html,body{margin:0;background:#030407;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script>
+"use strict";
+// The gullak, the table, the coins and the mallet are all points of light, placed by the GPU from t alone.
+const W = 1080, H = 1920, DUR = 4.5, HIT = 1.2, TAU = Math.PI * 2;
+const gl = document.getElementById("c").getContext("webgl2", { preserveDrawingBuffer: true, antialias: false, alpha: false });
+gl.getExtension("EXT_color_buffer_float"); gl.getExtension("OES_texture_float_linear"); gl.getExtension("EXT_float_blend");
+
+// ---------- seeded helpers ----------
+let seed = 90210;
+const rnd = () => { seed = (seed + 0x6D2B79F5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+const rr = (a, b) => a + (b - a) * rnd();
+const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(TAU * rnd());
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix = (a, b, k) => a + (b - a) * k;
+
+// ---------- the pot, a turned profile (radius, height) ----------
+const KEYS = [[0,0],[60,0],[67,5],[64,15],[74,22],[120,47],[152,85],[165,130],[160,176],[138,214],[104,243],[62,262],[36,269],[27,276],[30,286],[35,296],[30,308],[16,316],[0,318]];
+const prof = [];
+for (let i = 0; i < KEYS.length - 1; i++) {
+  const p = [KEYS[Math.max(0, i - 1)], KEYS[i], KEYS[i + 1], KEYS[Math.min(KEYS.length - 1, i + 2)]];
+  for (let j = 0; j < 24; j++) { const u = j / 24, q = (n) => .5 * (2*p[1][n] + (p[2][n]-p[0][n])*u + (2*p[0][n]-5*p[1][n]+4*p[2][n]-p[3][n])*u*u + (3*p[1][n]-p[0][n]-3*p[2][n]+p[3][n])*u*u*u); prof.push([Math.max(0, q(0)), Math.max(0, q(1))]); }
+}
+prof.push([0, 318]);
+const cum = [0];
+for (let i = 1; i < prof.length; i++) { const [r0, y0] = prof[i-1], [r1, y1] = prof[i]; cum.push(cum[i-1] + Math.hypot(r1-r0, y1-y0) * ((r0+r1)/2 + 3)); }
+function onProfile(target) { let a = 0, b = cum.length - 1; while (b - a > 1) { const m = (a + b) >> 1; cum[m] <= target ? a = m : b = m; } const k = (target - cum[a]) / (cum[b] - cum[a]); const [r0, y0] = prof[a], [r1, y1] = prof[b], l = Math.hypot(r1-r0, y1-y0) || 1; return { r: mix(r0, r1, k), y: mix(y0, y1, k), nr: (y1-y0)/l, ny: -(r1-r0)/l }; }
+const SLOT = { y: 236, half: 52, h: 9 };
+const slotDist = (x, y, z) => { if (z < 0) return 99; const dx = Math.max(0, Math.abs(x) - SLOT.half + SLOT.h), dy = (y - SLOT.y) * 1.35; return Math.hypot(dx, dy) - SLOT.h; };
+
+// ---------- the flow field, a sum of curl waves, and the streams that ride it ----------
+const NP = 760, NS = 128;
+const modes = [];
+for (let i = 0; i < 26; i++) { const L = i < 9 ? rr(420, 640) : i < 19 ? rr(210, 330) : rr(110, 160), a = i < 9 ? 1 : i < 19 ? .72 : .34; const th = rnd() * TAU, c = rr(-.5, .5), s = Math.sqrt(1 - c*c), k = [Math.cos(th)*s, Math.sin(th)*s, c].map((v) => v * TAU / L); const e = [gauss()*.45, gauss()*.45, 1.2]; const m = Math.hypot(...k), cr = [k[1]*e[2]-k[2]*e[1], k[2]*e[0]-k[0]*e[2], k[0]*e[1]-k[1]*e[0]].map((v) => v / m * a); modes.push([...k, rnd() * TAU, ...cr]); }
+const flow = (x, y, z, o) => { let a = 0, b = 0, c = 0; for (const m of modes) { const w = Math.cos(m[0]*x + m[1]*y + m[2]*z + m[3]); a += m[4]*w; b += m[5]*w; c += m[6]*w; } o[0] = a; o[1] = b; o[2] = c; };
+const paths = new Float32Array(NP * NS * 4), starts = [], total = cum[cum.length - 1];
+for (let k = 0; k < NP; k++) {
+  const q = onProfile(total * (k + rnd()) / NP), ph = k * 2.399963; let x = Math.sin(ph)*q.r, y = q.y, z = Math.cos(ph)*q.r;
+  starts.push([x, y, z]);
+  let dx = x, dy = y - 105, dz = z * .8, l = Math.hypot(dx, dy, dz) || 1; const sp = rr(500, 2150) * (rnd() < .2 ? 1.35 : 1);
+  let vx = (dx/l - .1) * sp, vy = (dy/l * 1.0 + (y < 90 ? 1.5 : .48)) * sp, vz = dz/l * sp * .55; const o = [0,0,0], gain = rr(420, 740), h = 1 / (NS - 1), top = rr(330, 660), side = rr(200, 400), low = rr(30, 170);
+  for (let s = 0; s < NS; s++) {
+    const n = (k * NS + s) * 4; paths[n] = x; paths[n+1] = y; paths[n+2] = z; paths[n+3] = 0;
+    flow(x, y, z, o); const g = gain * smooth(.02, .35, s * h), d = Math.exp(-3.6 * h);
+    if (Math.abs(x) > side) vx -= Math.sign(x) * (Math.abs(x) - side) * .3;
+    if (y > top) vy -= (y - top) * .3; if (y < low) vy += (low - y) * .55; if (Math.abs(z) > 200) vz -= Math.sign(z) * (Math.abs(z) - 200) * .6;
+    vx *= d; vy *= d; vz *= d; x += (vx + o[0]*g) * h; y = Math.max(3, y + (vy + o[1]*g) * h); z += (vz + o[2]*g*.5) * h;
+  }
+}
+
+// ---------- rigid bodies, 17 coins and the mallet, baked at 240 steps a second ----------
+const NC = 17, NB = NC + 1, NT = 1200, bodies = new Float32Array(NT * NB * 2 * 4), rings = [];
+const qmul = (a, b) => [a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1], a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0], a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3], a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+const qx = (a) => [Math.sin(a/2),0,0,Math.cos(a/2)], qy = (a) => [0,Math.sin(a/2),0,Math.cos(a/2)], qz = (a) => [0,0,Math.sin(a/2),Math.cos(a/2)];
+const CR = 34, SLOTZ = 104;
+// where each coin rests (x, z), first flight seconds, how far it swings toward us, and how it lands
+const REST = [[-58,60,.86,150,0],[-292,40,1.0,120,0],[-232,150,.74,300,0],[-172,20,1.1,40,0],[-118,150,.62,240,0],[-20,176,.9,330,0],[42,70,1.16,60,0],[104,165,.7,280,0],[150,30,1.06,40,0],[206,130,.84,260,0],[262,34,.96,90,0],[304,150,.78,220,0],[-318,215,.68,200,1],[232,232,.6,200,1],[-14,14,1.2,-20,0],[-205,88,1.12,60,0],[84,8,1.02,0,0]];
+const coin = REST.map(([x, z, T1, zz, roll], i) => ({ x, z, T1, zz, roll, x0: rr(-46, 46), y0: rr(90, 210), z0: rr(0, 50), th0: rr(0, 3), w: rr(9, 17) * (rnd() < .5 ? -1 : 1), ps: rr(0, TAU), pw: rr(-2, 2), rest: [0,.0,.42,0,0,.34,0,0,0,.38,0,0,0,0,0,0,0][i], d: rnd() * .3, tw: rr(4, 9.5) * (rnd() < .3 ? -1 : 1), a: 1.22 + rnd() * .03 }));
+const G = 2500;
+function coinPose(c, i, t) {
+  if (i === 0 && t < .6) { const s = Math.max(t, -.1), y = 640 - 620*s - .5*3900*s*s, turn = Math.PI * 3 * (1 - clamp(s / .27)) ; return { p: [mix(16, 0, smooth(0, .25, s)), y, SLOTZ + 6], q: qmul(qz(.35 * (1 - smooth(0, .25, s))), qx(turn + .1)), a: t < .42 ? 1 : 0 }; }
+  const s = t - c.a; if (s < 0) return { p: [c.x0, c.y0, c.z0], q: qx(0), a: 0 };
+  const go = 1 - Math.exp(-s * 2.1), end = 1 - Math.exp(-1.72 * 2.1), k = Math.min(1, go / end);
+  let x = mix(c.x0, c.x, k), z = mix(c.z0, c.z, k) + c.zz * Math.sin(Math.PI * clamp(s / c.T1)) * .9, y;
+  const T = [c.T1, c.T1 * .36, c.T1 * .17], vy0 = (G * c.T1 * c.T1 / 2 - c.y0) / c.T1;
+  let lift = 0; if (s < T[0]) lift = c.y0 + vy0 * s - G/2 * s * s; else { let u = s - T[0]; for (const T2 of [T[1], T[2]]) { if (u < T2) { lift = G/2 * u * (T2 - u); break; } u -= T2; } }
+  let th, ps = c.ps + c.pw * s, sp = 0;
+  const at = c.th0 + c.w * c.T1, near = Math.round(at / Math.PI) * Math.PI;
+  if (c.roll) { const m = smooth(0, c.T1, s), tip = smooth(1.12, 1.55, s); th = mix(c.th0 + c.w * Math.min(s, c.T1), Math.PI / 2 + Math.round(at / Math.PI) * Math.PI, m); th += (tip * tip) * (Math.PI/2 - .0) + Math.sin(clamp((s - 1.55) / .2) * Math.PI) * .1; ps = mix(c.ps * .15, 0, m) + .25 * tip; sp = -x / CR; }
+  else if (s < c.T1) th = c.th0 + c.w * s;
+  else { const u = s - c.T1; th = near + c.rest * smooth(0, .5, u) + (at - near) * Math.exp(-3.4 * u) * Math.cos(u * 7) ; ps += 9 * (1 - Math.exp(-2.4 * u)); }
+  y = Math.max(0, lift) + Math.abs(Math.sin(th)) * CR * (s < c.T1 ? smooth(0, .3, s) : 1) + 3;
+  let a = smooth(0, .04, s);
+  const e0 = clamp((t - 2.92 - c.d) / .66), e = Math.pow(e0, 2.5);
+  if (e0 > 0) { const ox = x, oy = y - 125, oz = z, an = c.tw * Math.pow(e0, 1.7), f = 1 - e; x = (ox * Math.cos(an) + oz * Math.sin(an)) * f; z = (oz * Math.cos(an) - ox * Math.sin(an)) * f; y = 125 + oy * f + 210 * Math.sin(Math.PI * Math.pow(e0, 1.5)) * (1 - e0 * .3); th += e0 * e0 * 5; a = 1 - smooth(.62, .86, e0); }
+  return { p: [x, y, z], q: qmul(qmul(qy(ps), qx(-Math.PI/2 + th)), qz(sp)), a };
+}
+coin.forEach((c) => { const s = c.T1, k = (1 - Math.exp(-s * 2.1)) / (1 - Math.exp(-1.72 * 2.1)); rings.push([mix(c.x0, c.x, k), mix(c.z0, c.z, k), c.a + s, .32]); });
+rings.push([0, 0, .37, .35], [30, 0, HIT + .015, 1.6], [30, 0, HIT + .11, .7], [0, 0, 3.84, .55]);
+// head x, head y, angle in degrees, the time, and the ease into it
+const MK = [[.66,500,300,-46],[.93,206,428,-56],[1.06,226,478,-73],[1.2,152,290,-34],[1.3,176,330,-42],[1.5,206,352,-47],[1.8,232,356,-48],[2.4,640,300,-40]];
+function malletPose(t) {
+  let i = 0; while (i < MK.length - 2 && t > MK[i+1][0]) i++;
+  const a = MK[i], b = MK[i+1]; let k = clamp((t - a[0]) / (b[0] - a[0]));
+  k = i === 0 ? 1 - Math.pow(1 - k, 2.4) : i === 1 ? k*k*(3-2*k) : i === 2 ? Math.pow(k, 2.6) : i === 3 ? 1 - Math.pow(1-k, 2) : i === 6 ? k*k*k : k*k*(3-2*k);
+  const bow = i === 2 ? Math.sin(Math.PI * k) * -14 : 0;
+  return { p: [mix(a[1], b[1], k) + bow, mix(a[2], b[2], k) + (i === 2 ? Math.sin(Math.PI * k) * 26 : 0), 34], q: qz(mix(a[3], b[3], k) * Math.PI / 180), a: t > .66 && t < 2.42 ? 1 : 0 };
+}
+for (let b = 0; b < NB; b++) for (let n = 0; n < NT; n++) { const t = n / 240 - .1, o = b < NC ? coinPose(coin[b], b, t) : malletPose(t); bodies.set([...o.p, o.a], (b * 2 * NT + n) * 4); bodies.set(o.q, ((b * 2 + 1) * NT + n) * 4); }
+
+// ---------- the points ----------
+// layout, 16 floats: position 3 + id, normal 3 + size, colour 3 + spare, random 4
+const mk = (n) => ({ d: new Float32Array(n * 16), n: 0 });
+const put = (b, p, id, nn, size, c, ex) => { b.d.set([p[0], p[1], p[2], id, nn[0], nn[1], nn[2], size, c[0], c[1], c[2], ex, rnd(), rnd(), rnd(), rnd()], b.n++ * 16); };
+const mul = (c, k) => [c[0]*k, c[1]*k, c[2]*k];
+const POTN = 270000, pot = mk(POTN);
+const EMBER = [1, .30, .055], AMBER = [1, .47, .10], GOLD = [1, .72, .27], CREAM = [1, .84, .52];
+// a coarse grid of starting points, so each point of the pot joins a stream that begins beside it
+const cell = 48, grid = new Map(), key = (x, y, z) => Math.floor(x/cell) * 10007 + Math.floor(y/cell) * 101 + Math.floor(z/cell);
+starts.forEach((s, i) => { const k = key(...s); grid.has(k) ? grid.get(k).push(i) : grid.set(k, [i]); });
+function nearest(x, y, z) { let best = 1e9, id = 0; for (let a = -1; a < 2; a++) for (let b = -1; b < 2; b++) for (let c = -1; c < 2; c++) { const l = grid.get(key(x + a*cell, y + b*cell, z + c*cell)); if (l) for (const i of l) { const s = starts[i], d = (s[0]-x)**2 + (s[1]-y)**2 + (s[2]-z)**2; if (d < best) { best = d; id = i; } } } return id; }
+while (pot.n < POTN) {
+  const lip = pot.n < 9000; let x, y, z, q, ph;
+  if (lip) { // the raised rim of the slot
+    const a = rnd() * TAU, st = SLOT.half - SLOT.h, h = SLOT.h + .6 + Math.abs(gauss()) * 1.1; let px, py; const per = rnd() * (4*st + TAU*h);
+    if (per < 4*st) { px = rr(-st, st); py = (rnd() < .5 ? -1 : 1) * h; } else { px = Math.cos(a)*h; py = Math.sin(a)*h; px += Math.sign(px) * st; }
+    y = SLOT.y + py / 1.35; let i = 0; while (prof[i+1][1] < y || prof[i+1][0] < 40 && i < 200) i++; const f = clamp((y - prof[i][1]) / (prof[i+1][1] - prof[i][1] || 1)); const r = mix(prof[i][0], prof[i+1][0], f), l = Math.hypot(prof[i+1][0]-prof[i][0], prof[i+1][1]-prof[i][1]);
+    q = { r: r + 2.5, y, nr: (prof[i+1][1]-prof[i][1])/l, ny: -(prof[i+1][0]-prof[i][0])/l }; ph = Math.asin(clamp(px / r, -1, 1));
+  } else { q = onProfile(rnd() * total); ph = rnd() * TAU; }
+  x = Math.sin(ph) * q.r; z = Math.cos(ph) * q.r; y = q.y;
+  if (!lip && slotDist(x, y, z) < 1) continue;
+  let c = [EMBER, AMBER][rnd() < .42 ? 1 : 0], b = rr(.55, 1.1), size = rr(1.1, 1.9);
+  if (lip) { c = CREAM; b = 1.35; size = 1.5; }
+  else {
+    const sd = slotDist(x, y, z); if (sd < 9) b *= .5; // a dark moat makes the lip stand out
+    const v = y - 134, N = 18, a = ph * N / TAU, tri = Math.abs((a - Math.floor(a)) * 2 - 1); // the painted band
+    if (Math.abs(v) < 34) {
+      const zig = Math.abs(v - (tri - .5) * 34), da = (a - Math.floor(a) - .5) * 57, up = Math.hypot(da, (v + 1 - 12) * 1.0), da2 = (a + .5 - Math.floor(a + .5) - .5) * 57, dn = Math.hypot(da2, v + 12);
+      if (Math.abs(Math.abs(v) - 29) < 2.6 || zig < 2.9 || up < 4.6 || dn < 4.6) { c = CREAM; b = 1.75; size = 1.6; } else b *= .42;
+    }
+    if (Math.abs(y - 197) < 1.8 && Math.abs(((ph * 30 / TAU) % 1 + 1) % 1 - .5) < .22) { c = GOLD; b = 1.7; }
+    if (y > 268 && y < 279) b *= .5;
+  }
+  const depth = lip ? 0 : -Math.abs(gauss()) * 2.2, k = nearest(x, y, z), n = [Math.sin(ph) * q.nr, q.ny, Math.cos(ph) * q.nr];
+  put(pot, [x + n[0]*depth, Math.max(0, y + n[1]*depth), z + n[2]*depth], k, n, size, mul(c, b), 0);
+}
+const PC = 5200, MN = 46000, rigid = mk(NC * PC + MN);
+for (let i = 0; i < NC; i++) for (let j = 0; j < PC; j++) {
+  const u = rnd(), a = rnd() * TAU, f = rnd() < .5 ? 1 : -1; let r, z = f * 3.2, n = [0, 0, f], c = GOLD, b = 1, s = 1.5;
+  if (u < .20) { r = CR; z = rr(-3.4, 3.4); n = [Math.cos(a), Math.sin(a), 0]; c = GOLD; b = 1.25; }
+  else if (u < .48) { r = CR * rr(.87, 1); c = CREAM; b = 1.5; n = [Math.cos(a)*.25, Math.sin(a)*.25, f]; }
+  else if (u < .60) { r = CR * (.74 + gauss() * .012); c = GOLD; b = 1.3; }
+  else if (u < .84) { r = CR * (.16 + .4 * Math.abs(Math.cos(a * 3))) + gauss() * .5; c = CREAM; b = 1.5; }
+  else { r = CR * .86 * Math.sqrt(rnd()); c = AMBER; b = .55; }
+  put(rigid, [Math.cos(a) * r, Math.sin(a) * r, z], i, n, s, mul(c, b), 0);
+}
+const ICE = [.62, .82, 1], STEEL = [.34, .58, 1];
+for (let j = 0; j < MN; j++) {
+  const u = rnd(), a = rnd() * TAU, L = 57, R = 39; let p, n, c = STEEL, b = .8, s = 1.6;
+  if (u < .54) { let y = rr(-L, L), g = 1; const e = L - Math.abs(y); if (rnd() < .25) { y = Math.sign(y) * (L - Math.abs(gauss()) * 2.5); } const bulge = R + 3 * Math.cos(y / L * 1.4), band = Math.abs(Math.abs(y) - 38) < 3.4; if (band || e < 4) { c = ICE; g = 1.7; } else g *= .5 + .7 * Math.pow(Math.abs(Math.sin(a * 11 + Math.sin(y * .06) * 1.3)), 4); p = [Math.cos(a)*bulge, y, Math.sin(a)*bulge]; n = [Math.cos(a), 0, Math.sin(a)]; b = g; }
+  else if (u < .72) { const f = rnd() < .5 ? 1 : -1, r = R * (rnd() < .4 ? rr(.93, 1.02) : Math.sqrt(rnd())); p = [Math.cos(a)*r, f*L, Math.sin(a)*r]; n = [0, f, 0]; c = ICE; b = .6 + .6 * Math.pow(Math.abs(Math.sin(r * .42)), 3); }
+  else { const x = rnd() < .06 ? rr(-56, -38) : rr(36, 560), r = 10 + Math.max(0, (x - 60)) * .006; p = [x, Math.cos(a)*r, Math.sin(a)*r]; n = [0, Math.cos(a), Math.sin(a)]; b = 1; c = rnd() < .3 ? ICE : STEEL; }
+  put(rigid, p, NC, n, s, mul(c, b), 1);
+}
+const TN = 120000, table = mk(TN), ZB = -58;
+for (let j = 0; j < TN; j++) { const edge = j < 9000, z = edge ? ZB + Math.abs(gauss()) * 1.6 : ZB + 840 * Math.pow(rnd(), 1.12), hw = 470 - Math.max(0, z) * .12; put(table, [rr(-hw, hw), 0, z], 0, [0, 1, 0], rr(1.2, 2), mul([.16, .34, .95], edge ? .8 : rr(.35, 1)), edge ? 1 : 0); }
+const SN = 16000, sparks = mk(SN);
+for (let j = 0; j < SN; j++) { const k = Math.floor(Math.pow(rnd(), 1.3) * 420); let a = k * 2.399963, el = Math.sin(k * 91.7) , sp = 500 + 1500 * Math.abs(Math.sin(k * 12.9898 + 4)); const q = Math.sqrt(1 - el*el*.55); put(sparks, [Math.cos(a)*q, Math.sin(a)*q*.9 + .32, el * .7], k, [0,0,0], rr(1.3, 2.2), mul(k % 7 === 0 ? ICE : k % 3 ? GOLD : CREAM, 1.3), sp); }
+
+// ---------- shaders ----------
+const LIB = `#version 300 es
+precision highp float; precision highp sampler2D;
+layout(location=0) in vec4 aP; layout(location=1) in vec4 aN; layout(location=2) in vec4 aC; layout(location=3) in vec4 aR;
+uniform float T, mirror; uniform vec2 cam; uniform sampler2D paths, bodies; uniform vec4 rings[${NC + 4}];
+out vec3 vC; out float vS;
+const float TAU = 6.2831853, HIT = 1.2; const vec3 IMP = vec3(118., 238., 34.);
+vec3 qrot(vec4 q, vec3 v){ return v + 2.*cross(q.xyz, cross(q.xyz, v) + q.w*v); }
+mat2 rot(float a){ float c=cos(a), s=sin(a); return mat2(c, -s, s, c); }
+vec3 view(vec3 p){ p.xz = rot(-cam.x)*p.xz; float c=cos(cam.y), s=sin(cam.y); return vec3(p.x, p.y*c - p.z*s, p.y*s + p.z*c); }
+// place a point, soften it by its distance from the plane in focus, and quieten the label and caption areas
+void place(vec3 p, float size, vec3 col, float calm){
+  p.y *= mirror; vec3 v = view(p); float s = 1900./max(300., 1900. - v.z); vec2 px = vec2(360. + v.x*s, 940. - v.y*s);
+  float coc = max(0., abs(v.z - 60.) - 90.)*.011, r = size*s*1.5, R = min(r + coc*1.5, 26.);
+  float lab = smoothstep(500., 420., px.x)*smoothstep(300., 235., px.y), cap = smoothstep(985., 1015., px.y)*smoothstep(1125., 1095., px.y);
+  col *= mix(1., .16, calm*max(lab, cap)); if (mirror < 0.) col *= .17*exp(-max(0., -p.y)*.021)*2.2*smoothstep(-215., -120., p.y);
+  gl_Position = vec4(px.x/360. - 1., 1. - px.y/640., 0., 1.); gl_PointSize = R*1.5; vS = clamp(coc*.35, 0., 1.);
+  vC = col*pow(r/R, 1.75);
+  if (dot(col, col) < 1e-6) gl_Position = vec4(9., 9., 9., 1.);
+}
+// the whole pot rocks on its foot, squashes and settles
+vec3 body(vec3 p){
+  float a = max(0., T - .33), k = exp(-a*9.)*sin(a*21.)*step(.33, T); float b = max(0., T - 3.82), m = exp(-b*8.)*sin(b*27.)*step(3.82, T);
+  float sq = 1. - k*.075 - m*.085; p.y *= sq; p.xz /= sqrt(sq); float an = exp(-a*8.)*sin(max(0., a - .03)*17.)*step(.36, T)*.17; p.xy = rot(an)*p.xy; p.y += abs(sin(an))*30.; return p;
+}
+`;
+const VS_POT = LIB + `
+vec3 at(int k, float u){ float f = clamp(u, 0., 1.)*${NS - 1}.; int i = min(int(f), ${NS - 2}); return mix(texelFetch(paths, ivec2(i,k),0).xyz, texelFetch(paths, ivec2(i+1,k),0).xyz, f - float(i)); }
+float h1(float n){ return fract(sin(n*127.1)*43758.5453); }
+void main(){
+  int k = int(aP.w); float fk = aP.w; vec3 home = aP.xyz, n = aN.xyz; vec3 c0 = texelFetch(paths, ivec2(0,k),0).xyz;
+  float s = max(0., T - HIT - distance(home, IMP)/4200. - aR.w*.012), tau = .91*(1. - exp(-s*3.4)) + .09*clamp(s/2.4, 0., 1.);
+  float kind = h1(fk + 3.), lead = mix(.22, .72, h1(fk)), u = mix(lead, 1., pow(aR.x, .8));
+  // most ride a stream, some are loose dust
+  bool loose = aR.w > .9; float ui = tau*u; vec3 p = at(k, ui), tan = normalize(at(k, ui + .012) - p + vec3(1e-4));
+  vec3 A = normalize(cross(tan, vec3(.31,.2,.93))), B = cross(tan, A); float ta = pow(max(0., sin(3.14159*aR.x)), .6);
+  float strand = floor(aR.y*3.)/3.*TAU + (aR.z - .5)*1.1, wide = mix(1.6, 13., kind*kind)*(loose ? 6. : 1.)*(.3 + .7*ta);
+  float rad = wide*sqrt(fract(aR.z*7.31 + aR.y*3.7)), ang = loose ? aR.y*TAU : strand + ui*13.;
+  p += (home - c0)*exp(-ui*7.) + (A*cos(ang) + B*sin(ang))*rad*smoothstep(0., .4, tau);
+  p += vec3(sin(T*1.3 + p.y*.012 + fk), cos(T*1.1 + p.x*.011), sin(T + p.x*.01))*22.*smoothstep(.6, .95, tau); p.y = max(p.y, 2.);
+  // homeward, foot first, each point winding in
+  float h = home.y/318., st = 2.9 + h*.07 + aR.x*.31 + aR.y*.01, r0 = clamp((T - st)/.58, 0., 1.);
+  // five arms wind down round the pot, and each ends at the place its points came from
+  float az = atan(home.x, home.z), arm = (floor(az/TAU*5.) + .5)/5.*TAU, q0 = pow(r0, 1.5), wind = arm + (az - arm)*pow(r0, 3.) - 8.2*(1. - q0), rad1 = mix(350. + 40.*sin(arm*3.), mix(150., length(home.xz), pow(r0, 4.)), pow(r0, 1.1));
+  vec3 hel = vec3(sin(wind)*rad1, mix(mix(560. + 90.*sin(arm*2.), 190., pow(r0, 1.3)), home.y, pow(r0, 4.)), cos(wind)*rad1*mix(.75, 1., q0)); hel += (vec3(h1(fk + 21.), h1(fk + 33.), h1(fk + 47.)) - .5)*vec3(120., 150., 120.)*(1. - q0) + (aR.yzw - .5)*7.;
+  p = mix(p, hel, smoothstep(0., .42, r0)); p = mix(p, home, smoothstep(.76, 1., r0)); if (r0 >= 1.) p = home; p.y = max(p.y, 1.);
+  float away = clamp(length(p - home)/46., 0., 1.); if (s <= 0.) { away = 0.; p = home; }
+  vec3 hp = body(p); p = mix(hp, p, away); vec3 vn = view(n + vec3(0)); float nz = vn.z;
+  // lit from the upper left, with a bright outline, and a shimmer that goes round once in the loop
+  float face = smoothstep(-.02, .12, nz), lam = max(0., dot(vn, normalize(vec3(-.5,.62,.6)))), rim = pow(1. - clamp(nz, 0., 1.), 2.6);
+  float ph = atan(n.x, n.z), sh = pow(.5 + .5*cos(ph + 1.9 + home.y*.006 - T/4.5*TAU), 7.);
+  float tw = .8 + .35*sin(TAU*(aR.z*9. + floor(1. + aR.x*5.)*T/4.5));
+  vec3 solid = aC.rgb*face*(.15 + .72*lam*lam + 1.15*rim + 1.05*sh)*tw*.52;
+  float cr = length(aC.rgb), heat = exp(-s*3.4); vec3 fire = mix(vec3(1.,.21,.03), vec3(1.,.46,.1), h1(fk+9.)); fire = mix(fire, vec3(1.,.74,.32), step(.8, h1(fk + 5.))*.9); fire = mix(fire, vec3(1.,.82,.5), heat*.7);
+  vec3 gas = fire*(loose ? .2 : mix(.95, .34, kind))*(.55 + .45*ta)*(.8 + 1.3*heat)*mix(1., tw, .6); gas *= mix(1., .82, smoothstep(1.9, 2.9, T)); gas *= 1. - .35*smoothstep(.2, .6, r0);
+  float lock = T - st - .58; vec3 col = mix(solid, gas, away) + aC.rgb*face*step(0., lock)*step(HIT, T)*exp(-max(0.,lock)*9.)*.55;
+  col += aC.rgb*face*(1. - away)*exp(-pow((home.y - 236.)/40., 2.))*exp(-pow((T - .3)/.05, 2.))*.5*step(0., n.z);
+  // coins and mallet hide what is behind them
+  if (mirror > 0. && (T < .4 || s > 0.)) { vec3 dir = vec3(sin(cam.x)*cos(cam.y), sin(cam.y), cos(cam.x)*cos(cam.y)); int row = clamp(int((T + .1)*240. + .5), 0, ${NT - 1});
+    for (int b = 0; b < (T < .4 ? 1 : ${NC}); b++) { vec4 P = texelFetch(bodies, ivec2(row, b*2), 0); if (P.w < .5) continue; vec3 nn = qrot(texelFetch(bodies, ivec2(row, b*2+1), 0), vec3(0,0,1)); float dn = dot(dir, nn); float l = dot(P.xyz - p, nn)/(abs(dn) < .05 ? .05 : dn); vec3 q = p + dir*l; if (l > 0. && length(q - P.xyz) < ${CR}. && (T > .6 || q.y > ${SLOT.y}.)) col *= .08; }
+    vec4 P = texelFetch(bodies, ivec2(row, ${NC * 2}), 0), Q = texelFetch(bodies, ivec2(row, ${NC * 2 + 1}), 0); vec3 l = qrot(vec4(-Q.xyz, Q.w), p + dir*(P.z - p.z)/dir.z - P.xyz); if (P.w > .5 && p.z < P.z + 400. && abs(l.y) < 57. && abs(l.x) < 40.) col *= .1; }
+  float sparkle = step(.985, aR.z)*away; place(p, mix(aN.w, aN.w*(loose ? .95 : 1.15) + sparkle*1.4, away), col*(1. + sparkle*1.5), away);
+}`;
+const VS_RIGID = LIB + `
+void main(){
+  int b = int(aP.w); float mal = aC.w; bool ghost = aR.x < (mal > .5 ? .22 : .12); float back = ghost ? aR.y*aR.y*(mal > .5 ? .085 : .07) : aR.y*(T < .5 ? .004 : .012), t = T - back;
+  float f = clamp((t + .1)*240., 0., ${NT - 2}.); int i = int(f); float m = f - float(i);
+  vec4 P = mix(texelFetch(bodies, ivec2(i,b*2),0), texelFetch(bodies, ivec2(i+1,b*2),0), m), Q = normalize(mix(texelFetch(bodies, ivec2(i,b*2+1),0), texelFetch(bodies, ivec2(i+1,b*2+1),0), m));
+  vec3 p = P.xyz + qrot(Q, aP.xyz), n = qrot(Q, aN.xyz), vn = view(n); float nz = vn.z;
+  float face = smoothstep(-.03, .1, nz), lam = max(0., dot(vn, normalize(vec3(-.45,.7,.55)))), rim = pow(1. - clamp(nz,0.,1.), 3.), spec = pow(max(0., dot(vn, normalize(vec3(-.2,.5,.84)))), 24.);
+  vec3 col = aC.rgb*face*(mal > .5 ? mix(.24, .5, step(HIT, T)) + .5*lam + .75*rim + .3*spec : .42 + .4*lam + .3*rim + 1.1*spec*step(T, 2.95))*P.w*mix(1., .62, smoothstep(3., 3.3, T));
+  if (ghost) col = aC.rgb*P.w*.3*(1. - aR.y)*smoothstep(0., 14., distance(P.xyz, texelFetch(bodies, ivec2(clamp(int((T+.1)*240.),0,${NT-1}), b*2),0).xyz));
+  if (b == 0 && T < .6) col *= 1.7;
+  if (b == 0 && T < .6 && p.y < ${SLOT.y}. - (p.z - ${SLOTZ}.)*.3) col *= 0.;
+  place(p, aN.w, col, mal > .5 ? 0. : .3);
+}`;
+const VS_TABLE = LIB + `
+uniform float glow;
+void main(){
+  vec3 p = aP.xyz; float w = 0., hot = 0.;
+  p.y = 1.3*sin(p.x*.009 + p.z*.052 + 1.3*sin(p.x*.013) - TAU*3.*T/4.5) + 1.0*sin(p.x*-.017 + p.z*.071 + 1.1*sin(p.x*.008 + 2.) + TAU*2.*T/4.5 + 1.) + .8*sin(p.x*.03 + p.z*.02 - TAU*T/4.5); float swell = p.y;
+  for (int i = 0; i < ${NC + 4}; i++) { float s = T - rings[i].z; if (s < 0. || s > 1.6) continue; float d = distance(p.xz, rings[i].xy), a = rings[i].w, big = step(.6, a), R = mix(150., 900., big)*(1. - exp(-s*2.4))/.9, wd = mix(11., 24., big) + s*22.; float g = exp(-pow((d - R)/wd, 2.))*a*exp(-s*mix(4.5, 2.1, big))*(1. - smoothstep(.45, .68, s)*step(3., rings[i].z)); w += g; hot += g*big*exp(-s*2.2); }
+  p.y = p.y*smoothstep(${ZB}., 40., p.z) + w*15.; float d = length(p.xz*vec2(1., .8));
+  vec3 col = aC.rgb*(.135*exp(swell*.5) + w*1.5); col = mix(col, vec3(1.,.62,.3)*w*1.1, clamp(hot*.9, 0., .85));
+  col += vec3(1.,.36,.08)*glow*exp(-d*.0095)*.3*aC.b;
+  col *= smoothstep(470., 300., abs(p.x)*(1. - p.z*.0001))*mix(1., .35, smoothstep(250., 760., p.z)); if (aC.w > .5) col *= 1.5;
+  if ((length(p.xz) < 62. || (abs(p.x) < 70. && p.z < 0.)) && glow > .5) col *= .04;
+  place(p, aN.w, col, .75);
+}`;
+const VS_SPARK = LIB + `
+void main(){
+  float s = T - HIT - aR.x*aR.x*.09; vec3 v = normalize(aP.xyz)*aC.w*(.85 + .3*fract(aP.w*.37)); float life = .35 + .55*fract(aP.w*.618);
+  vec3 p = IMP + v*(1. - exp(-s*3.6))/3.6*1.25 + vec3(0., -520.*s*s, 0.) + (aR.yzw - .5)*mix(1., 5., clamp(s*2., 0., 1.)); 
+  float a = step(0., s)*pow(clamp(1. - s/life, 0., 1.), 1.4)*(1. - aR.x*.75); if (p.y < 0.) { p.y = -p.y*.25; a *= .4; }
+  place(p, aN.w, aC.rgb*a*1.2, .8);
+}`;
+const FS_POINT = `#version 300 es
+precision highp float; in vec3 vC; in float vS; out vec4 o;
+void main(){ vec2 q = gl_PointCoord*2. - 1.; float d = dot(q, q); if (d > 1.) discard; o = vec4(vC*mix(exp(-d*2.2), (1. - d*d)*.75, vS), 1.); }`;
+const VS_FULL = `#version 300 es
+out vec2 uv; void main(){ uv = vec2(gl_VertexID & 1, gl_VertexID >> 1)*2.; gl_Position = vec4(uv*2. - 1., 0., 1.); }`;
+const FS_DOWN = `#version 300 es
+precision highp float; uniform sampler2D src; uniform vec2 px; in vec2 uv; out vec4 o;
+void main(){ vec3 c = texture(src, uv).rgb*4.; for (int i = 0; i < 4; i++) { vec2 d = vec2(i & 1, i >> 1)*2. - 1.; c += texture(src, uv + d*px).rgb*2.; c += texture(src, uv + (i < 2 ? vec2(d.x, 0.) : vec2(0., d.x))*px*2.).rgb; } o = vec4(c/16., 1.); }`;
+const FS_UP = `#version 300 es
+precision highp float; uniform sampler2D src; uniform vec2 px; uniform float k; in vec2 uv; out vec4 o;
+void main(){ vec3 c = texture(src, uv).rgb*4.; for (int i = 0; i < 4; i++) { vec2 d = vec2(i & 1, i >> 1)*2. - 1.; c += texture(src, uv + d*px).rgb; c += texture(src, uv + (i < 2 ? vec2(d.x, 0.) : vec2(0., d.x))*px).rgb*2.; } o = vec4(c/16.*k, 1.); }`;
+const FS_END = `#version 300 es
+precision highp float; uniform sampler2D src, bloom; uniform float flash; uniform vec2 at; in vec2 uv; out vec4 o;
+void main(){ vec3 c = texture(src, uv).rgb + texture(bloom, uv).rgb*.17; vec2 q = (uv - at)*vec2(720., 1280.); float d = length(q);
+  c += flash*(vec3(1.,.9,.7)*2.6*exp(-d*d/7600.) + vec3(1.,.5,.18)*.6*exp(-d/210.)); c += vec3(.006,.008,.015);
+  float L = max(c.r, max(c.g, c.b)); vec3 a = c/max(L, 1e-5)*(1. - exp(-L*1.25)), b = 1. - exp(-c*1.25); c = mix(a, b, .45);
+  c *= 1. - .28*smoothstep(.45, .95, length((uv - .5)*vec2(.95, 1.1))); c = pow(c, vec3(.88));
+  o = vec4(c + (fract(sin(dot(floor(gl_FragCoord.xy), vec2(12.9898, 78.233)))*43758.5453) - .5)/255., 1.); }`;
+function program(v, f) { const p = gl.createProgram(); for (const [k, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, f]]) { const h = gl.createShader(k); gl.shaderSource(h, s); gl.compileShader(h); if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(h)); gl.attachShader(p, h); } gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); const u = {}; return { p, u: (n) => n in u ? u[n] : u[n] = gl.getUniformLocation(p, n) }; }
+const vao = (b) => { const a = gl.createVertexArray(); gl.bindVertexArray(a); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, b.d, gl.STATIC_DRAW); for (let i = 0; i < 4; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 64, i * 16); } return a; };
+const LAYERS = [[table, VS_TABLE], [pot, VS_POT], [rigid, VS_RIGID], [sparks, VS_SPARK]].map(([b, v]) => ({ n: b.n, vao: vao(b), prog: program(v, FS_POINT) }));
+const down = program(VS_FULL, FS_DOWN), up = program(VS_FULL, FS_UP), fin = program(VS_FULL, FS_END), empty = gl.createVertexArray();
+const tex = (w, h, inner, data, filter) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, inner, w, h, 0, gl.RGBA, data ? gl.FLOAT : gl.HALF_FLOAT, data); for (const [a, b] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, a, b); return t; };
+const pathTex = tex(NS, NP, gl.RGBA32F, paths, gl.NEAREST), bodyTex = tex(NT, NB * 2, gl.RGBA32F, bodies, gl.NEAREST);
+const target = (w, h) => { const t = tex(w, h, gl.RGBA16F, null, gl.LINEAR), f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { t, f, w, h }; };
+const chain = [target(W, H)]; for (let i = 1; i < 7; i++) chain.push(target(W >> i, H >> i));
+
+// ---------- draw one moment ----------
+const bind = (unit, t) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); };
+const pass = (pr, to, src) => { gl.bindFramebuffer(gl.FRAMEBUFFER, to ? to.f : null); gl.viewport(0, 0, to ? to.w : W, to ? to.h : H); gl.useProgram(pr.p); bind(0, src.t); gl.uniform1i(pr.u("src"), 0); gl.uniform2f(pr.u("px"), 1 / src.w, 1 / src.h); };
+const ringData = new Float32Array(rings.flat());
+window.seek = (t) => {
+  const w = TAU * t / DUR, yaw = .075 * Math.sin(w), pitch = .278 + .03 * (1 - Math.cos(w)) * .5;
+  const glow = t < HIT ? 1 : Math.max(.12 + 1.9 * Math.exp(-(t - HIT) * 4), smooth(3.3, 3.95, t));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, chain[0].f); gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  bind(1, pathTex); bind(2, bodyTex);
+  LAYERS.forEach((L, i) => {
+    const u = L.prog.u; gl.useProgram(L.prog.p); gl.bindVertexArray(L.vao); gl.uniform1f(u("T"), t); gl.uniform2f(u("cam"), yaw, pitch); gl.uniform1i(u("paths"), 1); gl.uniform1i(u("bodies"), 2); gl.uniform1f(u("glow"), glow);
+    gl.uniform4fv(u("rings"), ringData);
+    for (const m of i === 1 || i === 2 ? [-1, 1] : [1]) { gl.uniform1f(u("mirror"), m); gl.drawArrays(gl.POINTS, 0, L.n); }
+  });
+  gl.disable(gl.BLEND); gl.bindVertexArray(empty);
+  for (let i = 1; i < chain.length; i++) { pass(down, chain[i], chain[i-1]); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+  gl.enable(gl.BLEND); for (let i = chain.length - 1; i > 1; i--) { pass(up, chain[i-1], chain[i]); gl.uniform1f(up.u("k"), .85); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+  gl.disable(gl.BLEND); pass(fin, null, chain[0]); bind(3, chain[1].t); gl.uniform1i(fin.u("bloom"), 3);
+  const s = t - HIT; gl.uniform1f(fin.u("flash"), s < 0 ? 0 : 2.3 * Math.exp(-s * 17)); gl.uniform2f(fin.u("at"), 478 / 720, 1 - 712 / 1280);
+  gl.drawArrays(gl.TRIANGLES, 0, 3); gl.finish();
+};
+window.seek(0);
+if (location.hash === "#play") { const go = (ms) => { window.seek(ms / 1000 % DUR); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script>
+</body>
+</html>

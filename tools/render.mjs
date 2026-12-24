@@ -6,6 +6,8 @@
 //   node tools/render.mjs full <style>          the clip at 1.5 times the size and 60 fps, out/full/<name>.mp4
 //   node tools/render.mjs fullframe <style> <sec>  one frame at 1.5 times the size, out/full/<name>-<sec>.png
 //
+// Add --gpu to draw with this machine's own graphics chip, much faster for the 3D styles.
+//
 // <style> is a folder name under styles/ (madhubani) or any folder in this repo that holds an index.html
 // (scenes/kite/gond). The page must expose window.seek(t), which draws the scene at t seconds from t alone
 // and may return a promise. It may also set window.DURATION (seconds, 4 when missing) and window.SHEET
@@ -14,9 +16,9 @@ import http from "node:http"; import fs from "node:fs"; import path from "node:p
 import puppeteer from "puppeteer";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const [cmd, style, at] = process.argv.slice(2);
+const GPU = process.argv.includes("--gpu"), [cmd, style, at] = process.argv.slice(2).filter((x) => x !== "--gpu");
 const COMMANDS = ["sheet", "frame", "clip", "full", "fullframe"];
-const usage = (why) => { console.error((why ? why + "\n" : "") + "Use node tools/render.mjs sheet|frame|clip|full|fullframe <style> [seconds]"); process.exit(1); };
+const usage = (why) => { console.error((why ? why + "\n" : "") + "Use node tools/render.mjs sheet|frame|clip|full|fullframe <style> [seconds] [--gpu]"); process.exit(1); };
 if (!COMMANDS.includes(cmd) || !style) usage();
 if (cmd.endsWith("frame") && !Number.isFinite(Number(at))) usage("frame needs the second to draw, for example 1.5");
 
@@ -42,8 +44,8 @@ const server = http.createServer((q, r) => {
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = "http://127.0.0.1:" + server.address().port, t0 = Date.now();
-// Software WebGL (SwiftShader), so the pages that draw with WebGL or three.js render the same on any machine, with or without a GPU.
-const browser = await puppeteer.launch({ headless: "shell", protocolTimeout: 900000, args: ["--hide-scrollbars", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] });
+// Software WebGL (SwiftShader), so the pages that draw with WebGL or three.js render the same on any machine, with or without a GPU. --gpu uses the real one instead.
+const browser = await puppeteer.launch({ headless: "shell", protocolTimeout: 900000, args: ["--hide-scrollbars", "--use-gl=angle", "--ignore-gpu-blocklist", ...(GPU ? (process.platform === "darwin" ? ["--use-angle=metal"] : []) : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])] });
 let bad = 0;
 try {
   // For full screen use a Short puts its own label on the left, so a page may drop a note that would sit there when CLEAN is set.

@@ -1,6 +1,6 @@
 # claude-animation-scenes
 
-Short animated scenes drawn as code by Claude. Two scenes and 19 styles so far, a pressure cooker in Indian folk art and a glass of chai in 17 animation styles. This is the free pack from my reels, the scene files, every prompt and the renderer, plus a Claude Code skill that runs the same method on a scene of your own.
+Short animated scenes drawn as code by Claude. Five scenes and 31 styles so far, a pressure cooker in Indian folk art, a glass of chai in 17 animation styles, and a piggy bank, an alarm clock and a flying umbrella in four styles each. This is the free pack from my reels, the scene files, every prompt and the renderer, plus a Claude Code skill that runs the same method on a scene of your own.
 
 <p>
   <img src="media/madhubani.jpg" alt="A pressure cooker whistling, drawn in Madhubani style" width="300">
@@ -17,11 +17,29 @@ A chai seller's kettle pours one glass of cutting chai, in 17 styles, from dark 
 
 The styles are `dark-pixel-grunge`, `stick-figure-story`, `paper-cutout-puppet`, `hd-pixel-sprite-3d`, `cardboard-diorama`, `minimal-counter-story`, `hand-puppet-theatre`, `whiteboard-explainer`, `pixel-art`, `limited-animation`, `low-poly-neon-3d`, `woodcut-print`, `sketchnote`, `coloured-shadow-puppetry`, `stop-motion-clay`, `silent-film`, `papercraft`. Each has its `PROMPT.md` and finished `index.html` under `styles/`, and the scene file is `examples/chai/SCENE.md`. The list of styles was inspired by a reel by Ash Harris. The scene, the prompts and the code are my own.
 
-Five of them draw with three.js, which sits in `tools/` under its MIT licence (`tools/THREE-LICENSE.txt`). The renderer uses software WebGL, so they render without a GPU, slowly. The heaviest, stop motion clay, takes a few minutes per frame on a laptop.
+Five of the chai styles draw with three.js, which sits in `tools/` under its MIT licence (`tools/THREE-LICENSE.txt`). The renderer uses software WebGL, so they render without a GPU, slowly. The heaviest, stop motion clay, takes a few minutes per frame on a laptop.
+
+## The piggy bank, the alarm clock and the umbrella, 12 styles
+
+Three scenes of 4.5 seconds, four styles each, from my three four-style reels.
+
+<img src="media/piggy-bank.jpg" alt="A clay piggy bank breaking in stone mosaic, embroidery, chalk and glowing particles" width="600">
+
+**The piggy bank that breaks**, `examples/piggy-bank/SCENE.md`. A mallet breaks a clay piggy bank the way each style's own material would break, then everything runs back together. The styles are `stone-mosaic`, `embroidery`, `living-chalkboard` and `glowing-particles`.
+
+<img src="media/alarm-clock.jpg" alt="An old alarm clock as an exploded teardown, a Greek vase painting, toy blocks and a pop-up book" width="600">
+
+**The alarm that gets snoozed four times**, `examples/alarm-clock/SCENE.md`. Each style is one snooze, with its own time on the dial and one impossible thing. The styles are `exploded-teardown`, `greek-vase`, `toy-blocks` and `popup-book`.
+
+<img src="media/umbrella.jpg" alt="A man carried up by a red umbrella in watercolour, a lit set, a 1920s poster and stained glass" width="600">
+
+**The umbrella that carries a man up**, `examples/umbrella/SCENE.md`. Each style is one leg of a single flight, so the four play one after another. The styles are `watercolour`, `lit-set`, `poster-1920s` and `stained-glass`.
+
+Five of the 12 draw with three.js, `stone-mosaic`, `exploded-teardown`, `toy-blocks`, `popup-book` and `lit-set`, and `glowing-particles` uses WebGL directly. Add `--gpu` to any renderer command to draw the 3D ones with your own graphics chip. Without it `exploded-teardown`, `toy-blocks`, `popup-book` and `lit-set` can take minutes per frame.
 
 ## What is in it
 
-- `examples/pressure-cooker/SCENE.md` and `examples/chai/SCENE.md` are the scene files. The frame, every object and a beat table timed to the hundredth of a second.
+- `examples/<scene>/SCENE.md` are the scene files. The frame, every object and a beat table timed to the hundredth of a second.
 - `styles/<style>/PROMPT.md` is each prompt, with the finished `index.html` beside it.
 - `tools/render.mjs` is the renderer. It turns a page into a check sheet, a single frame or an MP4.
 - `.claude/skills/animate-scene/SKILL.md` is the skill.
@@ -43,7 +61,7 @@ You need Claude Code, Node 20.11 or newer and ffmpeg.
 3. Let Claude check its own frames, a sheet of 12 moments each round, until it cannot name a fault.
 4. Render, frame by frame, so the clip is exact.
 
-Madhubani and Gond took nine rounds each. The 17 chai styles took between 4 and 12.
+Madhubani and Gond took nine rounds each. The 17 chai styles took between 4 and 12. The 12 newest took between 4 and 8.
 
 ## Renderer commands
 
@@ -52,6 +70,7 @@ node tools/render.mjs sheet madhubani        12 moments on one picture, out/madh
 node tools/render.mjs frame madhubani 1.9    one frame at full size, out/madhubani-1.9.png
 node tools/render.mjs clip madhubani         the clip at 720 x 1280 and 30 fps, out/madhubani.mp4
 node tools/render.mjs full madhubani         the clip at 1080 x 1920 and 60 fps, out/full/madhubani.mp4
+node tools/render.mjs clip toy-blocks --gpu  the same on your own graphics chip, much faster for 3D
 ```
 
 The style can be a folder name under `styles/` or the path to any folder in this repo with an `index.html` in it. The renderer blocks every network call and checks that the same moment always draws the same picture.

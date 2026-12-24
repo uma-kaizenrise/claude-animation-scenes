@@ -1,0 +1,5 @@
+# Stained glass
+
+Build the scene in examples/umbrella/SCENE.md as one animated page in this style.
+
+Leg four, the sun. A tall stained glass window filling the whole frame edge to edge, with light coming through it. Pieces of coloured glass with bubbles, streaks, uneven thickness and small colour shifts, held by dark lead lines with solder joints and round highlights. The whole picture, sky included, is cut into sensible glass pieces that follow the shapes. 0.00 to 0.90 he floats up into the frame from below against deep blue and grey cloud pieces, the glass dim. 0.90 to 2.40 the clouds part piece by piece, each pane tipping from grey to amber, and a big sun appears behind the umbrella. 2.40 to 4.50 light pours through, rays sweep across the panes, coloured light glows into the lead edges, the red umbrella lights up like a lamp and he hangs there, gently swinging, smiling. The strongest pictures are at 2.9 and at the end, which must work as a still. Movement keeps the lead lines crisp, pieces move with their lead. No religious figures or symbols.

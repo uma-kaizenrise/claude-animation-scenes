@@ -1,0 +1,314 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Greek vase</title>
+<style>html,body{margin:0;background:#a84c20;overflow:hidden}canvas{display:block;width:720px;height:1280px}svg{position:absolute;width:0;height:0}</style></head>
+<body>
+<svg><filter id="hand" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+<feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="2" seed="7" result="n"/>
+<feDisplacementMap in="SourceGraphic" in2="n" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script>
+// Black figure vase, 6.05 on the dial. Everything is drawn from t alone.
+const W = 720, H = 1280, K = 1.5, TAU = Math.PI * 2;
+const INK = "#1b1310", CREAM = "#efdcb2", RED = "#86281a", GROUND = 992;
+const out = document.getElementById("c").getContext("2d");
+const layer = () => { const c = document.createElement("canvas"); c.width = W * K; c.height = H * K; return c.getContext("2d"); };
+const paint = layer(), glaze = layer(), mask = layer();
+let g = paint;
+
+// ---------- maths ----------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const mix = (p, q, k) => [lerp(p[0], q[0], k), lerp(p[1], q[1], k)];
+const smooth = (t, a, b) => { const x = clamp((t - a) / (b - a)); return x * x * (3 - 2 * x); };
+const spring = (t, t0, freq, damp) => { const s = t - t0; return s <= 0 ? 0 : 1 - Math.exp(-damp * s) * (Math.cos(freq * s) + damp / freq * Math.sin(freq * s)); };
+const rot = (p, a) => [p[0] * Math.cos(a) - p[1] * Math.sin(a), p[0] * Math.sin(a) + p[1] * Math.cos(a)];
+const add = (p, q) => [p[0] + q[0], p[1] + q[1]];
+const rng = (s) => () => { s |= 0; s = s + 0x6D2B79F5 | 0; let x = Math.imul(s ^ s >>> 15, 1 | s); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; };
+const hash = (x, y, s) => { let h = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(s, 982451653) | 0; h = Math.imul(h ^ h >>> 13, 1274126177); return ((h ^ h >>> 16) >>> 0) / 4294967296; };
+const noise = (x, y, s) => { const i = Math.floor(x), j = Math.floor(y), u = x - i, v = y - j, a = u * u * (3 - 2 * u), b = v * v * (3 - 2 * v); return lerp(lerp(hash(i, j, s), hash(i + 1, j, s), a), lerp(hash(i, j + 1, s), hash(i + 1, j + 1, s), a), b); };
+
+// ---------- the pot itself, made once ----------
+const clay = layer(), crack = layer(), brush = layer();
+(function pot() {
+  const w = W * K, h = H * K, A = clay.createImageData(w, h), C = crack.createImageData(w, h), B = brush.createImageData(w, h), S = 74;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    const big = noise(x / 260, y / 300, 1) - .5, mid = noise(x / 60, y / 48, 2) - .5, wheel = noise(x / 420, y / 5, 3) - .5, grain = hash(x, y, 4) - .5, speck = noise(x / 3.2, y / 3.2, 5);
+    let v = big * 34 + mid * 15 + wheel * 13 + grain * 13; if (speck > .9) v -= (speck - .9) * 260;
+    A.data[i] = 205 + v; A.data[i + 1] = 101 + v * .8; A.data[i + 2] = 46 + v * .55; A.data[i + 3] = 255;
+    // crackle, the edges between scattered cells, stronger in patches
+    const ux = x + (noise(x / 26, y / 26, 8) - .5) * 26, uy = y + (noise(x / 26, y / 26, 9) - .5) * 26, cx = Math.floor(ux / S), cy = Math.floor(uy / S);
+    let f1 = 1e9, f2 = 1e9;
+    for (let a = -1; a < 2; a++) for (let b = -1; b < 2; b++) { const px = (cx + a + hash(cx + a, cy + b, 11)) * S - ux, py = (cy + b + hash(cx + a, cy + b, 12)) * S - uy, d = Math.sqrt(px * px + py * py); if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) f2 = d; }
+    const patch = clamp((noise(x / 210, y / 210, 13) - .32) * 2.4);
+    C.data[i] = 50; C.data[i + 1] = 18; C.data[i + 2] = 6; C.data[i + 3] = clamp(1 - (f2 - f1) / 2.6) * patch * 118;
+    // brush streaks inside the black
+    const st = noise(x / 130 + noise(x / 90, y / 90, 14) * 2, y / 5.5, 15), thin = noise(x / 170, y / 120, 16);
+    B.data[i] = 128; B.data[i + 1] = 58; B.data[i + 2] = 30; B.data[i + 3] = clamp((st - .48) * 1.7) * (30 + 105 * clamp((thin - .35) * 2));
+  }
+  clay.putImageData(A, 0, 0); crack.putImageData(C, 0, 0); brush.putImageData(B, 0, 0);
+})();
+
+// ---------- time ----------
+const HIT0 = .36, BEAT = .1333, STOP = 3.97, HITS = Math.floor((STOP - HIT0) / BEAT) + 1;
+const loud = (t) => t > STOP + .05 ? 0 : (.12 + .33 * smooth(t, .35, 1.35) + .55 * smooth(t, 1.35, 1.7) - .62 * smooth(t, 2.8, 3.8)) * (1 - smooth(t, STOP, STOP + .05));
+const HOPS = [[.5, .2, 5], [.76, .22, 9], [1.04, .24, 14], [1.32, .26, 21], [1.76, .3, 32], [2.1, .28, 27], [2.42, .26, 21], [2.72, .24, 14], [3, .22, 9], [3.28, .2, 5], [3.55, .16, 3]];
+const press = (t) => smooth(t, 3.89, 3.965) * (1 - .8 * spring(t, 4.09, 26, 13));
+function clockState(t) {
+  const L = loud(t); let y = 0, sq = 0, tilt = 0;
+  HOPS.forEach(([a, d, h], i) => {
+    const u = (t - a) / d; if (u > 0 && u < 1) { y -= h * 4 * u * (1 - u); tilt += (i % 2 ? 1 : -1) * h * .0026 * Math.sin(u * Math.PI); sq -= h * .0016 * Math.sin(u * Math.PI); }
+    const s = t - a - d; if (s > 0) sq += h * .0042 * Math.exp(-15 * s) * Math.cos(s * 30);
+    const pre = (t - a + .07) / .07; if (pre > 0 && pre < 1) sq += h * .002 * pre;
+  });
+  const start = t < .36 ? .22 : 0, A = L + start * smooth(t, -.2, .1);
+  const x = A * 9 * (Math.sin(t * 61) * .7 + Math.sin(t * 83 + 1) * .4), r = A * .035 * Math.sin(t * 71 + .6);
+  const P = press(t); sq += P * .1 - .05 * Math.max(0, spring(t, 4.09, 26, 13) - 1);
+  const tail = t > 4.22 ? .08 * Math.exp(-11 * (t - 4.22)) * Math.sin((t - 4.22) * 45) : 0;
+  return { L, x, y, sq, rot: tilt + r, P, tail };
+}
+// each stroke of the hammer sends a push outwards from the bells
+function push(x, y, t, L) {
+  if (L <= 0) return 0; const d = Math.hypot(x - 360, y - 530); let v = 0;
+  for (let k = 0; k < HITS; k++) { const s = t - HIT0 - k * BEAT; if (s < 0 || s > 1.3) continue; const e = (s * 980 - d) / 46; if (Math.abs(e) < 3) v += Math.exp(-e * e) * (1 - s * .4); }
+  return v * L;
+}
+
+// ---------- drawing by hand ----------
+const line = (pts, close) => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); if (close) g.closePath(); };
+function curve(pts, close) { // a smooth line through the points
+  g.beginPath(); const n = pts.length, at = (i) => close ? pts[(i + n) % n] : pts[clamp(i, 0, n - 1)]; g.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 0; i < (close ? n : n - 1); i++) { const a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2); g.bezierCurveTo(b[0] + (c[0] - a[0]) / 6, b[1] + (c[1] - a[1]) / 6, c[0] - (d[0] - b[0]) / 6, c[1] - (d[1] - b[1]) / 6, c[0], c[1]); }
+  if (close) g.closePath();
+}
+const cutting = (f) => { g.save(); g.globalCompositeOperation = "destination-out"; g.strokeStyle = g.fillStyle = "#000"; g.lineCap = g.lineJoin = "round"; f(); g.restore(); };
+const incise = (w = 1.8) => cutting(() => { g.lineWidth = w; g.stroke(); });      // scratch through to the clay
+const body = (col, edge = 5) => { if (edge) incise(edge); g.fillStyle = col; g.fill(); }; // a shape with a clay contour round it
+const ink = (col, w) => { g.lineCap = g.lineJoin = "round"; g.strokeStyle = col; g.lineWidth = w; g.stroke(); };
+const disc = (x, y, r) => { g.beginPath(); g.arc(x, y, r, 0, TAU); };
+const dot = (x, y, r, col) => { disc(x, y, r); g.fillStyle = col; g.fill(); };
+function limb(a, b, wa, wb, col, bulge = 0) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1, n = [-dy / l, dx / l], m = mix(a, b, .38), wm = (wa + wb) / 2 + bulge;
+  curve([[a[0] - dx / l * wa * .5, a[1] - dy / l * wa * .5], [a[0] + n[0] * wa, a[1] + n[1] * wa], [m[0] + n[0] * wm, m[1] + n[1] * wm], [b[0] + n[0] * wb, b[1] + n[1] * wb], [b[0] + dx / l * wb * .7, b[1] + dy / l * wb * .7], [b[0] - n[0] * wb, b[1] - n[1] * wb], [m[0] - n[0] * wm, m[1] - n[1] * wm], [a[0] - n[0] * wa, a[1] - n[1] * wa]], true); body(col);
+}
+// two bones, side goes smoothly from 1 to minus 1 as the elbow swings round towards us
+function joint(a, b, l1, l2, side) {
+  let dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1; const D = Math.min(d, l1 + l2 - .5); b = [a[0] + dx / d * D, a[1] + dy / d * D]; dx /= d; dy /= d;
+  const m = (D * D + l1 * l1 - l2 * l2) / (2 * D), h = Math.sqrt(Math.max(0, l1 * l1 - m * m)) * side; return [[a[0] + dx * m - dy * h, a[1] + dy * m + dx * h], b];
+}
+
+// ---------- pattern bands ----------
+const bandAt = (y0, bow, t, L, amp) => (a, b) => { const x = 360 + 430 * Math.sin((a - 360) / 430), q = (x - 360) / 360, y = y0 + b + bow * q * q, m = Math.sqrt(Math.abs(x - 360) ** 2 + 900) * .92, v = push(360, 530 + 190 + m, t, L), w = push(360, 530 + 190 + m + 62, t, L);
+  return [x + Math.sign(q) * (v - w) * 7 * Math.min(1, Math.abs(q) * 6), y + (v - w) * amp]; };
+const run = (f, pts) => { const o = []; for (let i = 0; i < pts.length - 1; i++) { const n = Math.max(1, Math.ceil(Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) / 9)); for (let k = 0; k < n; k++) o.push(f(...mix(pts[i], pts[i + 1], k / n))); } o.push(f(...pts[pts.length - 1])); return o; };
+function keyBand(f, h) {
+  const u = 51, s = -90, e = 820;
+  for (const y of [-11, h + 11]) { line(run(f, [[s, y], [e, y]])); ink(INK, 5); }
+  line(run(f, [[s, h], [e, h]])); ink(INK, 5.4);
+  for (let a = s + 12; a < e; a += u) { line(run(f, [[a, h], [a, 0], [a + u * .78, 0], [a + u * .78, h * .69], [a + u * .28, h * .69], [a + u * .28, h * .35], [a + u * .52, h * .35]])); g.lineCap = "butt"; g.lineJoin = "miter"; g.strokeStyle = INK; g.lineWidth = 5.4; g.stroke(); }
+}
+function bands(t, L) {
+  const top = bandAt(43, 9, t, L, -13), low = bandAt(1152, -9, t, L, 13);
+  for (let a = -96, i = 0; a < 820; a += 23, i++) { const p = []; for (let k = 0; k <= 8; k++) { const an = Math.PI * k / 8; p.push(top(a + 10 - Math.cos(an) * 9, -32 + Math.sin(an) * 12)); } line([top(a + 1, -80), ...p, top(a + 19, -80)], true); g.fillStyle = i % 2 ? RED : INK; g.fill(); }
+  keyBand(top, 46); keyBand(low, 46);
+  for (let a = -96; a < 820; a += 45) { line([low(a, 150), low(a + 15, 104), low(a + 22, 72), low(a + 29, 104), low(a + 45, 150)], true); g.fillStyle = INK; g.fill(); line([low(a + 45, 150), low(a + 44.4, 100), low(a + 45.6, 100)], true); ink(RED, 3); }
+}
+
+// ---------- sprays of leaves at the sides ----------
+function spray(dir, t, wind, L) {
+  g.save(); g.translate(360, 0); g.scale(dir, 1);
+  const pts = []; for (let k = 0; k <= 12; k++) { const u = k / 12, sway = wind * u * u; pts.push([350 - 34 * Math.sin(u * 2.7) - 100 * u * u + sway * 78 + Math.sin(u * 5 - t * 21) * wind * 7 * u, 268 + 268 * u - sway * 40]); }
+  curve(pts); ink(INK, 3.4);
+  for (let k = 1; k <= 12; k++) { const p = pts[k], q = pts[k - 1], a = Math.atan2(p[1] - q[1], p[0] - q[0]); for (const s of k === 12 ? [0] : [-1, 1]) {
+    const b = a + s * (.85 - wind * .3) + wind * .28 * Math.sin(t * 34 + k * 1.7 + s) - wind * .3, l = 31 - k * .6, e = add(p, [Math.cos(b) * l, Math.sin(b) * l]), n = [-Math.sin(b) * 7, Math.cos(b) * 7], m = mix(p, e, .45);
+    curve([p, add(m, n), e, add(m, [-n[0], -n[1]])], true); body(k % 4 === 2 ? RED : INK, 3); line([mix(p, e, .25), mix(p, e, .8)]); incise(1.2);
+  } if (k % 3 === 0) dot(p[0] - 15, p[1] + 14, 4, CREAM); }
+  g.restore();
+}
+// rings of short brush strokes, one for each stroke of the hammer
+function rings(t, L) {
+  for (let k = 0; k < HITS; k++) { const s = t - HIT0 - k * BEAT; if (s < 0) continue; const r = 96 + s * 640; if (r > 345) continue; const fade = smooth(r, 96, 130) * (1 - smooth(r, 235, 345)) * clamp(L * 1.25);
+    if (fade < .03) continue; const n = 34; for (let i = 0; i < n; i++) { const a = -Math.PI * 1.09 + Math.PI * 1.18 * (i + .5 * (k % 2)) / (n - 1), w = .036, rr = r * (1 + .02 * Math.sin(i * 2.3 + k)); if (530 + Math.sin(a) * rr < 262) continue; g.beginPath(); g.arc(360, 530, rr, a - w, a + w); g.globalAlpha = fade * .85; ink(i % 5 === 2 ? RED : INK, 2.5 + 5 * fade); } }
+  g.globalAlpha = 1;
+}
+
+// ---------- the clock and its table ----------
+const spots = {}; // places where a flake of glaze can jump off, filled in while drawing
+const mark = (name, p) => { const m = g.getTransform(); spots[name] = [(m.a * p[0] + m.c * p[1] + m.e) / K, (m.b * p[0] + m.d * p[1] + m.f) / K]; };
+function table(t, c) {
+  let dip = 0; HOPS.forEach(([a, d, h]) => { const s = t - a - d; if (s > 0) dip += h * .22 * Math.exp(-16 * s) * Math.cos(s * 34); }); dip += c.P * 4;
+  const sh = c.L * 2.4 * Math.sin(t * 77);
+  for (const [x, s] of [[238, -1], [482, 1], [360, 0]]) {
+    const hip = x + sh; curve([[hip - 15, 940 + dip], [hip - 11 + s * 5, 957], [x - 7 + s * 10, 974], [x - 13 + s * 13, 984], [x - 17 + s * 13, 991], [x + 17 + s * 13, 991], [x + 13 + s * 13, 982], [x + 7 + s * 10, 973], [hip + 11 + s * 5, 957], [hip + 15, 940 + dip]], true); body(INK, 4);
+    for (const q of [-6, 1, 8]) { line([[x + q + s * 13, 983], [x + q + s * 13, 990]]); incise(1.6); } curve([[x - 9 + s * 10, 971], [x + s * 10, 974], [x + 9 + s * 10, 971]]); incise(1.6);
+  }
+  g.beginPath(); g.roundRect(204 + sh, 931 + dip, 312, 17, 4); body(INK, 5); g.beginPath(); g.rect(212 + sh, 937 + dip, 296, 5); g.fillStyle = RED; g.fill(); for (let x = 220; x < 508; x += 12) dot(x + sh, 939.5 + dip, 1.7, CREAM);
+  mark("table0", [262, 940 + dip]); mark("table1", [452, 940 + dip]);
+}
+function clock(t, c) {
+  g.save(); g.translate(360 + c.x, 930 + c.y); g.rotate(c.rot); const swell = 1 + .035 * c.L * Math.max(0, Math.sin((t - HIT0) / BEAT * TAU)); g.scale((1 + c.sq * .75) * swell, (1 - c.sq) * swell); g.translate(-360, -930);
+  // feet, splayed lion paws
+  for (const s of [-1, 1]) { const X = (v) => 360 + s * v; curve([[X(72), 850], [X(112), 836], [X(124), 878], [X(134), 908], [X(152), 921], [X(148), 930], [X(108), 930], [X(100), 905]], true); body(INK, 5); for (const q of [120, 129, 138]) { line([[X(q), 920], [X(q + 1), 928]]); incise(1.7); } curve([[X(101), 900], [X(114), 903], [X(126), 897]]); incise(1.8); }
+  // carry loop, behind the bells
+  curve([[282, 520], [298, 486], [330, 470], [360, 466], [390, 470], [422, 486], [438, 520]]); incise(17); curve([[282, 520], [298, 486], [330, 470], [360, 466], [390, 470], [422, 486], [438, 520]]); ink(INK, 11); curve([[290, 505], [303, 487], [332, 471], [360, 467], [388, 471], [417, 487], [430, 505]]); incise(1.6);
+  // hammer
+  const live = t > HIT0 && t < STOP + .02, ph = (t - HIT0) / BEAT * Math.PI, ham = live ? Math.sign(Math.cos(ph)) * Math.pow(Math.abs(Math.cos(ph)), .6) * .4 : t <= HIT0 ? .05 * Math.sin(t * 60) : .02;
+  g.save(); g.translate(360, 562); g.rotate(ham); line([[0, 0], [0, -56]]); incise(11); line([[0, 0], [0, -56]]); ink(INK, 6); g.beginPath(); g.roundRect(-19, -77, 38, 24, 7); body(RED, 5); line([[-9, -74], [-9, -56]]); incise(1.6); line([[9, -74], [9, -56]]); incise(1.6); g.restore();
+  // two bells, each kicked by its own strokes
+  for (const s of [-1, 1]) {
+    let kick = c.tail * (s > 0 ? 1 : .3); if (t > HIT0) for (let k = s > 0 ? 0 : 1; k < HITS; k += 2) { const q = t - HIT0 - k * BEAT; if (q > 0 && q < .5) kick += (.05 + .12 * c.L) * Math.exp(-13 * q) * Math.cos(q * 52) * (c.L > 0 ? 1 : 0); }
+    g.save(); g.translate(360 + s * 92, 562); g.scale(s, 1); g.rotate(.42 + kick);
+    line([[0, 8], [0, -22]]); incise(17); line([[0, 8], [0, -22]]); ink(INK, 12);
+    g.beginPath(); g.moveTo(-60, -16); g.bezierCurveTo(-58, -92, 58, -92, 60, -16); g.quadraticCurveTo(66, -8, 58, -6); g.lineTo(-58, -6); g.quadraticCurveTo(-66, -8, -60, -16); g.closePath(); body(INK, 5.5);
+    g.save(); g.clip(); g.beginPath(); g.moveTo(-62, -29); g.quadraticCurveTo(0, -21, 62, -29); g.lineTo(62, -19); g.quadraticCurveTo(0, -11, -62, -19); g.closePath(); g.fillStyle = RED; g.fill(); for (const y of [-30, -18]) { g.beginPath(); g.moveTo(-62, y); g.quadraticCurveTo(0, y + 8, 62, y); incise(1.8); }
+    for (let i = -3; i <= 3; i++) { g.beginPath(); g.moveTo(i * 5, -76); g.quadraticCurveTo(i * 14, -62, i * 17, -31 + 4 * (1 - i * i / 12)); incise(1.7); } g.restore();
+    disc(0, -78, 7.5); body(INK, 4); dot(0, -78, 2.6, CREAM); mark("bell" + (s > 0 ? 1 : 0), [26, -50]); g.restore();
+  }
+  // case
+  disc(360, 720, 165); body(INK, 6); disc(360, 720, 159); incise(1.8);
+  for (let i = 0; i < 44; i++) { const a = i / 44 * TAU, A = a - .052, B = a + .052, p = (r, q) => [360 + Math.cos(q) * r, 720 + Math.sin(q) * r]; line([p(152, A), p(139, A), p(134, a), p(139, B), p(152, B)], true); if (i % 2) { g.fillStyle = RED; g.fill(); } incise(1.5); }
+  disc(360, 720, 128); incise(2); dot(360, 720, 122, CREAM); disc(360, 720, 113); ink(INK, 1.6);
+  for (let i = 0; i < 8; i++) { const a = i / 8 * TAU + .2; mark("case" + i, [360 + Math.cos(a) * 145, 720 + Math.sin(a) * 145]); }
+  // dial, twelve painted wedges, hands at five past six
+  for (let i = 0; i < 12; i++) { g.save(); g.translate(360, 720); g.rotate(i / 12 * TAU); const big = i % 3 === 0; line([[big ? -6 : -3.5, -108], [big ? 6 : 3.5, -108], [big ? 3 : 1.8, big ? -84 : -92], [big ? -3 : -1.8, big ? -84 : -92]], true); g.fillStyle = big ? RED : INK; g.fill(); g.restore(); }
+  for (let i = 0; i < 10; i++) { const a = i / 10 * TAU; g.beginPath(); g.ellipse(360 + Math.cos(a) * 26, 720 + Math.sin(a) * 26, 9, 4, a, 0, TAU); g.fillStyle = "#c98f58"; g.fill(); }
+  const hand = (deg, l, w) => { g.save(); g.translate(360, 720); g.rotate(deg * Math.PI / 180); curve([[-w * .55, 16], [-w * .5, -l * .3], [-w, -l * .66], [0, -l], [w, -l * .66], [w * .5, -l * .3], [w * .55, 16], [0, 21]], true); g.fillStyle = INK; g.fill(); g.restore(); };
+  hand(182.5, 66, 10); hand(30, 98, 8);
+  let sec = 47; for (const s of [.2, 1.2, 2.2, 3.2]) sec += spring(t, s, 48, 17); sec += c.L * .5 * Math.sin(t * 90);
+  g.save(); g.translate(360, 720); g.rotate(sec * 6 * Math.PI / 180); line([[0, 22], [0, -94]]); ink(RED, 3.2); g.restore(); dot(360, 720, 11, INK); dot(360, 720, 4.5, RED);
+  // snooze button, in front of the loop
+  const P = c.P; g.save(); g.translate(360, 560); g.beginPath(); g.rect(-15, -20 + P * 14, 30, 24 - P * 10); body(INK, 5); g.translate(0, -14 + P * 17); g.scale(1 + P * .2, 1 - P * .36); g.beginPath(); g.moveTo(-41, 2); g.bezierCurveTo(-42, -31, 42, -31, 41, 2); g.quadraticCurveTo(0, 11, -41, 2); g.closePath(); body(CREAM, 6); ink(INK, 3.4); g.beginPath(); g.moveTo(-34, -6); g.quadraticCurveTo(0, 3, 34, -6); ink(RED, 4); g.restore();
+  g.restore();
+}
+
+// ---------- cloth, a grid between a front edge and a back edge ----------
+function cloth(front, back, o) {
+  const path = (pts, s) => { const n = pts.length - 1, u = clamp(s) * n, i = Math.min(n - 1, Math.floor(u)), f = u - i, at = (k) => pts[clamp(k, 0, n)], a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2), h = (k) => .5 * (2 * b[k] + (c[k] - a[k]) * f + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * f * f + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * f * f * f); return [h(0), h(1)]; };
+  const P = (f, s) => { const p = mix(path(front, s), path(back, s), f), w = o.wave * s * Math.sin(s * 6.5 - o.t * 23 + f * 3.2) * (.25 + f); return [p[0] + w * .5, p[1] + w + (o.zig || 0) * s * s * Math.abs(((f * o.folds) % 1) - .5)]; };
+  const N = 14, col = (f) => Array.from({ length: N + 1 }, (_, i) => P(f, i / N)), row = (s, a = 0, b = 1) => Array.from({ length: 25 }, (_, i) => P(lerp(a, b, i / 24), s));
+  line([...col(0), ...row(1), ...col(1).reverse()], true); body(o.col, 5); g.save(); g.clip();
+  for (let i = 0; i < o.folds; i++) if (o.panel && i % o.panel === 1) { line([...col(i / o.folds), ...col((i + 1) / o.folds).reverse()], true); g.fillStyle = o.col2; g.fill(); }
+  for (const [s1, s2, c2] of o.trims) { line([...row(s1), ...row(s2).reverse()], true); g.fillStyle = c2; g.fill(); line(row(s1)); incise(1.7); line(row(s2)); incise(1.7); }
+  for (let i = 1; i < o.folds; i++) { curve(col(i / o.folds)); incise(1.7); }
+  if (o.dots) for (const s of o.dots) for (let i = 0; i < o.folds; i++) { const p = P((i + .5) / o.folds, s); dot(p[0], p[1], 2.5, CREAM); }
+  g.restore(); return P;
+}
+
+// ---------- hands and heads ----------
+function handShape(p, a, open, col, thumb = 1) { // open 1 is a flat palm, 0 is a fist
+  g.save(); g.translate(p[0], p[1]); g.rotate(a); const dark = col === INK;
+  if (open < .5) { curve([[-6, -8], [7, -11], [17, -6], [18, 6], [8, 11], [-6, 8]], true); body(col, 4.5); for (const y of [-4, 1, 6]) { line([[9, y], [16, y]]); dark ? incise(1.5) : ink(INK, 1.4); } }
+  else {
+    const tips = [-.3, -.09, .12, .33]; line([[2, 3 * thumb], [13, 13 * thumb]]); incise(12); ink(col, 7.5);
+    for (const f of tips) { line([[8, f * 22], [30 * Math.cos(f) + 2, 32 * Math.sin(f)]]); incise(11.5); } for (const f of tips) { line([[8, f * 22], [30 * Math.cos(f) + 2, 32 * Math.sin(f)]]); ink(col, 7); }
+    curve([[-7, -7], [5, -10], [14, -8], [14, 9], [5, 10], [-7, 7]], true); g.fillStyle = col; g.fill();
+  }
+  g.restore();
+}
+function head(who, p, a, m, t, wind) { // m holds shut, wince and glare
+  g.save(); g.translate(p[0], p[1]); g.rotate(a); g.scale(1.12, 1.12); const man = who === "man", skin = man ? INK : CREAM, mk = man ? (w) => incise(w) : (w) => ink(INK, w);
+  if (!man) { curve([[-20, -14], [-36, -20], [-47, -9], [-42, 6], [-26, 8]], true); body(INK, 4.5); for (const q of [-32, -39]) { curve([[q, -16], [q - 3, -6], [q + 2, 4]]); incise(1.6); } }
+  // ribbon ends of the headband
+  for (const k of [0, 1]) { const r = []; for (let i = 0; i <= 8; i++) { const u = i / 8; r.push([-27 - u * lerp(9, 50, wind), -8 + k * 5 + u * lerp(36, -10 + k * 14, wind) + wind * 8 * u * Math.sin(u * 6 - t * 27 + k)]); } curve(r); incise(7); curve(r); ink(RED, 4.2); }
+  g.beginPath(); g.moveTo(10, -34); g.quadraticCurveTo(20, -29, 22, -18); g.lineTo(35, 3); g.quadraticCurveTo(35, 7, 27, 7); g.lineTo(30, 12 - m.wince * 2); g.lineTo(24, 14); g.lineTo(30, 18 + m.wince * 5); g.quadraticCurveTo(26, 21 + m.wince * 5, 27, 24 + m.wince * 5); g.quadraticCurveTo(28, 34 + m.wince * 5, 16, 34 + m.wince * 4); g.quadraticCurveTo(4, 31, -6, 24); g.lineTo(-24, 10); g.lineTo(-22, -26); g.closePath(); body(skin, 5);
+  if (m.wince > .15) { line([[29, 11], [18, 14 + m.wince * 2], [29, 15 + m.wince * 6]], true); g.fillStyle = man ? CREAM : INK; g.fill(); }
+  else { line([[29, 14], [20, 14 + m.glare * 3]]); mk(1.8); }
+  // hair
+  curve([[13, -35], [-6, -40], [-26, -31], [-33, -12], [-31, 6], [-22, 20], [-9, 17], [-6, 2], [0, -10], [11, -17], [22, -20]], true); body(INK, 4);
+  for (let i = 0; i < 5; i++) { const q = i / 5; curve([[8 - q * 22, -36 + q * 5], [1 - q * 20, -26 + q * 14], [-9 - q * 14, -9 + q * 22]]); incise(1.4); } for (let i = 0; i < 6; i++) { disc(18 - i * 4.4, -19 + i * i * .55, 3.4); body(INK, 2.2); }
+  curve([[21, -26], [2, -25], [-16, -16], [-31, -4]]); incise(8.5); ink(RED, 5.5);
+  if (man) { const j = m.wince * 5; curve([[-10, 14], [2, 12], [14, 13], [22, 18 + j], [30, 20 + j], [36, 34 + j], [38, 54 + j], [22, 47 + j], [6, 36], [-8, 27]], true); body(RED, 4.5); for (let i = 0; i < 5; i++) { curve([[-3 + i * 6, 18 + i], [4 + i * 6, 28 + i * 2], [12 + i * 5.2, 35 + i * 3.4 + j]]); incise(1.6); } curve([[17, 10], [24, 8], [31, 11]]); ink(RED, 4); }
+  // ear, eye and brow
+  if (!m.shut || m.shut < .5) {
+    if (man) { disc(14, -5, 6.6); incise(2); if (m.glare > .5) { line([[4, -11], [22, -5]]); g.lineWidth = 6; ink(INK, 6); } dot(m.glare > .5 ? 16 : 14, -4, 2.6, CREAM); }
+    else { curve([[3, -5], [12, -11], [23, -5], [12, -1]], true); ink(INK, 1.8); dot(m.glare > .5 ? 16 : 13, -6, 4, INK); if (m.glare > .5) { line([[4, -10], [22, -6]]); ink(INK, 3); } }
+  } else { for (const e of [[4, -11, 18, -4], [4, 2, 18, -4]]) { line([[e[0], e[1]], [e[2], e[3]]]); mk(2.4); } }
+  if (m.glare > .5) line([[3, -17], [24, -9]]); else if (m.shut > .5) line([[2, -16], [22, -12]]); else curve([[2, -14], [12, -19], [23, -14]]); mk(m.glare > .5 ? 3.6 : 2.4);
+  g.restore();
+}
+
+// ---------- the two painted people, drawn facing right ----------
+const ACT = {
+  woman: { idle: { hip: [0, -204], lean: -.03, nod: 0, neck: [5, -46], near: [20, -200], nA: 1.2, far: [48, -286], fA: -.9 }, glare: { hip: [2, -202], lean: .2, nod: .13, neck: [19, -43], near: [-9, -196], nA: 1.0, far: [40, -196], fA: 1.1 } },
+  man: { idle: { hip: [0, -206], lean: 0, nod: .02, neck: [4, -47], near: [14, -190], nA: 1.3, far: [46, -252], fA: -.5 }, glare: { hip: [3, -203], lean: .23, nod: .14, neck: [20, -43], near: [-9, -198], nA: 1.0, far: [44, -212], fA: .2 } } };
+const EARS = { hip: [-26, -130], lean: .2, nod: .34, neck: [10, -40] };
+function person(who, x, dir, t, late, L) {
+  const man = who === "man", I = ACT[who].idle, G = ACT[who].glare, skin = man ? INK : CREAM;
+  const down = clamp(spring(t, 1.45 + late, 15, 9) - .13 * Math.exp(-Math.pow((t - 1.43 - late) / .05, 2)) - .42 * smooth(t, 3.0, 3.85), -.2, 1.3);
+  const cover = clamp(spring(t, 1.46 + late, 21, 15), 0, 1.06), up = clamp(spring(t, 4.0 + late * .5, 17, 11.5), 0, 1.2), drop = smooth(t, 4.02 + late * .5, 4.25 + late * .5);
+  const wind = clamp(spring(t, 1.4 + late * .4, 14, 6) * (1 - .8 * smooth(t, 2.9, 3.8)), 0, 1.25) * (1 - spring(t, 3.99, 15, 7)) + .02 * L;
+  const jolt = push(x, 660, t, L) * smooth(t, 1.35, 1.6), still = L * (1 - smooth(t, 1.35, 1.6)) * 2.4 * Math.sin(t * 74 + late * 50);
+  const p3 = (k) => { const a = mix(I[k], EARS[k], down); return mix(a, G[k], up); }, v3 = (k) => lerp(lerp(I[k], EARS[k], down), G[k], up);
+  const breath = 1.1 * Math.sin(t * 2.3 + late * 9);
+  g.save(); g.translate(x, GROUND); g.scale(dir, 1); g.translate(still - jolt * 5, 0);
+  const hip = add(p3("hip"), [0, breath * .4 + jolt * 3]), lean = v3("lean") - jolt * .05, nod = v3("nod") + jolt * .06, torso = 100, chest = add(hip, rot([0, -torso], lean)), hd = add(chest, rot(p3("neck"), lean * .5));
+  const H2 = (q) => add(hd, rot([q[0] * 1.12, q[1] * 1.12], nod + lean * .3)), sF = add(chest, rot([19, 9], lean)), sN = add(chest, rot([-17, 9], lean));
+  const nearEar = add(H2([-19, 15]), [0, jolt * 2]), farEar = H2([9, -20]);
+  const cN = cover * (1 - drop), arc = Math.sin(clamp(cN) * Math.PI) * 20, nT = add(mix(drop > 0 ? G.near : I.near, nearEar, cN), [-arc, 0]), fT = add(mix(drop > 0 ? G.far : I.far, farEar, cN), [arc, 0]);
+  const [nE, nH] = joint(sN, nT, 60, 56, lerp(1, -1, smooth(cN, .1, .85))), [fE, fH] = joint(sF, fT, 60, 56, 1);
+  // cape or shawl streaming away from the clock
+  const by = lerp(0, 1, wind), a0 = add(chest, rot([-20, 2], lean)), a1 = add(chest, rot([10, 0], lean));
+  const cape = (f) => cloth([a1, add(a1, [lerp(-14, -48, by), lerp(56, 26, by)]), add(a1, [lerp(-26, -106, by), lerp(118, 62, by)])], [a0, add(a0, [lerp(-20, -50, by), lerp(40, -16, by)]), add(a0, [lerp(-26, -98, by), lerp(104, -20, by)])], f);
+  cape({ t, wave: 13 * by, zig: 11, folds: 5, col: man ? INK : RED, trims: [[.8, .92, man ? RED : INK]], dots: [.45, .66] });
+  // far arm
+  limb(sF, fE, 11, 8, skin, 1); limb(fE, fH, 8.5, 5.6, skin, 1);
+  handShape(fH, cN > .5 ? Math.atan2(fH[1] - fE[1], fH[0] - fE[0]) - .1 : Math.atan2(fH[1] - fE[1], fH[0] - fE[0]) + .1, drop > .5 ? 0 : 1, skin, -1);
+  limb(add(chest, rot([0, 6], lean)), H2([-6, 14]), 14, 12, skin);
+  // legs, two bones each, feet planted
+  const fb = [man ? -34 : -18, -9], ff = [man ? 25 : 16, -9], [kb, ab] = joint(add(hip, [-7, 0]), fb, 101, 99, -1), [kf, af] = joint(add(hip, [7, 0]), ff, 101, 99, -1);
+  for (const [k, a, back] of [[kb, ab, 1], [kf, af, 0]]) {
+    if (man) { limb(add(hip, [back ? -7 : 7, 0]), k, 20, 13, skin, 1); limb(k, a, 13, 7.5, skin, 3); curve([[k[0] - 3, k[1] - 9], [k[0] + 8, k[1] - 5], [k[0] + 7, k[1] + 5], [k[0] - 2, k[1] + 9]]); incise(1.6); curve([[k[0] - 5, k[1] + 20], [mix(k, a, .5)[0] - 6, mix(k, a, .5)[1]], [a[0] - 3, a[1] - 16]]); incise(1.5); }
+    curve([[a[0] - 11, 0], [a[0] - 11, -9], [a[0] - 5, -17], [a[0] + 6, -16], [a[0] + 20, -8], [a[0] + 31, -4], [a[0] + 31, 0]], true); body(skin, 4); line([[a[0] - 8, -9], [a[0] + 12, -5]]); if (man) incise(1.5); else ink(RED, 3);
+  }
+  // skirt
+  const wF = add(hip, rot([19, -26], lean)), wB = add(hip, rot([-20, -26], lean)), len = man ? .47 : 1;
+  const hemF = man ? mix(add(hip, [20, 0]), [kf[0] + 16, kf[1] - 4], 1) : [ff[0] + 24 - by * 8, -13], hemB = man ? add([kb[0] - 34, kb[1] - 6], [-by * 34, -by * 26]) : [-44 - by * 56, -12 - by * 34];
+  const skirt = cloth([wF, add(hip, [25, 6]), ...(man ? [] : [[kf[0] + 13, kf[1]]]), hemF], [wB, add(hip, [-28, 6]), ...(man ? [] : [[Math.min(kb[0] - 32, hip[0] - 26) - by * 14, kb[1]]]), hemB], { t, wave: 9 * by, zig: man ? 13 : 9, folds: man ? 7 : 8, col: man ? RED : INK, col2: man ? INK : RED, panel: man ? 0 : 3, trims: man ? [[.82, .95, INK]] : [[.86, .95, RED]], dots: man ? [.6] : [.5, .905] });
+  mark(who + 0, skirt(.3, .4)); mark(who + 1, skirt(.62, .66)); mark(who + 2, skirt(.45, .78)); mark(who + 3, skirt(.8, .45));
+  // top
+  const T = (q) => add(chest, rot(q, lean)); curve([T([-9, -3]), T([-27, 6]), T([-26, 34]), T([-20, 72]), T([-23, 90]), T([22, 90]), T([20, 70]), T([28, 32]), T([28, 6]), T([10, -3])], true); body(man ? RED : INK, 5);
+  if (!man) { cloth([T([26, 14]), T([25, 50]), T([27, 88 - by * 4])], [T([-25, 14]), T([-26, 50]), T([-31 - by * 16, 92 - by * 14])], { t, wave: 6 * by, zig: 13, folds: 6, col: INK, trims: [[.8, .93, RED]], dots: [.3, .58] }); }
+  else { for (const q of [-14, -5, 4, 13]) { curve([T([q * .8, 4]), T([q * 1.2, 36]), T([q, 70])]); incise(1.7); } }
+  curve([T([-21, 72]), T([0, 76]), T([21, 71])]); incise(9); ink(man ? INK : RED, 6); curve([T([-15, 1]), T([0, 11]), T([15, 1])]); incise(6); ink(man ? INK : RED, 3.4);
+  mark(who + 4, T([6, 42])); mark("face" + who, H2([0, -6]));
+  const wince = clamp(cover * 1.2) * (1 - .55 * smooth(t, 3.1, 3.8)) * (1 - drop); head(who, hd, nod + lean * .3, { shut: cover * (1 - smooth(t, 3.98, 4.06)), wince, glare: smooth(t, 4.0, 4.1) }, t, wind);
+  // near arm, on top of everything
+  limb(sN, nE, 12, 9, skin, 1.5); limb(nE, nH, 9.5, 6, skin, 1.5); const na = Math.atan2(nH[1] - nE[1], nH[0] - nE[0]);
+  if (man) { curve([mix(sN, nE, .3), add(mix(sN, nE, .55), [2, 3]), mix(sN, nE, .85)]); incise(1.5); } else for (const q of [.62, .74]) { const w = mix(nE, nH, q), n = [-Math.sin(na) * 8, Math.cos(na) * 8]; line([add(w, n), add(w, [-n[0], -n[1]])]); ink(RED, 3); }
+  handShape(nH, lerp(na, nod + lean - 1.35, smooth(cN, .35, .9)), drop > .55 ? 0 : 1, skin, 1);
+  g.restore();
+}
+
+// ---------- flakes of glaze ----------
+const FLAKES = (() => { const r = rng(41), o = [], names = ["case0", "case1", "case2", "case3", "case4", "case5", "case6", "case7", "bell0", "bell1", "table0", "table1", ...[0, 1, 2, 3, 4].flatMap((i) => ["woman" + i, "man" + i])];
+  names.forEach((n) => { for (let j = /table/.test(n) ? 2 : 0; j < 4; j++) { const size = j > 1 ? 3 + r() * 3.5 : j ? 7 + r() * 3 : 11 + r() * 5, k = 5 + Math.floor(r() * 3); o.push({ n, off: [(r() - .5) * 22 * (j ? 1 : .2), (r() - .5) * 18 * (j ? 1 : .2)], pts: Array.from({ length: k }, (_, i) => { const a = (i + r() * .7) / k * TAU, q = size * (.65 + r() * .6); return [Math.cos(a) * q, Math.sin(a) * q]; }), at: 1.42 + r() * .42 + (r() > .75 ? .35 : 0), far: 60 + r() * 95, turn: Math.round(1 + r() * 2) * (r() > .5 ? 1 : -1), flip: 1 + Math.floor(r() * 3), home: 2.88 + r() * .42, side: (r() - .5) * 1.5, fall: 18 + r() * 34 }); } });
+  return o; })();
+function flakes(t) {
+  const fly = []; cutting(() => { for (const f of FLAKES) { const s = t - f.at, e = t - f.home - .5; if (s <= 0 || e >= 0 || !spots[f.n]) continue; const h = add(spots[f.n], f.off); g.save(); g.translate(...h); line(f.pts, true); g.fill(); g.restore(); fly.push([f, h, s]); } });
+  for (const [f, h, s] of fly) { let a = Math.atan2(h[1] - 640, h[0] - 360) + f.side * .5; const back = smooth(t, f.home, f.home + .5), k = (1 - Math.exp(-6 * s)) * (1 - back), tau = Math.min(s, 1.5), q = (1 - Math.exp(-2.2 * s)) * (1 - back);
+    let x = h[0] + Math.cos(a) * f.far * k, y = h[1] + (Math.sin(a) * f.far - (f.n.includes("man") ? -6 : 34)) * k + f.fall * tau * tau * (1 - back); for (const n of ["facewoman", "faceman"]) { const p = spots[n], dx = x - p[0], dy = y - p[1], d = Math.hypot(dx, dy) || 1, w = 78 * Math.min(1, k * 4); if (d < w) { x = p[0] + dx / d * w; y = p[1] + dy / d * w; } } if (x < 470) y = Math.max(y, 268); if (y > 960) y = 960 + 26 * (1 - Math.exp((960 - y) / 26));
+    g.save(); g.translate(x, y); g.rotate(q * f.turn * TAU * .8); const c = Math.cos(q * f.flip * TAU); g.scale(1 + .25 * k, (Math.abs(c) < .16 ? .16 : c) * (1 + .25 * k)); line(f.pts, true); incise(3); g.fillStyle = c < 0 ? "#6e2c17" : INK; g.fill(); if (c > 0) { line([f.pts[0], f.pts[1], f.pts[2]]); ink("rgba(255,214,170,.55)", 1.2); } g.restore(); }
+}
+
+// ---------- one picture ----------
+window.seek = function (t) {
+  t = clamp(t, 0, 4.5); g = paint; g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.globalCompositeOperation = "source-over"; g.clearRect(0, 0, W * K, H * K); g.setTransform(K, 0, 0, K, 0, 0);
+  const c = clockState(t), L = c.L, wind = clamp(spring(t, 1.4, 14, 6) * (1 - .8 * smooth(t, 2.9, 3.8)), 0, 1.2) * (1 - spring(t, 3.99, 15, 7)) + .1 * L;
+  bands(t, L); rings(t, L); spray(-1, t, wind, L); spray(1, t + .4, wind, L);
+  const gl = []; for (let x = -10; x <= 730; x += 10) gl.push([x, GROUND + 2 + push(x, GROUND, t, L) * 3]); line(gl); ink(INK, 5);
+  table(t, c); person("woman", 104, 1, t, 0, L); person("man", 616, -1, t, .08, L); clock(t, c); flakes(t);
+  // the glaze, hand wobbled edges, brush streaks and shine only where there is paint
+  const z = glaze; z.setTransform(1, 0, 0, 1, 0, 0); z.globalCompositeOperation = "source-over"; z.clearRect(0, 0, W * K, H * K); z.filter = "url(#hand) blur(.7px)"; z.drawImage(paint.canvas, 2, 2); z.filter = "none"; const y = mask; y.setTransform(1, 0, 0, 1, 0, 0); y.clearRect(0, 0, W * K, H * K); y.drawImage(z.canvas, 0, 0); z.globalCompositeOperation = "lighten"; z.drawImage(brush.canvas, 0, 0); z.globalCompositeOperation = "destination-in"; z.drawImage(y.canvas, 0, 0); z.globalCompositeOperation = "source-atop";
+  const sh = z.createLinearGradient(150, 0, 560, 0); sh.addColorStop(0, "rgba(255,226,196,0)"); sh.addColorStop(.42, "rgba(255,226,196,.13)"); sh.addColorStop(.55, "rgba(255,236,214,.2)"); sh.addColorStop(.66, "rgba(255,226,196,.1)"); sh.addColorStop(1, "rgba(255,226,196,0)"); z.fillStyle = sh; z.fillRect(0, 0, W * K, H * K);
+  // on to the pot
+  const o = out; o.setTransform(1, 0, 0, 1, 0, 0); o.globalCompositeOperation = "source-over"; o.globalAlpha = 1; o.drawImage(clay.canvas, 0, 0);
+  const warm = o.createRadialGradient(470, 900, 60, 540, 960, 1050); warm.addColorStop(0, "rgba(255,176,96,.3)"); warm.addColorStop(1, "rgba(255,150,70,0)"); o.fillStyle = warm; o.fillRect(0, 0, W * K, H * K);
+  o.globalAlpha = .3; o.drawImage(glaze.canvas, 1.5, 2.5); o.globalAlpha = 1; o.drawImage(glaze.canvas, 0, 0); o.drawImage(crack.canvas, 0, 0);
+  const side = o.createLinearGradient(0, 0, W * K, 0); for (const [p, a] of [[0, .72], [.05, .5], [.14, .22], [.27, .05], [.4, 0], [.66, 0], [.82, .12], [.93, .38], [1, .7]]) side.addColorStop(p, "rgba(48,14,4," + a + ")"); o.fillStyle = side; o.fillRect(0, 0, W * K, H * K);
+  const tall = o.createLinearGradient(0, 0, 0, H * K); for (const [p, a] of [[0, .38], [.14, 0], [.8, 0], [1, .45]]) tall.addColorStop(p, "rgba(48,14,4," + a + ")"); o.fillStyle = tall; o.fillRect(0, 0, W * K, H * K);
+  const shine = o.createLinearGradient(230, 0, 520, 0); for (const [p, a] of [[0, 0], [.25, .02], [.5, .075], [.75, .02], [1, 0]]) shine.addColorStop(p, "rgba(255,240,220," + a + ")"); o.fillStyle = shine; o.fillRect(0, 0, W * K, H * K);
+};
+seek(0);
+if (location.hash === "#play") { const s = performance.now(), go = (n) => { seek(((n - s) / 1000) % 4.5); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script></body></html>

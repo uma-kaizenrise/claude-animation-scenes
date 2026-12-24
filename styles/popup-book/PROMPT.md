@@ -1,0 +1,5 @@
+# Pop-up book
+
+Build the scene in examples/alarm-clock/SCENE.md as one animated page in this style.
+
+The time is 6:15. A real pop-up book lying open on a dark wooden desk, seen from a raised front angle, in three.js with thick paper, printed texture made in code, cut edges, folds, paper tabs and soft shadows. The spread shows a bedroom in printed paper, a window with a low sun, a bed, a rug. Beats for this style. 0.00 to 0.80 the page turns over and the paper clock stands up out of the fold with its tabs pulling it upright, the room folding up behind it. 0.80 to 2.00 it rings, paper hammer flapping, the whole spread shaking. 2.00 to 3.30 the impossible thing, it bends its paper feet, tears free of its tabs and jumps right off the page in a big arc toward us, growing, spinning once, and out past the lower right edge. The strongest picture is at 2.6. 3.30 to 4.50 the book settles, a clock shaped hole is left in the page and the torn tabs spring gently. No snooze press in this one. Colours are fresh and printed, sky blue, coral, butter yellow, leaf green on cream paper.

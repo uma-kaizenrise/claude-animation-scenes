@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Embroidery on cloth, the gullak that comes undone</title>
+<style>html,body{margin:0;background:#cbbd9f;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script>
+"use strict";
+// Every thread in the picture is a real ribbon of geometry with height, twist and its own shadow.
+// All positions come from t alone. Units are frame pixels, 720 by 1280, y down, z towards the lens.
+const TAU = Math.PI * 2, { sin, cos, abs, min, max, sqrt, exp, PI, hypot, atan2, floor, pow } = Math;
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x, mix = (a, b, k) => a + (b - a) * k;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const smoother = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * x * (x * (x * 6 - 15) + 10); };
+const rnd = (n) => { let x = Math.imul((n | 0) ^ 0x9e3779b9, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); x ^= x >>> 16; return (x >>> 0) / 4294967296; };
+const rr = (n, a, b) => a + (b - a) * rnd(n);
+const hex = (h) => { const n = parseInt(h.slice(1), 16); return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]; };
+const scale3 = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+const HIT = 1.2, IX = 497, IY = 722, SLOTY = 723;
+
+// ---------------------------------------------------------------- colours
+const BRICK = ["#5e1912", "#7d2417", "#9b301d", "#b74127", "#cd5735", "#e0774f"].map(hex);
+const INDIGO = ["#141f45", "#1f2e62", "#2d4080", "#43589c"].map(hex);
+const MUST = hex("#e2a024"), MUSTD = hex("#b97a14"), LEAF = hex("#5d8a34"), LEAFD = hex("#3f6a2a"), CREAM = hex("#f3e6c8"), DARK = hex("#1c0d10");
+const GOLD = hex("#e7ab2e"), GOLDD = hex("#b97a18");
+const WOOD = ["#7d5120", "#9a6728", "#b88135", "#d09a49", "#e2b465"].map(hex);
+
+// ---------------------------------------------------------------- the pot as a round form
+const PROF = [[660, 10], [664, 26], [670, 48], [680, 78], [694, 107], [712, 131], [735, 150], [765, 162], [795, 166], [825, 162], [855, 149], [880, 129], [902, 103], [920, 78], [932, 66]];
+function R(h) {
+  if (h <= PROF[0][0]) return PROF[0][1];
+  for (let i = 1; i < PROF.length; i++) if (h <= PROF[i][0]) {
+    const p0 = PROF[max(0, i - 2)], p1 = PROF[i - 1], p2 = PROF[i], p3 = PROF[min(PROF.length - 1, i + 1)], k = (h - p1[0]) / (p2[0] - p1[0]), d = p2[0] - p1[0];
+    const m1 = (p2[1] - p0[1]) / (p2[0] - p0[0] || 1) * d, m2 = (p3[1] - p1[1]) / (p3[0] - p1[0] || 1) * d, k2 = k * k, k3 = k2 * k;
+    return (2 * k3 - 3 * k2 + 1) * p1[1] + (k3 - 2 * k2 + k) * m1 + (3 * k2 - 2 * k3) * p2[1] + (k3 - k2) * m2;
+  }
+  return PROF[PROF.length - 1][1];
+}
+const TILT = 0.13;
+// th is the angle round the pot, h the height on it
+const onPot = (th, h, z = 0) => { const r = R(h); return [360 + r * sin(th), h + TILT * r * cos(th), 12 + 9 * cos(th) + z]; };
+const lightOn = (th, h) => { const s = -(R(h + 3) - R(h - 3)) / 6, l = 1 / hypot(1, s); return clamp(sin(th) * l * -0.62 + s * l * -0.55 + cos(th) * l * 0.62, -1, 1); };
+
+// ---------------------------------------------------------------- stitch list for the pot
+// A stitch is {p, w, c, m, g}, path, half width, colour, material, thread group
+const stitches = [], groups = [];
+let gid = -1;
+const newGroup = (row, kind) => { groups.push({ row, kind, st: [] }); gid = groups.length - 1; return gid; };
+const add = (p, w, c, m = 0, over = 0) => { const s = { p, w, c, m, over, g: gid }; stitches.push(s); groups[gid].st.push(s); return s; };
+const arc = (a, b, n, lift, bow = 0) => { const o = [], dx = b[0] - a[0], dy = b[1] - a[1], l = hypot(dx, dy) || 1; for (let i = 0; i <= n; i++) { const k = i / n, s = sin(PI * k), f = pow(s, 0.45); o.push([a[0] + dx * k - dy / l * bow * s, a[1] + dy * k + dx / l * bow * s, mix(a[2], b[2], k) - 5 + (5 + lift) * f]); } return o; };
+const rows = [660, 684, 706, 730, 754, 776, 829, 852, 875, 897, 916, 933], BAND0 = 776, BAND1 = 829;
+(function buildPot() {
+  let seed = 1;
+  for (let i = 0; i < rows.length - 1; i++) {
+    const h0 = rows[i], h1 = rows[i + 1], band = h0 === BAND0, r = max(R(h0), R(h1)), n = Math.round(2 * r / 3.7), hm = (h0 + h1) / 2, per = max(6, Math.round(n / Math.round(n / (band ? 9 : 10))));
+    for (let j = 0; j < n; j++) {
+      if (j % per === 0 && n - j > per * 0.6) newGroup(i, "fill");
+      const x = -1 + 2 * (j + 0.5) / n, th = Math.asin(clamp(x, -1, 1)) * 0.985, js = seed++, lng = (j % 2 ? 6 : 0);
+      const a = i === 0 || band || h0 === BAND1 ? h0 - 1 : h0 - 1.5 - lng + rr(js, -3, 1), b = i === rows.length - 2 || band || h1 === BAND0 ? h1 + 1 : h1 + 1.5 - lng * 0.6 + rr(js + 9000, -2, 3);
+      const L = lightOn(th, hm) + rr(js + 500, -0.15, 0.15);
+      let c; if (band) c = INDIGO[clamp(floor(0.4 + L * 3.2), 0, 3)]; else c = BRICK[clamp(floor(0.9 + (L + 0.10) * 4.6), 0, 5)];
+      const pts = [], N = 9; for (let k = 0; k <= N; k++) { const u = k / N, q = onPot(th, mix(a, b, u)); q[2] += -5 + 8 * pow(sin(PI * u), 0.4); q[0] += rr(js + 77, -0.5, 0.5); pts.push(q); }
+      add(pts, 2.35, scale3(c, rr(js + 300, 0.93, 1.07)));
+    }
+  }
+  // foot, short upright satin
+  newGroup(11, "fill");
+  for (let j = 0; j < 40; j++) { if (j === 20) newGroup(11, "fill"); const x = -1 + 2 * (j + 0.5) / 40, th = Math.asin(x), y = 932 + 9 * cos(th); add(arc([360 + 67 * x, y - 3, 12], [360 + 74 * x, y + 11, 12], 5, 5), 2.3, scale3(BRICK[clamp(floor(2.6 - x * 1.9 + rr(j + 60, -0.4, 0.4)), 0, 4)], 0.9), 0, 1); }
+  // knob, satin fan
+  newGroup(-1, "fill");
+  for (let j = 0; j < 13; j++) { const x = -1 + 2 * (j + 0.5) / 13, h = sqrt(1 - x * x * 0.9); add(arc([360 + 20 * x, 648 - 13 * h, 20], [360 + 13 * x, 652 + 17 * (0.6 + 0.4 * h), 20], 7, 7), 2.4, BRICK[clamp(floor(3.7 - x * 2.4 + rr(j + 40, -0.4, 0.4)), 1, 5)], 0, 1); }
+  // chain stitch along any path
+  const chain = (path, step, wid, col, lift, per, row, tw = 1.35) => {
+    const seg = [0]; for (let i = 1; i < path.length; i++) seg.push(seg[i - 1] + hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]));
+    const len = seg[seg.length - 1], n = Math.round(len / step), at = (d) => { d = clamp(d, 0, len); let i = 1; while (i < seg.length - 1 && seg[i] < d) i++; const k = (d - seg[i - 1]) / (seg[i] - seg[i - 1] || 1), a = path[i - 1], b = path[i]; return [mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k)]; };
+    for (let i = 0; i < n; i++) {
+      if (i % per === 0) newGroup(row(at((i + 0.5) * len / n)), "line");
+      const a = at(i * len / n), b = at((i + 1.32) * len / n), dx = b[0] - a[0], dy = b[1] - a[1], l = hypot(dx, dy) || 1, pts = [];
+      for (let k = 0; k <= 14; k++) { const q = k / 14 * TAU, along = 0.5 - 0.5 * cos(q), w = sin(q) * (0.55 + 0.45 * along) * wid; pts.push([a[0] + dx * along - dy / l * w, a[1] + dy * along + dx / l * w, a[2] + lift + 2.6 * sin(PI * along)]); }
+      const s = add(pts, tw, scale3(col, rr(i + 800, 0.9, 1.1)), 0, 2); s.mid = at((i + 0.5) * len / n);
+    }
+  };
+  const rowOf = (q) => { for (let i = 0; i < rows.length - 1; i++) if (q[1] < rows[i + 1] + 8) return i; return 11; };
+  const outline = []; for (let h = 664; h <= 932; h += 4) outline.push([360 + R(h) + 1, h + 2, 10]); outline.push([428, 938, 10], [435, 944, 10], [434, 950, 10]);
+  for (let i = 0; i <= 16; i++) { const th = PI / 2 - PI * i / 16; outline.push([360 + 74 * sin(th), 946 + 8 * cos(th), 12]); }
+  outline.push([286, 950, 10], [285, 944, 10], [292, 938, 10]); for (let h = 932; h >= 664; h -= 4) outline.push([360 - R(h) - 1, h + 2, 10]);
+  chain(outline, 11, 4.1, hex("#3a1016"), 1, 8, rowOf, 1.6);
+  const kn = []; for (let i = 0; i <= 22; i++) { const q = PI * 0.80 + i / 22 * PI * 1.4; kn.push([360 + 21.5 * cos(q), 650 + 17 * sin(q), 16]); } chain(kn, 9, 3.6, hex("#3a1016"), 1, 12, () => -1, 1.5);
+  const ring = (h, z) => { const o = []; for (let i = 0; i <= 40; i++) o.push(onPot(-1.5 + 3 * i / 40, h, z)); return o; };
+  chain(ring(BAND0 + 1, 4), 10.5, 3.9, MUST, 1, 9, () => 5, 1.6); chain(ring(BAND1 - 1, 4), 10.5, 3.9, MUST, 1, 9, () => 5, 1.6);
+  // french knots
+  const knot = (q, r, col, s) => { const pts = []; for (let k = 0; k <= 22; k++) { const a = k / 22 * TAU * 2.1 + s, rad = r * (0.32 + 0.68 * (1 - k / 22)); pts.push([q[0] + rad * cos(a), q[1] + rad * sin(a), q[2] + 3 + 5 * k / 22]); } add(pts, r * 0.42, col, 0, 3); };
+  for (const [h, col, r, row] of [[BAND0 - 11, CREAM, 4.4, 5], [BAND1 + 11, CREAM, 4.4, 5]]) for (let i = 0; i < 25; i++) { if (i % 6 === 0) newGroup(row, "knot"); const th = Math.asin(-0.965 + 1.93 * i / 24); knot(onPot(th, h, 2), r * (0.72 + 0.28 * cos(th)), col, i); }
+  // cross stitch diamonds and leaves in the band
+  const mid = (BAND0 + BAND1) / 2;
+  for (let m = -4; m <= 4; m++) {
+    const th0 = m * 0.335, cs = max(0.35, cos(th0));
+    if (m % 2 === 0) { newGroup(5, "cross"); let e = 0; for (const [a, b] of [[0, 0], [1, 1], [-1, 1], [1, -1], [-1, -1], [2, 0], [-2, 0], [0, 2], [0, -2]]) { const q = [th0 + a * 0.050, mid + b * 7.8], d = 0.0205, g = 3.3, col = e++ === 0 ? hex("#d9502f") : MUST; add(arc(onPot(q[0] - d, q[1] - g, 5), onPot(q[0] + d, q[1] + g, 5), 6, 2), 1.3, col, 0, 2); add(arc(onPot(q[0] + d, q[1] - g, 7), onPot(q[0] - d, q[1] + g, 7), 6, 3), 1.3, scale3(col, 1.08), 0, 2); } }
+    else { newGroup(5, "leaf"); for (const [sx, sy] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) for (let k = -2; k <= 2; k++) { const a = onPot(th0 + sx * 0.03, mid + sy * 4, 5), b = onPot(th0 + sx * 0.112, mid + sy * 18.5, 5); add(arc(a, b, 9, 3.4, k * 2.3 * cs), 1.35, scale3(k > 0 ? LEAFD : LEAF, rr(m * 9 + k + 77, 1.0, 1.3)), 0, 2); } knot(onPot(th0, mid, 7), 5, CREAM, m); }
+  }
+  // the coin slot, dark satin laid across with a buttonhole edge
+  newGroup(1, "slot"); for (let j = 0; j < 7; j++) { const v = -1 + 2 * (j + 0.5) / 7, w = 41 * sqrt(1 - v * v * 0.8), pts = []; for (let k = 0; k <= 12; k++) { const x = mix(-w, w, k / 12); pts.push([360 + x, SLOTY + v * 8.5 - x * x * 0.0022, 25 + 1.5 * sin(PI * k / 12)]); } add(pts, 1.75, scale3(DARK, 0.8 + 0.25 * j / 6), 0, 2); }
+  newGroup(1, "slot"); for (let j = 0; j < 46; j++) { if (j === 23) newGroup(1, "slot"); const q = j / 46 * TAU, cx = cos(q), sy = sin(q), px = 42 * Math.sign(cx) * pow(abs(cx), 0.8), py = 9.5 * Math.sign(sy) * pow(abs(sy), 0.8), sag = -px * px * 0.0022; add(arc([360 + px, SLOTY + py + sag, 27], [360 + px * 1.17 + cx, SLOTY + py * 1.75 + sag, 24], 5, 3.5), 1.75, scale3(MUST, rr(j + 5, 0.85, 1.08)), 0, 3); }
+})();
+// ---------------------------------------------------------------- when each stitch lets go, and when it is sewn again
+const kindLag = { fill: 0, slot: 5, line: 6, knot: 8, cross: 8, leaf: 8 };
+groups.forEach((g, i) => {
+  g.i = i; g.st.forEach((s) => { const a = s.mid || s.p[s.p.length >> 1]; s.mid = [a[0], a[1], a[2]]; s.d = hypot(a[0] - IX, a[1] - IY); });
+  g.st.sort((a, b) => a.d - b.d); const m = g.st.length, j = rr(i + 31, -0.03, 0.05), first = g.st[0].d;
+  let last = 0; g.st.forEach((s, k) => { s.s = m > 1 ? k / (m - 1) : 0; s.tau = max(last + 0.002, HIT + 0.012 + pow(first / 400, 0.95) * 0.50 + j * 0.8 + s.s * 0.11); last = s.tau; });
+  g.col = g.st[m >> 1].c; g.w = min(2.4, max(1.7, g.st[0].w * (g.kind === "knot" ? 1 : 1)));
+  g.key = (11 - g.row) * 10 + kindLag[g.kind] + abs(g.st[0].mid[0] - 360) * 0.012 + rr(i + 3, 0, 3);
+});
+[...groups].sort((a, b) => a.key - b.key).forEach((g, k, all) => { g.rho0 = 3.06 + 0.74 * pow(k / (all.length - 1), 0.66); g.st.forEach((s) => { s.rho = g.rho0 + (1 - s.s) * 0.09; }); });
+groups.forEach((g, i) => {
+  const m = g.st[g.st.length >> 1].mid, r = (n) => rnd(i * 61 + n), out = atan2(m[1] - 830, m[0] - 385), long = g.kind === "fill" ? 1 : 0.72;
+  let dx = cos(out) - 0.30 + (r(1) - 0.5) * 1.3, dy = sin(out) * 0.75 - 0.60 + (r(2) - 0.5) * 1.1; const l = hypot(dx, dy); dx /= l; dy /= l; g.dx = dx; g.dy = dy;
+  let reach = (260 + 330 * r(3)) * long; if (dx < 0) reach = min(reach, (m[0] - 34) / -dx); if (dx > 0) reach = min(reach, (686 - m[0]) / dx); if (dy < 0) reach = min(reach, (m[1] - 300) / -dy); g.reach = reach;
+  g.turns = 1.6 + 2.6 * r(4); g.ph = r(5) * TAU; g.cr = (15 + 18 * r(6)) * (long < 1 ? 0.7 : 1); g.spin = (r(7) < 0.5 ? -1 : 1) * (3 + 4 * r(8)); g.land = 1.66 + 0.34 * r(9);
+  const spread = r(10) + r(11) - 1; g.rx = 360 + spread * 270; g.ry = 969 - 44 * r(12) - 58 * exp(-spread * spread * 9) * r(21); g.rw = (60 + 110 * r(13)) * long; g.rt = 1.3 + 2.2 * r(14); g.rr = 13 + 21 * r(15); g.rp = r(16) * TAU; g.rf = r(17) < 0.5 ? -1 : 1; g.rz = 4 + 16 * r(18); g.rb = (r(19) - 0.5) * 26;
+});
+const lerpSt = (g, s, key) => { const m = g.st.length; if (m === 1) return g.st[0][key]; const x = s * (m - 1), i = min(m - 2, floor(x)), k = x - i, a = g.st[i][key], b = g.st[i + 1][key]; return typeof a === "number" ? mix(a, b, k) : [mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k)]; };
+const restAt = (g, s) => { const a = s * g.rt * TAU + g.rp, u = (s - 0.5) * g.rf; return [clamp(g.rx + u * g.rw + g.rr * cos(a), 22, 698), clamp(g.ry + g.rr * 0.55 * sin(a) + g.rb * u, 850, 1000), g.rz + 3 + 2.5 * sin(a)]; };
+function strand(g, t) {
+  const tau0 = g.st[0].tau, tau1 = g.st[g.st.length - 1].tau; if (t <= tau0 || t >= g.rho0 + 0.09) return null;
+  let sf = 1; if (t < tau1) { let lo = 0, hi = 1; for (let i = 0; i < 14; i++) { const c = (lo + hi) / 2; lerpSt(g, c, "tau") < t ? lo = c : hi = c; } sf = lo; }
+  if (t > g.rho0) sf = clamp(1 - (t - g.rho0) / 0.09); if (g.st.length === 1 && t < tau1 + 0.01) return null; if (sf < 0.02) return null;
+  const N = g.kind === "fill" ? 64 : 44, out = [], ts = max(2.9, g.rho0 - 0.52);
+  for (let k = 0; k < N; k++) {
+    const s = sf * k / (N - 1), P = potM(lerpSt(g, s, "mid"), t);
+    let q;
+    if (t < ts) {
+      const age = max(0, t - lerpSt(g, s, "tau")), go = g.reach * mix(1, 0.34, s) * (1 - exp(-8.5 * age)), grow = smooth(0, 0.24, age), rad = g.cr * (1.25 - 0.65 * s) * grow, a = s * g.turns * TAU + g.ph + g.spin * age;
+      const whip = sin(s * 6.5 - age * 15 + g.ph) * 46 * age * exp(-3.4 * age) * 2.2, fall = 560 * age * age;
+      const f = [P[0] + g.dx * go - g.dy * (whip + rad * cos(a)) + g.dx * rad * sin(a) * 1.25, P[1] + g.dy * go + g.dx * (whip + rad * cos(a)) + g.dy * rad * sin(a) * 1.25 + fall, P[2] + 6 + 62 * grow * (1 - 0.5 * s) + rad * 0.8 * sin(a + 1.1)];
+      const r = restAt(g, s), tl = g.land + s * 0.10, w = smoother(0, 0.58, t - tl); f[0] = clamp(f[0], 16, 704); f[1] = min(f[1], r[1] + 2);
+      q = [mix(f[0], r[0], w), mix(f[1], r[1], w), mix(f[2], r[2], w * w)];
+    } else {
+      const r = restAt(g, s), rho = g.rho0 + (1 - s) * 0.09, x = clamp((t - ts) / (rho - ts)), w = pow(x, 2.6), up = sin(PI * w), a = s * g.turns * TAU + g.ph + x * 5;
+      q = [mix(r[0], P[0], w) + up * (14 * cos(a) + (r[0] < 360 ? -24 : 24)), mix(r[1], P[1], w) - up * 46 * (1 - s * 0.4) + up * 12 * sin(a), mix(r[2], P[2] + 2, w) + up * 46];
+    }
+    out.push(q);
+  }
+  // ease the corners out so it curls like thread and never bends like wire
+  for (let n = 0; n < 3; n++) { let b = out[0]; for (let k = 1; k < N - 1; k++) { const c = out[k], d = out[k + 1]; out[k] = [(b[0] + 2 * c[0] + d[0]) / 4, (b[1] + 2 * c[1] + d[1]) / 4, (b[2] + 2 * c[2] + d[2]) / 4]; b = c; } }
+  return out;
+}
+
+// ---------------------------------------------------------------- the pot as a sewn patch that can lean and squash
+function pose(t) {
+  let a = 0, sy = 1, dx = 0; const w = (t0, f, d) => t > t0 ? sin((t - t0) * f) * exp(-(t - t0) * d) : 0;
+  a += 0.085 * w(0.36, 13.5, 6.2) * (1 - smooth(0.66, 0.8, t)); sy -= 0.05 * w(0.35, 24, 9) * (1 - smooth(0.6, 0.75, t));
+  if (t > HIT && t < 3) { dx = -17 * w(HIT, 19, 6); a -= 0.10 * w(HIT, 17, 6); sy -= 0.06 * w(HIT, 28, 8); }
+  if (t > 3.82) { const e = 1 - smooth(4.25, 4.44, t); sy += 0.045 * w(3.84, 19, 5.5) * e; a += 0.012 * w(3.84, 14, 5) * e; }
+  return { c: cos(a), s: sin(a), sy, sx: 1 + (1 - sy) * 0.7, dx };
+}
+let PO = pose(0);
+const potM = (p) => { const x = (p[0] - 360) * PO.sx, y = (p[1] - 948) * PO.sy; return [360 + x * PO.c - y * PO.s + PO.dx, 948 + x * PO.s + y * PO.c, p[2]]; };
+
+// ---------------------------------------------------------------- coins, their paths are worked out once at load
+const letGo = (h) => { let b = 1e9, q = HIT; for (const s of stitches) if (s.over === 0) { const d = hypot(s.mid[0] - h[0], s.mid[1] - h[1]); if (d < 20) q = max(q, s.tau); b = min(b, d); } return q; };
+const COINS = 16, STEP = 1 / 240, coins = [];
+for (let i = 0; i < COINS; i++) {
+  const r = (n) => rnd(i * 97 + n + 4000), rad = 28 + 6 * r(1), h = [418 + 62 * r(3), 712 + 74 * r(4)], t0 = letGo(h) + 0.05 * r(2); // a coin shows only once the thread over it has gone
+  const goal = 58 + (i * 7 % COINS) / (COINS - 1) * 604 + (r(5) - 0.5) * 20, floorY = 946 + (i * 5 % 4) * 11 + 5 * r(6);
+  let lie, path, up = i % 5 === 2;
+  // throw it again a little softer until it is down on the table in good time
+  for (let go = 0; go < 14; go++) {
+  let x = h[0], y = h[1], vx = (goal - x) * (3.7 + 0.9 * r(7)), vy = -(600 + 520 * r(8)) * pow(0.96, go), rot = r(9) * TAU, bn = 0, still = 9; lie = -1; path = [];
+  for (let t = t0; t <= 2.95; t += STEP) {
+    const f = floorY - rad; vy += 2500 * STEP; vx *= exp(-(bn ? 1.2 : 3.4) * STEP); x += vx * STEP; y += vy * STEP; if (y > f) { y = f; if (vy > 90) { vy = -vy * max(0.12, 0.40 - 0.10 * bn); bn++; vx *= 0.80; } else vy = 0; }
+    if (x < 34 + rad * 0.4) { x = 34 + rad * 0.4; vx = abs(vx) * 0.5; } if (x > 686 - rad * 0.4) { x = 686 - rad * 0.4; vx = -abs(vx) * 0.5; }
+    rot += vx * STEP / rad; if (bn > 0) vx *= exp(-1.9 * STEP); if (lie < 0 && bn > 1 && vy < 60 && y > f - 0.5 && (t > 2.10 + 0.34 * r(10))) lie = t;
+    if (lie > 0) vx *= exp(-9 * STEP); path.push([x, y, rot]); if (y < f - 0.5) still = 9; else if (still > 8) still = t;
+  }
+  if (still < 2.76 && (up || (lie > 0 && lie < 2.72 && lie >= still - 0.02))) break; if (go === 13) lie = max(still, 2.4);
+  }
+  coins.push({ rad, t0, h, floorY, path, lie, up, spin: 6 + 7 * r(11), back: 3.08 + 0.36 * r(12), in: 3.50 + 0.12 * r(13), hx: 325 + 70 * r(14), hy: 762 + 36 * r(15) });
+}
+function coinAt(c, t) {
+  if (t < c.t0 || t > c.in + 0.3) return null;
+  const at = (q) => c.path[clamp(Math.round((q - c.t0) / STEP), 0, c.path.length - 1)], p = at(min(t, 2.9)), age = t - c.t0;
+  let sx = 1, sy = 1, y = p[1], x = p[0], rot = p[2]; const spin = c.spin * exp(-3.4 * age); sx = cos(spin); if (abs(sx) < 0.16) sx = 0.16 * (sx < 0 ? -1 : 1);
+  if (!c.up && t > c.lie) { const e = t - c.lie; sy = 1 - 0.56 * clamp(1 - exp(-9 * e) * (cos(17 * e)) * 1.0); }
+  y += c.rad * (1 - sy); let z = 2 + 46 * smooth(0, 0.07, age) * (1 - smooth(0.35, 0.95, age)) + 8 * smooth(0.6, 1, age) + (c.floorY - 940) * 0.12;
+  if (t > c.back) { const u = clamp((t - c.back) / (c.in - c.back)), w = pow(u, 2.3), hop = sin(PI * pow(u, 1.3)), sink = 62 * smooth(-0.02, 0.09, t - c.in); x = mix(x, c.hx, w); y = mix(y, c.hy, w) - hop * 70 + sink; sy = mix(sy, 1, smooth(0, 0.4, u)); rot += w * 5; sx *= mix(1, cos(w * TAU), 1); if (abs(sx) < 0.16) sx = 0.16; z = mix(z, 1, smooth(0.55, 0.9, u)) + hop * 8; }
+  return { x, y, r: c.rad, rot, sx, sy, z };
+}
+const coinShape = [];
+(function () { // local threads of one coin, radius one
+  let p = []; const turns = 4.6; for (let k = 0; k <= 120; k++) { const u = k / 120, a = u * turns * TAU, r = mix(0.40, 0.80, u); p.push([r * cos(a), r * sin(a), 5]); } coinShape.push({ p, w: 0.052, c: GOLD, m: 1 });
+  for (const [r, z, w, c] of [[0.86, 8.5, 0.074, hex("#f4c04a")], [0.965, 6, 0.062, GOLDD]]) { p = []; for (let k = 0; k <= 44; k++) { const a = k / 44 * TAU; p.push([r * cos(a), r * sin(a), z]); } coinShape.push({ p, w, c, m: 1, rope: 1 }); }
+  for (let q = 0; q < 5; q++) for (const o of [-0.16, 0, 0.16]) { const a = q / 5 * TAU, b = a + o * 1.7; coinShape.push({ p: [[0.07 * cos(a), 0.07 * sin(a), 5], [0.22 * cos(b), 0.22 * sin(b), 8.5], [0.40 * cos(a + o * 0.5), 0.40 * sin(a + o * 0.5), 6]], w: 0.05, c: hex("#fbdc8c"), m: 1 }); }
+})();
+function drawCoin(c, clip = 0) {
+  const { x, y, r, rot, sx, sy, z } = c, C = cos(rot), S = sin(rot), tf = (q, dz = 0) => { const a = q[0] * C - q[1] * S, b = q[0] * S + q[1] * C; return [x + a * r * sx, y + b * r * sy, z + q[2] + dz]; };
+  const ex = (1 - abs(sx)) * 5, ey = (1 - sy) * 11, disc = (ox, oy, col, dz) => { const p = [], w = [], vert = abs(sx) < sy; for (let k = 0; k <= 18; k++) { const u = -cos(PI * k / 18), h = max(0.02, sqrt(1 - u * u)); p.push(vert ? [x + ox, y + oy + u * r * sy, z + dz] : [x + ox + u * r * sx, y + oy, z + dz]); w.push(h * r * (vert ? abs(sx) : sy)); } thread(p, w, col, 2 + clip); };
+  if (ex > 0.6 || ey > 0.6) for (let k = 3; k > 0; k--) { disc(ex * k / 3, ey * k / 3, scale3(GOLDD, 0.75), 1.2 - k * 0.3); const p = []; for (let i = 0; i <= 30; i++) { const a = i / 30 * TAU; p.push([x + ex * k / 3 + cos(a) * r * 0.965 * sx, y + ey * k / 3 + sin(a) * r * 0.965 * sy, z + 5 - k * 0.4]); } thread(p, 1.7, k % 2 ? GOLDD : GOLD, 1 + clip); }
+  disc(0, 0, scale3(GOLDD, 0.8), 2.5);
+  for (const s of coinShape) thread(s.p.map((q) => tf(q)), s.w * r * mix(1, max(abs(sx), 0.4), 0.55) * mix(1, sy, 0.35), s.c, s.m + clip + (s.rope ? 0.5 : 0));
+}
+
+// ---------------------------------------------------------------- the mallet, a stitched patch on a pivot off to the right
+const malletSt = [];
+(function () { // a runs along the blow with the face at 0, b runs across, positive b is the handle side
+  const hh = (a) => 35 + 4 * sin(PI * clamp(a / 110)); let n = 0;
+  for (let j = 0; j < 30; j++) { const a = 1.8 + j * 3.67, band = (a > 14 && a < 30) || (a > 80 && a < 96), H = hh(a), l = j % 2 ? 5 : -3; let cuts = band ? [-H, H] : [-H, -H * 0.38 + l, H * 0.32 - l, H];
+    for (let k = 0; k < cuts.length - 1; k++) { const lum = band ? 1 : [3.7, 2.6, 1.0][k]; add2(arc([a, cuts[k] - 1, 12], [a + 1.5, cuts[k + 1] + 1, 12], 9, 7), 2.35, band ? scale3(INDIGO[2], rr(n, 0.9, 1.15)) : scale3(WOOD[clamp(Math.round(lum + rr(n, -0.5, 0.5)), 0, 4)], rr(n + 9, 0.95, 1.06))); n++; } }
+  for (let j = 0; j < 104; j++) { const b = 36 + j * 3.6, w = 11.5 - 1.5 * sin(j * 0.03); add2(arc([55 - w, b + 5, 9], [55 + w, b - 3, 9], 7, 6), 2.3, scale3(WOOD[clamp(Math.round(2.4 + rr(j + 700, -0.8, 0.8)), 1, 4)], 0.95), -1); }
+  const line = (pts, step, wd) => { for (let i = 0; i < pts.length - 1; i++) { const A = pts[i], B = pts[i + 1], L = hypot(B[0] - A[0], B[1] - A[1]), m = Math.round(L / step); for (let k = 0; k < m; k++) { const x0 = mix(A[0], B[0], k / m), y0 = mix(A[1], B[1], k / m), dx = (B[0] - A[0]) / m * 1.32, dy = (B[1] - A[1]) / m * 1.32, l = hypot(dx, dy), p = []; for (let q = 0; q <= 12; q++) { const c = q / 12 * TAU, al = 0.5 - 0.5 * cos(c), w = sin(c) * (0.55 + 0.45 * al) * wd; p.push([x0 + dx * al - dy / l * w, y0 + dy * al + dx / l * w, 13 + 2 * sin(PI * al)]); } add2(p, 1.55, hex("#3a1d12")); } } };
+  line([[0, -36], [30, -39], [80, -39], [110, -36], [110, 36], [80, 39], [30, 39], [0, 36], [0, -36]], 11, 4); line([[43, 42], [43, 400]], 11, 3.4); line([[67, 42], [67, 400]], 11, 3.4);
+  function add2(p, w, c, dz = 0) { malletSt.push({ p: dz ? p.map((q) => [q[0], q[1], q[2] + dz * 4]) : p, w, c }); }
+})();
+function malletPose(t) {
+  if (t < 0.68 || t > 2.75) return null;
+  // angle away from the blow, nought is contact
+  let a, ox = 0;
+    if (t < 0.92) { const k = smooth(0.68, 0.92, t); a = mix(0.10, 0.34, k); ox = 330 * (1 - (1 - pow(1 - clamp((t - 0.68) / 0.26), 3))); }
+  else if (t < 1.05) { a = 0.34 + 0.20 * smooth(0.92, 1.05, t); }
+  else if (t < HIT) { a = 0.54 * (1 - pow((t - 1.05) / 0.15, 2.4)); }
+  else { const e = t - HIT; a = -0.20 * sin(min(e * 11, PI)) * (e * 11 < PI ? 1 : 0) + 0.34 * smooth(0.16, 0.55, e) + 0.03 * sin(e * 9) * exp(-3 * e) * smooth(0.16, 0.3, e); ox = 430 * pow(smooth(1.95, 2.72, t), 1.3) - 8 * sin(PI * clamp((t - 1.78) / 0.24)) * (t < 2.02 ? -1 : 0); }
+  return { a, ox, z: 12 + 40 * clamp(a / 0.5, 0, 1) };
+}
+function drawMallet(t) {
+  const m = malletPose(t); if (!m) return;
+  // contact point and blow direction, the pivot sits 300 behind the head along the handle
+  const ux = -0.74, uy = 0.673, vx = 0.673, vy = 0.74, fx = IX + 3, fy = IY - 6, px = fx - ux * 55 + vx * 300, py = fy - uy * 55 + vy * 300, C = cos(m.a), S = sin(m.a);
+  const tf = (q) => { const X = fx - ux * q[0] + vx * q[1] - px, Y = fy - uy * q[0] + vy * q[1] - py; return [px + X * C - Y * S + m.ox, py + X * S + Y * C, q[2] + m.z]; };
+  thread([[0, 0, 8], [14, 0, 8], [55, 0, 8], [96, 0, 8], [110, 0, 8]].map(tf), [35, 37, 39, 37, 35], WOOD[0], 2); thread([[55, 36, 4], [55, 410, 4]].map(tf), 11, WOOD[0], 2);
+  for (const s of malletSt) thread(s.p.map(tf), s.w, s.c, 0);
+}
+
+// ---------------------------------------------------------------- geometry writer
+const VF = 14, MAXV = 260000, buf = new Float32Array(MAXV * VF), idx = new Uint32Array(MAXV * 3); let nv = 0, ni = 0;
+function thread(p, w, c, m = 0, u0 = 0) {
+  const n = p.length; let u = u0, psx = 0, psy = 0;
+  for (let i = 0; i < n; i++) {
+    const a = p[max(0, i - 1)], b = p[min(n - 1, i + 1)], q = p[i]; let tx = b[0] - a[0], ty = b[1] - a[1], tz = b[2] - a[2]; const l3 = hypot(tx, ty, tz) || 1, l2 = hypot(tx, ty); let sx = l2 > 1e-4 ? -ty / l2 : psx, sy = l2 > 1e-4 ? tx / l2 : psy; psx = sx; psy = sy;
+    if (i) u += hypot(q[0] - p[i - 1][0], q[1] - p[i - 1][1], q[2] - p[i - 1][2]); const hw = typeof w === "number" ? w : w[i];
+    for (let e = -1; e <= 1; e += 2) { const o = nv * VF; buf[o] = q[0] + sx * hw * e; buf[o + 1] = q[1] + sy * hw * e; buf[o + 2] = q[2]; buf[o + 3] = tx / l3; buf[o + 4] = ty / l3; buf[o + 5] = tz / l3; buf[o + 6] = sx; buf[o + 7] = sy; buf[o + 8] = e; buf[o + 9] = u; buf[o + 10] = hw; const ck = c; buf[o + 11] = ck[0]; buf[o + 12] = ck[1]; buf[o + 13] = ck[2] + 4 * Math.round(m * 2); nv++; }
+    if (i) { const k = nv - 4; idx[ni++] = k; idx[ni++] = k + 1; idx[ni++] = k + 2; idx[ni++] = k + 1; idx[ni++] = k + 3; idx[ni++] = k + 2; }
+  }
+}
+const dot = (x, y, r, c, m) => thread([[x - r, y, 0.4], [x, y, 0.4], [x + r, y, 0.4]], r, c, m);
+
+// ---------------------------------------------------------------- things that never move, the table rows and the pale sprigs
+function buildStill() {
+  const ink = hex("#33477f"), pale = hex("#e9dcbd"); let n = 0;
+  const loop = (x, y, a, L, W, col, w) => { const p = []; for (let q = 0; q <= 14; q++) { const c = q / 14 * TAU, al = 0.5 - 0.5 * cos(c), s = sin(c) * (0.35 + 0.65 * al) * W; p.push([x + cos(a) * al * L - sin(a) * s, y + sin(a) * al * L + cos(a) * s, 1.4 + 2 * sin(PI * al)]); } thread(p, w, col); };
+  for (let x = -6; x < 730; x += 10.6) loop(x, 930 + 0.9 * sin(x * 0.05), 0, 14, 4, scale3(ink, rr(n++, 0.85, 1.12)), 1.6);
+  for (let r = 0; r < 16; r++) { const y = 949 + r * 22, k = 0.9 * (1 - r / 18); for (let x = -20 + (r % 2) * 11.5; x < 740; x += 23) { const s = n++, a = [x + rr(s, -1.5, 1.5), y + 1.3 * sin(x * 0.021 + r) + rr(s + 7, -0.7, 0.7), 0], b = [a[0] + 13.5 + rr(s + 3, -1, 1.5), a[1] + rr(s + 5, -0.8, 0.8), 0]; thread(arc(a, b, 7, 2.4).map((q) => [q[0], q[1], max(-1, q[2] + 0.8)]), 1.75, scale3([mix(0.62, ink[0], k * 0.75), mix(0.58, ink[1], k * 0.75), mix(0.52, ink[2], k * 0.75)], rr(s + 11, 0.92, 1.08))); } }
+  for (let r = 0; r < 8; r++) for (let q = -1; q < 6; q++) { const x = 72 + q * 144 + (r % 2) * 72, y = 62 + r * 116; if (y > 905 || (y > 590 && abs(x - 360) < 215) || (y > 90 && y < 290 && x < 490)) continue; for (let k = 0; k < 5; k++) loop(x, y, -PI / 2 + (k - 2) * 0.62, k === 2 ? 22 : 19 - abs(k - 2) * 1.5, 5, pale, 1.5); thread(arc([x, y + 2, 1], [x + 2, y + 25, 1], 8, 1.5, 3), 1.6, pale); loop(x + 1, y + 16, -0.5, 13, 3.6, pale, 1.4); loop(x + 1, y + 16, PI + 0.5, 13, 3.6, pale, 1.4); }
+}
+
+// ---------------------------------------------------------------- one moment
+function buildMoment(t) {
+  PO = pose(t);
+  // needle holes and the chalk line, seen only where thread has gone
+  const gone = (s) => t > s.tau && t < s.rho; 
+  if (t > HIT && t < 3.95) {
+    for (const s of stitches) if (gone(s) && (s.over === 0 || s.over === 1 || s.over === 2)) { const a = s.p[0], b = s.p[s.p.length - 1], k = smooth(0, 0.04, t - s.tau); if (s.over === 0) { if (s.mid[1] > 682) dot(a[0], a[1], 1.7 * k, DARK, 3); dot(b[0], b[1], 1.6 * k, DARK, 3); } else dot(a[0], a[1], 1.5 * k, DARK, 3); }
+    for (const [pts, z] of chalk) thread(pts, z, CREAM, 4);
+  }
+  for (const s of stitches) {
+    if (t >= s.tau + 0.045 && t <= s.rho) continue;
+    let p = s.p, w = s.w; const pre = t < 2.5 && t > s.tau - 0.09;
+    if (pre) { const k = smooth(-0.09, 0.03, t - s.tau), n = p.length, cut = max(0, (t - s.tau) / 0.045), j = rnd(s.d * 100) - 0.5; p = p.map((q, i) => { const b = sin(PI * i / (n - 1)) * k; return [q[0] + b * 13 * j, q[1] + b * 5 * j, q[2] + b * 15]; }); if (cut > 0) p = p.slice(0, max(2, Math.ceil(n * (1 - cut)))); }
+    else if (t > 2.9) { const e = t - s.rho; if (e < 0.03) p = p.slice(0, max(2, Math.ceil(p.length * e / 0.03))); if (e < 0.16) { const k = 1 - e / 0.16; w *= 1 + 0.18 * k; p = p.map((q) => [q[0], q[1], q[2] + 5 * k]); } }
+    thread(p.map((q) => potM(q)), w, s.c, s.m);
+  }
+  if (t > HIT && t < 4) for (const g of groups) { const p = strand(g, t); if (p) { const n = p.length; thread(p, p.map((_, i) => g.w * (i < 2 ? 0.55 : 1)), g.kind === "fill" ? g.col : scale3(g.col, g.kind === "line" && g.col[0] < 0.4 ? 1.6 : 1), 0.5); } }
+  if (t > HIT) for (const c of coins) { const q = coinAt(c, t); if (q) drawCoin(q); }
+  if (t < 0.36) { const k = t / 0.35, y = mix(330, SLOTY + 34, 0.25 * k + 0.75 * k * k), f = cos(TAU * 1.5 * (1 - pow(k, 0.8))) ; drawCoin({ x: 360 + 5 * sin(k * 4) * (1 - k), y, r: 29, rot: 0.6 - k * 0.6, sx: abs(f) < 0.2 ? 0.2 * (f < 0 ? -1 : 1) : f, sy: 1, z: mix(44, 34, k) }, 10); }
+  drawMallet(t);
+}
+const chalk = [];
+(function () { const o = [], q = []; for (let h = 664; h <= 932; h += 5) o.push([360 + R(h) + 1, h + 2, 0.3]); for (let i = 0; i <= 14; i++) { const a = PI / 2 - PI * i / 14; o.push([360 + 74 * sin(a), 942 + 9 * cos(a), 0.3]); } for (let h = 932; h >= 664; h -= 5) o.push([360 - R(h) - 1, h + 2, 0.3]); chalk.push([o, 3.1]);
+  const e = []; for (let i = 0; i <= 26; i++) { const a = i / 26 * TAU; e.push([360 + 44 * cos(a), SLOTY + 11 * sin(a) - pow(44 * cos(a), 2) * 0.0022, 0.3]); } chalk.push([e, 1.7]); for (let i = 0; i <= 26; i++) { const a = i / 26 * TAU; q.push([360 + 21 * cos(a), 650 + 17 * sin(a), 0.3]); } chalk.push([q, 1.8]);
+  for (const h of [BAND0, BAND1]) { const b = []; for (let i = 0; i <= 26; i++) { const p = onPot(-1.5 + 3 * i / 26, h); b.push([p[0], p[1], 0.3]); } chalk.push([b, 1.7]); } })();
+
+// ---------------------------------------------------------------- drawing
+const cv = document.getElementById("c"), gl = cv.getContext("webgl2", { antialias: false, alpha: true, preserveDrawingBuffer: true }), BW = 1080, BH = 1920, SW = 1536, SH = 2560;
+const COMMON = `#version 300 es
+precision highp float; precision highp int;
+uniform highp sampler2D uSh; uniform float uT, uPuck, uRip;
+const vec3 L = normalize(vec3(-0.66,-0.60,0.62)); const vec2 K = vec2(0.80,0.72);
+float h1(float n){ uint x = uint(int(floor(n))) * 1597334677u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return float(x & 65535u) / 65535.0; }
+float h2(vec2 p){ ivec2 q = ivec2(floor(p)); uint x = uint(q.x) * 1597334677u ^ uint(q.y) * 3812015801u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return float(x & 65535u) / 65535.0; }
+float ns(vec2 p){ vec2 i = floor(p), f = p - i; f = f*f*(3.0-2.0*f); return mix(mix(h2(i),h2(i+vec2(1,0)),f.x),mix(h2(i+vec2(0,1)),h2(i+vec2(1,1)),f.x),f.y); }
+float shade(vec3 p, float bias, float soft){ vec2 c = p.xy + K * p.z; float s = 0.0, b = 0.0, nb = 0.0; float r0 = 0.0;
+  for(int i=0;i<8;i++){ float a = float(i)*2.4, r = 16.0*sqrt((float(i)+0.5)/8.0); vec2 q = c + r*vec2(cos(a),sin(a)); float z = texture(uSh, vec2((q.x+40.0)/800.0,(q.y+20.0)/1333.333)).r*220.0-10.0; if(z > p.z+bias){ b += z; nb += 1.0; } }
+  float gap = nb > 0.0 ? max(0.0, b/nb - p.z) : 6.0; float rad = clamp(0.8 + gap*0.13, 0.9, 11.0)*soft;
+  for(int i=0;i<16;i++){ float a = float(i)*2.4+0.7, r = rad*sqrt((float(i)+0.5)/16.0); vec2 q = c + r*vec2(cos(a),sin(a)); float z = texture(uSh, vec2((q.x+40.0)/800.0,(q.y+20.0)/1333.333)).r*220.0-10.0; s += smoothstep(bias, bias+1.6, z - p.z); }
+  return 1.0 - s/16.0; }
+vec3 lamp(vec2 p){ float d = length((p - vec2(250.0,560.0))*vec2(1.0,0.74)); return mix(vec3(1.10,1.055,0.97), vec3(0.70,0.655,0.62), smoothstep(180.0,860.0,d)); }
+`;
+const VS = `#version 300 es
+precision highp float; layout(location=0) in vec3 aP; layout(location=1) in vec3 aT; layout(location=2) in vec2 aS; layout(location=3) in vec3 aV; layout(location=4) in vec3 aC;
+uniform float uShadow; out vec3 P,T,C; out vec2 S; out vec3 V; flat out float M;
+void main(){ P=aP; T=aT; S=aS; V=aV; float m=floor(aC.b/4.0+0.01); C=vec3(aC.rg,aC.b-m*4.0); M=m*0.5; float z=(aP.z+10.0)/220.0;
+  if(uShadow>0.5){ vec2 q=aP.xy+vec2(0.80,0.72)*aP.z; gl_Position=vec4((q.x+40.0)/400.0-1.0,(q.y+20.0)/666.6667-1.0,1.0-2.0*z,1.0); } else gl_Position=vec4(aP.x/360.0-1.0,1.0-aP.y/640.0,1.0-2.0*z,1.0); }`;
+const FS_SH = `#version 300 es
+precision highp float; in vec3 P,C; flat in float M; in vec3 V; uniform float uClip; out vec4 o; void main(){ float m=M; if(m>9.0){ if(P.y>uClip) discard; m-=10.0; } if(m>2.6) discard; gl_FragDepth=(P.z+10.0+V.z*0.6*sqrt(max(0.0,1.0-V.x*V.x))*(m>1.8?0.0:1.0))/220.0; o=vec4(1); }`;
+const FS = COMMON + `in vec3 P,T,C; in vec2 S; in vec3 V; flat in float M; uniform float uClip; out vec4 o;
+void main(){ float m=M; if(m>9.0){ if(P.y>uClip - (P.x-360.0)*(P.x-360.0)*0.0022) discard; m-=10.0; }
+  float v=V.x, u=V.y, w=V.z, dome=sqrt(max(0.0,1.0-v*v)); vec3 lc=lamp(P.xy);
+  if(m>3.4){ float d=ns(P.xy*0.55)*0.6+ns(P.xy*1.7)*0.6; float a=smoothstep(0.42,0.75,d)*(1.0-abs(v)*0.6)*1.0*uPuck; gl_FragDepth=1.0-0.0001-(P.z+10.0)/220.0; o=vec4(vec3(0.66,0.78,0.95)*mix(0.62,1.0,shade(P,1.0,1.0)),a); return; }
+  if(m>2.6){ float r=length(vec2(v,(fract(0.5)-0.5)+ (u-w)/max(w,0.01))); float a=smoothstep(1.0,0.45,r)*0.82; gl_FragDepth=1.0-(P.z+10.0)/220.0; o=vec4(vec3(0.17,0.12,0.09),a); return; }
+  float z=P.z+w*0.9*dome*(m>1.8?0.0:1.0); gl_FragDepth=1.0-(z+10.0)/220.0;
+  vec3 N; vec3 t=normalize(T), s=vec3(S,0.0), up=normalize(cross(s,t)); if(up.z<0.0) up=-up;
+  float sh=shade(vec3(P.xy,z),1.8,1.0);
+  if(m>1.8){ float g=ns(P.xy*1.3); vec3 c=C*(0.55+0.3*g)*(0.45+0.55*sh); o=vec4(pow(c*lc,vec3(1.0)),1.0); return; }
+  bool gold=(m>0.9), rope=(m>1.4), loose=(m>0.4&&m<0.6);
+  float pitch=gold?(rope?5.2:3.4):7.4; float ph=(u/pitch+v*(gold?0.40:0.46))*6.28318; float ply=cos(ph);
+  N=normalize(s*v*1.05+up*(dome+0.18)+t*sin(ph)*(gold?0.42:0.20));
+  float fil=h1(floor((v*0.5+0.5)*7.0+u*0.16)+floor(u*0.05)*13.0+floor(C.r*900.0));
+  float nl=dot(N,L), dif=clamp(nl*0.78+0.26,0.0,1.0);
+  float tl=dot(t,L), tv=t.z, an=max(0.0, sqrt(max(0.0,1.0-tl*tl))*sqrt(max(0.0,1.0-tv*tv))-tl*tv);
+  vec3 H=normalize(L+vec3(0,0,1)); float nh=max(0.0,dot(N,H));
+  float crease=mix(0.34,1.0,pow(dome,0.75)); float groove=mix(gold?0.55:0.80,1.0,smoothstep(-1.0,-0.1,ply));
+  vec3 base=C*C*(0.86+0.28*fil); vec3 c;
+  float lit=mix(0.24,1.0,sh);
+  if(gold){ float sp=pow(nh,26.0)*1.5+pow(an,10.0)*pow(nh,5.0)*0.75; c=base*(0.30+1.05*dif)*crease*groove*lit+vec3(1.0,0.86,0.50)*sp*(0.45+0.75*fil)*mix(0.15,1.0,sh); }
+  else { float sp=pow(an,14.0)*pow(nh,3.5)*0.30+pow(nh,30.0)*0.16; c=base*(0.27+1.12*dif)*crease*groove*lit+(base*1.6+0.10)*sp*(0.55+0.7*fil)*mix(0.1,1.0,sh); }
+  c*=lc*1.12; c=c/(1.0+0.10*c); o=vec4(sqrt(c),1.0); }`;
+const FS_CL = COMMON + `out vec4 o; uniform float uK;
+float big(vec2 p){ vec2 q=p-vec2(360.0,806.0); float e=length(q/vec2(168.0,146.0)); float d=(e-1.0)*150.0, a=atan(q.y,q.x); float n=0.0;
+  float rad=smoothstep(0.0,14.0,d)*exp(-max(d,0.0)/38.0); vec2 c=vec2(cos(a),sin(a));
+  n+=(ns(c*9.0+3.0)+0.55*ns(c*19.0+9.0)-0.78)*rad*10.0*uPuck; n-=smoothstep(26.0,-8.0,d)*4.0*uPuck;
+  n+=(ns(p*0.0052+2.0)-0.5)*24.0+(ns(p*vec2(0.012,0.006)+7.0)-0.5)*9.0; n+=(ns(p*vec2(0.02,0.055))-0.5)*2.2*smoothstep(925.0,945.0,p.y);
+  if(uRip>0.0){ float r=length(p-vec2(497.0,722.0)), f=uRip*760.0; n+=sin((r-f)*0.055)*exp(-abs(r-f)/70.0)*9.0*exp(-uRip*3.2); } return n; }
+void main(){ vec2 p=vec2(gl_FragCoord.x,1920.0-gl_FragCoord.y)/1.5; float e=1.5; float h=big(p); vec2 g=vec2(big(p+vec2(e,0))-h,big(p+vec2(0,e))-h)/e;
+  vec2 q=p+g*3.2; q.x+=(ns(q*vec2(0.02,0.006))-0.5)*5.0; q.y+=(ns(q*vec2(0.006,0.02)+5.0)-0.5)*5.0; const float W=4.4;
+  vec2 c=q/W; vec2 id=floor(c), f=fract(c)-0.5; float ta=h1(id.x+300.0), tb=h1(id.y+900.0); float sa=ns(vec2(id.x*3.1,q.y*0.02)), sb=ns(vec2(q.x*0.02,id.y*3.7+40.0));
+  float wa=0.36+0.15*sa, wb=0.36+0.15*sb; float over=mod(id.x+id.y,2.0)<0.5?1.0:-1.0;
+  float ha=sqrt(max(0.0,1.0-pow(f.x/wa,2.0))), hb=sqrt(max(0.0,1.0-pow(f.y/wb,2.0)));
+  float za=ha>0.0?ha*0.6+over*cos(f.y*3.1416)*0.55:-1.0, zb=hb>0.0?hb*0.6-over*cos(f.x*3.1416)*0.55:-1.0;
+  vec3 N; float tone, dep; if(za>zb){ N=vec3(f.x/wa*0.85, over*sin(f.y*3.1416)*0.55, 0.9); tone=0.90+0.22*ta*0.6+0.12*sa; dep=za; N.y+=sin((q.y+q.x*0.8)*2.6)*0.10; } else { N=vec3(-over*sin(f.x*3.1416)*0.55, f.y/wb*0.85, 0.9); tone=0.88+0.22*tb*0.6+0.12*sb; dep=zb; N.x+=sin((q.x+q.y*0.8)*2.6)*0.10; }
+  if(dep<-0.5){ N=vec3(0,0,1); tone=0.42; } N.xy=N.xy*0.62-g*1.9; N=normalize(N); float nl=dot(N,L);
+  vec3 base=mix(vec3(0.70,0.585,0.415),vec3(0.80,0.70,0.53),clamp(tone*1.4-0.75,0.0,1.0)); float sl=ns(q*vec2(0.35,0.03)+3.0)*ns(q*0.05); base*=0.94+0.12*sl; if(h2(id+77.0)>0.992) base*=0.66;
+  base*=mix(vec3(1.0),vec3(0.80,0.83,0.90),smoothstep(926.0,934.0,p.y)*0.8);
+  float ao=mix(0.55,1.0,smoothstep(-0.7,0.5,dep)); float sh=shade(vec3(p-g*2.0,0.0),1.1,1.0);
+  vec3 c3=base*tone*ao*(0.34+1.02*max(0.0,nl*0.95+0.08))*mix(vec3(0.34,0.31,0.34),vec3(1.0),sh)*lamp(p)*1.27; o=vec4(sqrt(max(c3,0.0)),1.0); }`;
+const prog = (v, f) => { const p = gl.createProgram(); for (const [k, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, f]]) { const o = gl.createShader(k); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); gl.attachShader(p, o); } gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p; };
+const pSh = prog(VS, FS_SH), pTh = prog(VS, FS), pCl = prog("#version 300 es\nvoid main(){ vec2 p=vec2(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0); gl_Position=vec4(p,1.0,1.0); }", FS_CL);
+const mesh = () => { const vao = gl.createVertexArray(), vb = gl.createBuffer(), ib = gl.createBuffer(); gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, vb); [[3, 0], [3, 3], [2, 6], [3, 8], [3, 11]].forEach(([n, o], i) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, n, gl.FLOAT, false, VF * 4, o * 4); }); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); return { vao, vb, ib, n: 0 }; };
+const fill = (m) => { gl.bindVertexArray(m.vao); gl.bindBuffer(gl.ARRAY_BUFFER, m.vb); gl.bufferData(gl.ARRAY_BUFFER, buf.subarray(0, nv * VF), gl.DYNAMIC_DRAW); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx.subarray(0, ni), gl.DYNAMIC_DRAW); m.n = ni; };
+const still = mesh(), live = mesh(), empty = gl.createVertexArray(); buildStill(); fill(still);
+const shTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, shTex); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT32F, SW, SH); for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+const shF = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, shF); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shTex, 0); gl.drawBuffers([gl.NONE]);
+const msF = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, msF); const MS = min(4, gl.getParameter(gl.MAX_SAMPLES)); for (const [f, a] of [[gl.RGBA8, gl.COLOR_ATTACHMENT0], [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]]) { const r = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, r); gl.renderbufferStorageMultisample(gl.RENDERBUFFER, MS, f, BW, BH); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, a, gl.RENDERBUFFER, r); }
+const U = (p, n, v) => gl.uniform1f(gl.getUniformLocation(p, n), v), draw = (m) => { gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, m.n, gl.UNSIGNED_INT, 0); };
+window.seek = (t) => {
+  t = clamp(+t || 0, 0, 4.5); nv = ni = 0; buildMoment(t); fill(live);
+  const puck = 1 - 0.72 * smooth(1.25, 1.95, t) * (1 - smooth(3.1, 3.95, t)), chalkA = smooth(1.3, 1.7, t) * (1 - smooth(3.6, 3.92, t));
+  gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shF); gl.viewport(0, 0, SW, SH); gl.clearDepth(0); gl.clear(gl.DEPTH_BUFFER_BIT); gl.depthFunc(gl.GREATER); gl.useProgram(pSh); U(pSh, "uShadow", 1); U(pSh, "uClip", SLOTY); draw(still); draw(live);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, msF); gl.viewport(0, 0, BW, BH); gl.clearDepth(1); gl.depthFunc(gl.LEQUAL); gl.clear(gl.DEPTH_BUFFER_BIT | gl.COLOR_BUFFER_BIT); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, shTex);
+  gl.useProgram(pCl); U(pCl, "uPuck", puck); U(pCl, "uRip", t > HIT && t < 2.6 ? t - HIT : 0); gl.disable(gl.DEPTH_TEST); gl.bindVertexArray(empty); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.useProgram(pTh); U(pTh, "uShadow", 0); U(pTh, "uClip", SLOTY); U(pTh, "uPuck", chalkA); draw(still); draw(live);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, msF); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null); gl.blitFramebuffer(0, 0, BW, BH, 0, 0, BW, BH, gl.COLOR_BUFFER_BIT, gl.NEAREST); const err = gl.getError(); if (err) throw new Error("GL " + err);
+};
+window.seek(0);
+if (location.hash === "#play") { const go = (ms) => { window.seek((ms / 1000) % 4.5); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script>
+</body>
+</html>

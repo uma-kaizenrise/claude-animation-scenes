@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Stone mosaic</title>
+<style>html,body{margin:0;background:#1c4a4c;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style></head>
+<body><canvas id="c" width="1080" height="1920"></canvas>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script type="module">
+import * as THREE from "/tools/three.module.js";
+
+// ---------- small maths ----------
+const W = 720, H = 1280, S = 13, TAU = Math.PI * 2;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const mix = (a, b, u) => a + (b - a) * u;
+const smooth = (a, b, x) => { const u = clamp((x - a) / (b - a)); return u * u * (3 - 2 * u); };
+const rnd = (i, k = 0) => { let h = (i * 374761393 + k * 668265263 + 1274126177) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); h = Math.imul(h ^ (h >>> 16), 2246822519); return ((h ^ (h >>> 15)) >>> 0) / 4294967296; };
+const noise2 = (x, y) => { const a = Math.floor(x), b = Math.floor(y), u = smooth(0, 1, x - a), v = smooth(0, 1, y - b), n = (p, q) => rnd(p + q * 157, 77); return mix(mix(n(a, b), n(a + 1, b), u), mix(n(a, b + 1), n(a + 1, b + 1), u), v); };
+const smin = (a, b, k) => { const h = clamp(.5 + .5 * (b - a) / k); return mix(b, a, h) - k * h * (1 - h); };
+const box = (x, y, hx, hy, r) => { const qx = Math.abs(x) - hx + r, qy = Math.abs(y) - hy + r; return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r; };
+const ell = (x, y, rx, ry) => { const a = Math.hypot(x / rx, y / ry), b = Math.hypot(x / rx / rx, y / ry / ry); return b < 1e-6 ? -Math.min(rx, ry) : a * (a - 1) / b; };
+
+// ---------- the gullak outline ----------
+const CX = 360, CY = 800, RX = 165, RY = 139, TABLE = 930;
+const potSdf = (x, y) => {
+  x -= CX;
+  let d = ell(x, y - CY, RX, RY);
+  d = smin(d, box(x, y - 936, 70, 14, 5), 16);
+  d = smin(d, box(x, y - 668, 32, 8, 6), 14);
+  return smin(d, Math.hypot(x, y - 654) - 18, 7);
+};
+
+// ---------- laying rows of tiles along the contours of a field ----------
+function contours(f, level) {
+  const g = 5, x0 = -40, y0 = -40, nx = 161, ny = 273, v = new Float32Array(nx * ny), pts = new Map(), link = new Map(), out = [];
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) v[j * nx + i] = f(x0 + i * g, y0 + j * g) - level + 1e-5;
+  const join = (a, b) => { (link.get(a) || link.set(a, []).get(a)).push(b); (link.get(b) || link.set(b, []).get(b)).push(a); };
+  for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const k = j * nx + i, c = [v[k], v[k + 1], v[k + nx + 1], v[k + nx]], e = [];
+    const cut = (a, b, id, ax, ay, bx, by) => { if (c[a] < 0 === c[b] < 0) return; const u = c[a] / (c[a] - c[b]); if (!pts.has(id)) pts.set(id, [x0 + g * (i + mix(ax, bx, u)), y0 + g * (j + mix(ay, by, u))]); e.push(id); };
+    cut(0, 1, k * 2, 0, 0, 1, 0); cut(1, 2, (k + 1) * 2 + 1, 1, 0, 1, 1); cut(3, 2, (k + nx) * 2, 0, 1, 1, 1); cut(0, 3, k * 2 + 1, 0, 0, 0, 1);
+    if (e.length > 1) join(e[0], e[1]); if (e.length > 3) join(e[2], e[3]);
+  }
+  const seen = new Set(), walk = (s) => { const line = []; let p = s; while (p !== undefined && !seen.has(p)) { seen.add(p); line.push(pts.get(p)); p = link.get(p).find((q) => !seen.has(q)); } return line; };
+  for (const [k, l] of link) if (l.length === 1 && !seen.has(k)) out.push(walk(k));
+  for (const k of link.keys()) if (!seen.has(k)) { const l = walk(k); l.push(l[0]); out.push(l); }
+  return out;
+}
+let uid = 0;
+function layRow(f, level, ht, len, row, keep, out, count = 0) {
+  const grad = (x, y) => { const a = f(x + 1.5, y) - f(x - 1.5, y), b = f(x, y + 1.5) - f(x, y - 1.5), l = Math.hypot(a, b) || 1; return [a / l, b / l, l / 3]; };
+  for (const line of contours(f, level)) {
+    const at = [0]; for (let i = 1; i < line.length; i++) at.push(at[i - 1] + Math.hypot(line[i][0] - line[i - 1][0], line[i][1] - line[i - 1][1]));
+    const L = at[at.length - 1]; if (L < 9) continue;
+    const n = count || Math.max(1, Math.round(L / len)), step = L / n; let j = 0;
+    const cuts = []; for (let i = 0; i <= n; i++) cuts.push(clamp((i + (i && i < n ? (rnd(uid + i, 3) - .5) * (count ? .1 : .24) : 0)) * step, 0, L));
+    const point = (s) => { while (j < line.length - 2 && at[j + 1] < s) j++; while (j && at[j] > s) j--; const u = clamp((s - at[j]) / (at[j + 1] - at[j] || 1)); return [mix(line[j][0], line[j + 1][0], u), mix(line[j][1], line[j + 1][1], u)]; };
+    for (let i = 0; i < n; i++) {
+      const id = ++uid, a = point(cuts[i] + .75), b = point(cuts[i + 1] - .75), c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      if (!keep(c[0], c[1])) continue;
+      const ga = grad(...a), gb = grad(...b), jit = (k) => (rnd(id, k) - .5) * 1.3;
+      const ha = ht / 2 / clamp(ga[2], .75, 1.3) - .75, hb = ht / 2 / clamp(gb[2], .75, 1.3) - .75;
+      const poly = [[a[0] - ga[0] * ha + jit(10), a[1] - ga[1] * ha + jit(11)], [b[0] - gb[0] * hb + jit(12), b[1] - gb[1] * hb + jit(13)], [b[0] + gb[0] * hb + jit(14), b[1] + gb[1] * hb + jit(15)], [a[0] + ga[0] * ha + jit(16), a[1] + ga[1] * ha + jit(17)]];
+      out.push({ id, poly, row, i, n, arc: cuts[i] });
+    }
+  }
+}
+const area = (p) => { let a = 0; for (let i = 0, j = p.length - 1; i < p.length; j = i++) a += p[j][0] * p[i][1] - p[i][0] * p[j][1]; return a / 2; };
+const centre = (p) => { let x = 0, y = 0; for (const q of p) { x += q[0]; y += q[1]; } return [x / p.length, y / p.length]; };
+// Cuts a tile along a line, as a tile setter nips it, and leaves a grout gap at the cut.
+const half = (p, nx, ny, o) => { const r = []; for (let i = 0; i < p.length; i++) { const a = p[i], b = p[(i + 1) % p.length], da = a[0] * nx + a[1] * ny - o, db = b[0] * nx + b[1] * ny - o; if (da <= 0) r.push(a); if (da < 0 !== db < 0 && da !== db) { const u = da / (da - db); r.push([mix(a[0], b[0], u), mix(a[1], b[1], u)]); } } return r.length > 2 && Math.abs(area(r)) > 9 ? r : null; };
+function nip(p, f) {
+  const [x, y] = centre(p), d = f(x, y); if (d > 11) return [null, p]; if (d < -11) return [p, null];
+  let gx = f(x + 1, y) - f(x - 1, y), gy = f(x, y + 1) - f(x, y - 1); const l = Math.hypot(gx, gy) || 1; gx /= l; gy /= l;
+  const o = x * gx + y * gy - d / clamp(l / 2, .5, 2);
+  return [half(p, gx, gy, o - .7), half(p, -gx, -gy, -o - .7)];
+}
+
+// The true distance in from the outline, so the inner rows meet the rim everywhere.
+const edge = contours(potSdf, 0)[0];
+const inside = (x, y) => { if (potSdf(x, y) >= 0) return -potSdf(x, y) * -1; let d = 1e9; for (let i = 1; i < edge.length; i++) { const a = edge[i - 1], b = edge[i], ex = b[0] - a[0], ey = b[1] - a[1], u = clamp(((x - a[0]) * ex + (y - a[1]) * ey) / (ex * ex + ey * ey || 1)); d = Math.min(d, Math.hypot(x - a[0] - ex * u, y - a[1] - ey * u)); } return -d; };
+
+// ---------- colours ----------
+const C = (h) => { const c = new THREE.Color(h); return [c.r, c.g, c.b]; };
+const lerpC = (a, b, u) => [mix(a[0], b[0], u), mix(a[1], b[1], u), mix(a[2], b[2], u)];
+const ramp = (list, u) => { u = clamp(u) * (list.length - 1); const i = Math.min(list.length - 2, Math.floor(u)); return lerpC(list[i], list[i + 1], u - i); };
+const TERRA = ["#5e1f10", "#84301a", "#a84222", "#c4552c", "#d96e40", "#eb9465"].map(C);
+const TEAL = ["#10414a", "#17555a", "#1f6b6b", "#2b817d", "#4a9c93"].map(C);
+const SLATE = ["#2f3942", "#3e4a54", "#4e5c67", "#61707b", "#7c8b94"].map(C);
+const CREAM = C("#ecdcb8"), GOLD = C("#f4b430"), BRONZE = C("#6b430c"), DEEP = C("#0f5557"), SLOT = C("#120b09"), GROUT = C("#c9b996"), BED = C("#ab9871");
+const HONEY = ["#b98547", "#d3a05c", "#e4b975"].map(C), BARK = ["#4c2a14", "#5f381c"].map(C), HANDLE = ["#8f5a2b", "#a66d38"].map(C);
+const STONE = [.62, 0], GLASS = [.34, .0], METAL = [.27, .92], SOFT = [.44, .3];
+
+// ---------- the floor ----------
+const wall = [], table = [], pot = [];
+{
+  const f = (x, y) => potSdf(x, y) + 9 * Math.sin(x / 74 + y / 131) * smooth(20, 220, potSdf(x, y));
+  for (let k = -4; k < 74; k++) layRow(f, (k + .5) * S, S, k < 1 ? 12 : 13.5, k, (x, y) => y < TABLE + 8 && x > -12 && x < W + 12 && y > -12, wall);
+  for (const q of wall.splice(0)) { q.poly = half(q.poly, 0, 1, TABLE - .7); if (q.poly) wall.push(q); }
+  for (const q of wall) {
+    [q.x, q.y] = centre(q.poly); q.d = potSdf(q.x, q.y);
+    const flow = noise2(q.row * .55 + 40, q.arc / 95), far = smooth(80, 620, Math.hypot(q.x - 330, q.y - 640));
+    q.col = ramp(TEAL, .74 - far * .5 + (flow - .5) * .8 + (rnd(q.id, 1) - .5) * .3 + (q.row === 0 ? .22 : 0)); q.mat = rnd(q.id, 2) < .3 ? GLASS : STONE;
+    const r = rnd(q.id, 4), calm = q.x > 30 && q.x < 470 && q.y > 120 && q.y < 260;
+    if (r < .009 && !calm) { q.col = GOLD; q.mat = METAL; } else if (r > .985) q.col = lerpC(C("#5fa79c"), CREAM, rnd(q.id, 5) * .3);
+  }
+  let y = TABLE; for (let k = 0; y < H + 14; k++) { const h = k === 0 ? 12 : Math.min(16.5, 12 + k * .45), g = (px, py) => py + (k ? 2.6 * Math.sin(px / 83 + k * .35) * Math.min(1, k / 4) : 0); layRow(g, y + h / 2, h, h * 1.22, k, (x) => x > -14 && x < W + 14, table); y += h; }
+  for (const q of table.splice(0)) { if (q.row < 2) { q.poly = half(q.poly, 0, -1, -TABLE - .3); } if (q.poly) table.push(q); }
+  for (const q of table) {
+    [q.x, q.y] = centre(q.poly); q.d = potSdf(q.x, q.y);
+    q.col = q.row === 0 ? lerpC(CREAM, C("#b9a98a"), rnd(q.id, 1) * .8) : ramp(SLATE, .62 + (noise2(q.row * .6, q.arc / 90 + 9) - .5) * .7 + (rnd(q.id, 1) - .5) * .3 - smooth(1040, 1280, q.y) * .3); q.mat = q.row && rnd(q.id, 2) < .16 ? GLASS : STONE;
+    q.under = smooth(1.25, .5, Math.hypot((q.x - 385) / 175, (q.y - 950) / 34));
+  }
+}
+{
+  const G = (x, y) => y - 32 * Math.sqrt(Math.max(.04, 1 - ((x - CX) / 172) ** 2)), slot = 730 - 32, rim = [], body = [];
+  layRow((x, y) => -inside(x, y), 6.2, 11.6, 12, 0, () => true, rim);
+  const row = (g, h, j) => layRow(G, g, h, 12.6, j, (x, y) => potSdf(x, y) < -6, body, j > 4 && j < 10 ? 65 : 0);
+  row(slot, 18, 0); for (let j = 1; j < 20; j++) { row(slot + 9 + (j - .5) * S, S, j); row(slot - 9 - (j - .5) * S, S, -j); }
+  for (const q of body) { q.poly = nip(q.poly, (x, y) => inside(x, y) + 12.4)[0]; if (q.poly) pot.push(q); }
+  for (const q of rim) { q.rim = true; pot.push(q); }
+  for (const q of pot) {
+    [q.x, q.y] = centre(q.poly);
+    const nx = clamp((q.x - CX) / RX, -1, 1), ny = clamp((q.y - CY) / RY, -1.1, 1), nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny)), l = -.5 * nx - .55 * ny + .62 * nz, r = rnd(q.id, 1) - .5;
+    q.nx = nx; q.ny = ny; q.mat = STONE; q.col = ramp(TERRA, .24 + l * .68 + r * .26);
+    if (q.rim) q.col = ramp(TERRA, .1 + clamp(l) * .62 + r * .16);
+    else if (q.row === 0 && Math.abs(q.x - CX) < 49) { q.col = SLOT; q.mat = GLASS; q.slot = 1; }
+    else if (Math.abs(q.row) === 1 && Math.abs(q.x - CX) < 56) q.col = q.row < 0 ? TERRA[1] : TERRA[5];
+    else if (q.row >= 5 && q.row <= 9) {
+      const shade = clamp(.62 + l * .42, .4, 1.04), c = (q.i + 400) % 4, k = q.row === 5 || q.row === 9 ? CREAM : q.row === 6 ? (c === 0 ? CREAM : DEEP) : q.row === 7 ? (c % 2 ? CREAM : c === 0 ? DEEP : GOLD) : c === 2 ? CREAM : DEEP;
+      q.col = k.map((v) => v * shade * (1 + r * .22)); if (k === GOLD) q.mat = SOFT;
+    }
+  }
+}
+
+// ---------- the coin and the mallet that pass through the floor ----------
+const COIN = 43, SLOTY = 731;
+const coinAt = (t) => { const u = clamp(t / .35, 0, 1.2); return { x: CX, y: 330 + 445 * (.3 * u + .7 * u * u), w: Math.max(.16, Math.abs(Math.cos((1 - Math.min(1, u)) * TAU))) }; };
+const coinSdf = (t, r) => { const c = coinAt(t), rx = Math.max(5, r * c.w - (1 - c.w) * (COIN - r) * .4); return (x, y) => t > .4 ? 99 : Math.max(ell(x - c.x, y - c.y, rx, r), y - SLOTY); };
+const PIV = [768, 876], ARM = 333, BASE = Math.atan2(-.64, -.77);
+function malletAt(t) {
+  let a, off = 0;
+  if (t < 1) { a = mix(.34, .7, smooth(.72, 1, t)); off = 300 * (1 - (1 - (1 - clamp((t - .68) / .27)) ** 3)); }
+  else if (t < 1.2) { const u = (t - 1) / .2; a = .7 + .05 * Math.sin(Math.min(1, u * 3) * Math.PI) - .7 * u ** 2.6; }
+  else { const s = t - 1.2; a = -.05 * Math.sin(clamp(s / .1) * Math.PI) + .3 * smooth(.06, .34, s) - .05 * Math.sin(clamp((s - .3) / .3) * Math.PI); off = 420 * smooth(.62, 1.25, s) ** 1.5; a += .25 * smooth(.6, 1.2, s); }
+  const th = BASE + a, dx = Math.cos(th), dy = Math.sin(th); return { px: PIV[0] + off, py: PIV[1], dx, dy, hx: PIV[0] + off + dx * ARM, hy: PIV[1] + dy * ARM };
+}
+const headSdf = (m, w) => (x, y) => { x -= m.hx; y -= m.hy; return box(-x * m.dy + y * m.dx, x * m.dx + y * m.dy, w, w < 50 ? 60 : 37, 9); };
+const handleSdf = (m) => (x, y) => { x -= m.px; y -= m.py; return box(-x * m.dy + y * m.dx, x * m.dx + y * m.dy - ARM / 2 + 60, 13, ARM / 2 + 100, 6); };
+const DT = .028, STEPS = 9;
+function actors(t) {
+  const list = [];
+  if (t < .75) list.push({ near: (x, y) => Math.abs(x - CX) < 75 && y > 230 && y < 800, now: coinSdf(t, COIN), inner: coinSdf(t, COIN * .66), past: Array.from({ length: STEPS + 1 }, (_, i) => coinSdf(t - i * DT, COIN)), dir: [0, 1], up: 5, paint: (id, k) => [lerpC(GOLD, k ? C("#a85c08") : C("#ffdc74"), k ? .7 + .3 * rnd(id, 6) : .4 + .6 * rnd(id, 6)), SOFT] });
+  if (t > .66 && t < 2.75) {
+    const M = Array.from({ length: STEPS + 1 }, (_, i) => malletAt(t - i * DT)), v = [M[0].hx - M[1].hx, M[0].hy - M[1].hy], l = Math.hypot(...v), dir = l > .5 ? [v[0] / l, v[1] / l] : [1, 0], near = (x, y) => x > 360 && y > 330 && y < 1010;
+    list.push({ near, now: headSdf(M[0], 55), inner: headSdf(M[0], 39), past: M.map((m) => headSdf(m, 55)), dir, up: 7, paint: (id, k) => [k ? ramp(HONEY, rnd(id, 6)) : ramp(BARK, rnd(id, 6)), STONE] });
+    list.push({ near, now: handleSdf(M[0]), past: M.map(handleSdf), dir, up: 4, paint: (id) => [ramp(HANDLE, rnd(id, 6)), STONE] });
+  }
+  return list;
+}
+// Rings that run out through the floor from a knock.
+const KNOCKS = [[.34, CX, 730, 1100, 4, 170], [1.2, 480, 705, 1500, 9, 420], [3.9, CX, 900, 1000, 3.2, 230]];
+function shake(x, y, t) {
+  let z = 0, ax = 0, ay = 0;
+  for (const [t0, x0, y0, v, amp, reach] of KNOCKS) { if (t < t0) continue; const dx = x - x0, dy = y - y0, r = Math.hypot(dx, dy) + 1, s = t - t0 - r / v; if (s < 0 || s > .75) continue; const e = (t0 > 3 ? smooth(4.42, 4.15, t) : 1) * amp * Math.exp(-s * 8.5 - r / reach) * (1 - s / .75); z += e * Math.abs(Math.sin(s * 21)); const k = e * .05 * Math.sin(s * 21 + .6) * smooth(0, .03, s); ax += k * dx / r; ay += k * dy / r; }
+  return [z, ax, ay];
+}
+// The wobble, a rock on the foot. Higher tiles lag a little, so it runs up the pot.
+const rock = (t) => { const f = (t0, a, n) => { const s = t - t0; return s < 0 || s > n ? 0 : a * Math.sin(s * 19) * Math.exp(-s * 6) * (1 - s / n); }; return f(.33, .115, .6) + f(3.9, .045, .5); };
+const PY = 948;
+const lean = (y, t) => rock(t - clamp((PY - y) / 300) * .03);
+const posed = (x, y, t) => { const a = lean(y, t); return a ? potSdf(CX + (x - CX) * Math.cos(a) + (y - PY) * Math.sin(a), PY - (x - CX) * Math.sin(a) + (y - PY) * Math.cos(a)) : potSdf(x, y); };
+
+// ---------- the break ----------
+const HIT = [486, 702], T0 = 1.2, BACK = 2.9, GRAV = 1850;
+const spread = (dx, m) => dx / (1 + (Math.abs(dx) / m) ** 8) ** .125;
+const groups = Array.from({ length: 11 }, (_, i) => { const a = i * 2.39996, r = Math.sqrt((i + .5) / 11); return { x: CX + Math.cos(a) * r * 150, y: 800 + Math.sin(a) * r * 128, i }; });
+function flight(o, i, vx, vy, m, drag) { // closed form, launch, fall, two bounces, rest
+  o.vx = vx; o.drag = drag; o.m = m; o.xe = CX + spread(o.x + vx / drag - CX, m);
+  const D = o.yr - o.y; if (vy * vy + 2 * GRAV * D < 9e3) vy = -Math.sqrt(Math.max(0, 9e3 - 2 * GRAV * D));
+  o.vy = vy; o.tl = (-vy + Math.sqrt(vy * vy + 2 * GRAV * D)) / GRAV; const v = vy + GRAV * o.tl; o.b1 = v * o.e; o.b2 = o.b1 * o.e; o.d1 = 2 * o.b1 / GRAV; o.d2 = 2 * o.b2 / GRAV;
+}
+function fly(o, s) {
+  const x = CX + spread(o.x + o.vx * (1 - Math.exp(-o.drag * s)) / o.drag - CX, o.m), u = clamp(s / o.tl); let y;
+  if (s < o.tl) y = o.y + o.vy * s + GRAV * s * s / 2; else { const a = s - o.tl, b = a - o.d1; y = o.yr - (a < o.d1 ? o.b1 * a - GRAV * a * a / 2 : b < o.d2 ? o.b2 * b - GRAV * b * b / 2 : 0); }
+  const z = o.zr * smooth(0, 1, u) + o.zp * Math.sin(Math.PI * u ** .55), low = 640 + (o.yr - 640) * (1300 - Math.max(0, z - o.zr)) / 1300; // nothing loose shows below the heap, the caption sits there
+  return [x, s < o.tl ? Math.min(y, low) : y, z];
+}
+for (const g of groups) { const a = rnd(g.i, 61) * TAU; g.ax = [Math.cos(a), Math.sin(a), (rnd(g.i, 62) - .5) * 2.2]; g.turn = .75 + rnd(g.i, 63) * .55; }
+for (const q of pot) {
+  const R = (k) => rnd(q.id, k); let g = groups[0], best = 1e9; for (const c of groups) { const d = Math.hypot(c.x - q.x, c.y - q.y) + noise2(q.x / 22 + c.i * 9, q.y / 22) * 26; if (d < best) best = d, g = c; }
+  const dx = g.x - 388, dy = g.y - 772, l = Math.hypot(dx, dy) + 30, sp = mix(560, 900, rnd(g.i, 21)),  stray = R(23) < .13, loose = stray ? 420 : 24;
+  q.t0 = T0 + Math.hypot(q.x - HIT[0], q.y - HIT[1]) / 3600 + R(24) * .012; q.e = .24;
+  q.zp = 130 + rnd(g.i, 25) * 220 + (R(26) < .07 ? 330 : R(26) * 60);
+  const vx = dx / l * sp * 1.42 + (R(27) - .5) * loose, vy = dy / l * sp * .66 - 440 + (R(28) - .5) * loose, xe = q.x + vx / 4;
+  const mound = Math.exp(-(((xe - CX) / 230) ** 2)); q.yr = 948 + R(29) * 44 - mound * 104 * R(30) ** 1.15; q.zr = 9 + mound * 30 * R(31) + (q.yr - 840) * .16;
+  flight(q, q.id, vx, vy, 338, 4);
+  q.hold = stray ? .03 : .36 + .2 * R(32); q.g = g; q.gx = q.x - g.x; q.gy = g.y - q.y; q.turn = (R(33) < .5 ? 1 : 2) * (R(34) < .5 ? -1 : 1); const a = R(35) * TAU; q.ax = [Math.cos(a), Math.sin(a), (R(36) - .5) * .8]; q.rz = (R(37) - .5) * 5; q.lay = [(R(38) - .5) * .9, (R(39) - .5) * .9];
+  q.arr = 3.34 + .5 * clamp((952 - q.y) / 310) + (R(40) - .5) * .07; q.go = Math.max(BACK + R(41) * .07, q.arr - .66);
+  q.loc = q.poly.map((p) => [p[0] - q.x, q.y - p[1]]);
+}
+const coins = Array.from({ length: 16 }, (_, i) => {
+  const R = (k) => rnd(i + 900, k), a = i * 2.39996 + 1, r = Math.sqrt((i + .5) / 16), o = { id: i + 9000, x: CX + Math.cos(a) * r * 108, y: 838 + Math.sin(a) * r * 66, e: .34 };
+  o.t0 = T0 + .045 + Math.hypot(o.x - HIT[0], o.y - HIT[1]) / 3600 + R(1) * .03; o.zp = 90 + R(2) * 260; o.yr = 916 + ((i * 7) % 16) / 16 * 56; o.zr = 14 + (o.yr - 900) * .5 + i * .3;
+  const lane = ((i * 11 + 3) % 16) / 7.5 - 1, want = CX + Math.sign(lane) * Math.abs(lane) ** 1.35 * 296 + (R(10) - .5) * 26; flight(o, i, 0, -470 - R(4) * 400, 322, 3); o.vx = (want - o.x) * 3.1; o.turn = 1 + (i % 2); const b = R(5) * TAU; o.ax = [Math.cos(b), Math.sin(b), 0]; o.lay = [(R(6) - .5) * .7, (R(7) - .5) * .7]; o.rz = 0;
+  o.arr = 3.2 + .22 * clamp((905 - o.y) / 140) + R(8) * .04; o.go = BACK + R(9) * .05; return o;
+});
+const rot = (x, y, z, a) => { const l = Math.hypot(x, y, z) || 1, c = Math.cos(a), s = Math.sin(a), k = 1 - c; x /= l; y /= l; z /= l; return [c + x * x * k, x * y * k - z * s, x * z * k + y * s, y * x * k + z * s, c + y * y * k, y * z * k - x * s, z * x * k - y * s, z * y * k + x * s, c + z * z * k]; };
+const mul = (a, b) => { const r = []; for (let i = 0; i < 9; i += 3) for (let j = 0; j < 3; j++) r.push(a[i] * b[j] + a[i + 1] * b[j + 3] + a[i + 2] * b[j + 6]); return r; };
+const tip = (ax, ay) => { const a = Math.hypot(ax, ay); return a < 1e-4 ? rot(1, 0, 0, 0) : rot(ay, ax, 0, a); }; // leans toward a picture direction
+// Where a loose piece is at t, its place, its turn, and how far it is on the way home.
+function loose(o, t, coin) {
+  const s = Math.max(0, Math.min(t, BACK + .2) - o.t0), rest = fly(o, s), u = clamp((s - (o.hold || 0)) / (o.tl - (o.hold || 0))), sp = 1 - (1 - u) ** 1.5, roll = coin ? -(rest[0] - o.x) / 29 : o.rz * sp;
+  let p = rest, k = sp, ang = o.turn * TAU * sp, spin = roll;
+  let plate = null; // tiles of one piece turn together like a curved plate until each works loose
+  if (o.g && s < o.tl) { const h = smooth(0, .42, s) * (1 - smooth(.66, 1, s / o.tl)); if (h > 0) { plate = rot(...o.g.ax, o.g.turn * h); const q = plate, x = o.gx, y = o.gy; p = [rest[0] + q[0] * x + q[1] * y - x, rest[1] - (q[3] * x + q[4] * y - y), Math.max(10, rest[2] + q[6] * x + q[7] * y)]; } }
+  if (t > o.go) { const v = clamp((t - o.go) / (o.arr - o.go)), e = v ** 2.7, arc = Math.sin(Math.PI * e); p = [mix(rest[0], o.x, e), mix(rest[1], o.y, e) - arc * 46 - 5 * Math.sin(clamp(v * 2.4) * Math.PI), mix(rest[2], coin ? 2.5 : 8, e) + arc * 95 + 7 * Math.sin(clamp(v * 2) * Math.PI)]; k = sp * (1 - e); ang += o.turn * TAU * e; spin = roll * (1 - e); }
+  const M = mul(rot(0, 0, 1, spin), mul(rot(...o.ax, ang), tip(o.lay[0] * k, o.lay[1] * k)));
+  return [p, plate ? mul(plate, M) : M];
+}
+
+// ---------- one mesh, filled again for every frame ----------
+const MAXV = 620000, bp = new Float32Array(MAXV * 3), bn = new Float32Array(MAXV * 3), bc = new Float32Array(MAXV * 3), bm = new Float32Array(MAXV * 4); let nv = 0;
+function vert(x, y, z, n, col, mat, lx, ly) { const a = nv * 3, b = nv * 4; bp[a] = x; bp[a + 1] = y; bp[a + 2] = z; bn[a] = n[0]; bn[a + 1] = n[1]; bn[a + 2] = n[2]; bc[a] = col[0]; bc[a + 1] = col[1]; bc[a + 2] = col[2]; bm[b] = mat[0]; bm[b + 1] = mat[1]; bm[b + 2] = lx; bm[b + 3] = ly; nv++; }
+// A cut tile, loc is its outline around its centre with y up, th its thickness, M its turn, pos its centre in world units.
+function tile(loc, th, M, px, py, pz, col, mat, id, back, bevel = 1.5) {
+  const n = loc.length, flip = area(loc) < 0, top = [], mid = [], low = [], P = (x, y, z) => [px + M[0] * x + M[1] * y + M[2] * z, py + M[3] * x + M[4] * y + M[5] * z, pz + M[6] * x + M[7] * y + M[8] * z], N = (x, y, z) => [M[0] * x + M[1] * y + M[2] * z, M[3] * x + M[4] * y + M[5] * z, M[6] * x + M[7] * y + M[8] * z];
+  const ox = (id % 97) * 31, oy = (id % 89) * 37, L = flip ? loc.slice().reverse() : loc;
+  for (const [x, y] of L) { const l = Math.hypot(x, y) || 1, k = Math.max(.3, 1 - bevel * 1.25 / l); top.push(P(x * k, y * k, th / 2)); mid.push(P(x, y, th / 2 - bevel * .8)); low.push(P(x * .96, y * .96, -th / 2)); }
+  const up = N(0, 0, 1), dn = N(0, 0, -1), v = (q, i, m, c = col) => vert(q[0], q[1], q[2], m, c, mat, L[i][0] + ox, L[i][1] + oy);
+  for (let i = 1; i < n - 1; i++) { v(top[0], 0, up); v(top[i], i, up); v(top[i + 1], i + 1, up); if (back) { v(low[0], 0, dn); v(low[i + 1], i + 1, dn); v(low[i], i, dn); } }
+  const dim = [col[0] * .72, col[1] * .7, col[2] * .7];
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n, ex = L[j][0] - L[i][0], ey = L[j][1] - L[i][1], l = Math.hypot(ex, ey) || 1, a = N(ey / l * .7, -ex / l * .7, .72), b = N(ey / l, -ex / l, 0); v(mid[i], i, a); v(mid[j], j, a); v(top[j], j, a); v(mid[i], i, a); v(top[j], j, a); v(top[i], i, a); v(low[i], i, b, dim); v(low[j], j, b, dim); v(mid[j], j, b, dim); v(low[i], i, b, dim); v(mid[j], j, b, dim); v(mid[i], i, b, dim); }
+}
+function flat(poly, z, col) { const L = area(poly) > 0 ? poly.slice().reverse() : poly, up = [0, 0, 1], m = [.95, 0]; for (let i = 1; i < L.length - 1; i++) for (const q of [L[0], L[i], L[i + 1]]) vert(q[0] - 360, 640 - q[1], z, up, col, m, q[0], q[1]); }
+// A tile that stays in the floor. Its own small lean and height never change.
+function set(poly, id, col, mat, z, ax, ay) { const [x, y] = centre(poly); tile(poly.map((p) => [p[0] - x, y - p[1]]), 9, tip(ax + (rnd(id, 50) - .5) * .13, ay + (rnd(id, 51) - .5) * .13), x - 360, 640 - y, 3 + z + rnd(id, 52) * 1.8, col, mat, id); }
+const ringTile = (a0, a1, r0, r1) => { const p = []; for (let i = 0; i <= 2; i++) { const a = mix(a0, a1, i / 2); p.push([Math.cos(a) * r1, Math.sin(a) * r1]); } p.push([Math.cos(a1) * r0, Math.sin(a1) * r0], [Math.cos(a0) * r0, Math.sin(a0) * r0]); return p; };
+const disc = (r, n) => Array.from({ length: n }, (_, i) => [Math.cos(i / n * TAU) * r, Math.sin(i / n * TAU) * r]), CR = 29;
+const COINPARTS = [[disc(CR - 2, 16), 5, 0, 0, 0, 0]]; for (let i = 0; i < 9; i++) { const p = ringTile(i / 9 * TAU + .05, (i + 1) / 9 * TAU - .05, CR * .64, CR), c = centre(p); COINPARTS.push([p.map((q) => [q[0] - c[0], q[1] - c[1]]), 10, c[0], c[1], 0, 1]); } COINPARTS.push([disc(CR * .27, 6), 7.5, 0, 0, 0, 2]); for (let i = 0; i < 6; i++) { const p = ringTile(i / 6 * TAU + .55, (i + 1) / 6 * TAU + .45, CR * .32, CR * .58), c = centre(p); COINPARTS.push([p.map((q) => [q[0] - c[0], q[1] - c[1]]), 7, c[0], c[1], 0, 3]); }
+
+function paintFloor(q, poly, t, acts, base) {
+  const [sz, sx, sy] = shake(q.x, q.y, t); let ax = sx, ay = sy, z = sz, rest = [poly];
+  for (const A of acts) {
+    if (!A.near(q.x, q.y)) continue;
+    let was = 0, sw = 0; const pr = A.past.map((f) => smooth(20, -4, f(q.x, q.y)));
+    for (let i = 0; i < STEPS; i++) { const s = i * DT, d = pr[i] - pr[i + 1]; sw += d * Math.exp(-s * 11) * Math.cos(s * 24); was += Math.max(0, -d) * Math.exp(-s * 12) * Math.sin(s * 24 + .5); }
+    ax += A.dir[0] * sw * .62; ay += A.dir[1] * sw * .62; z += A.up * pr[0] + 4 * Math.max(0, was);
+    const out = []; for (const p of rest) { const [a, b] = nip(p, A.now); if (b) out.push(b); if (a) { const cut = A.inner ? nip(a, A.inner) : [null, a]; cut.forEach((c, i) => { if (c) { const [col, mat] = A.paint(q.id, i === 0); set(c, q.id, col, mat, z + (A.inner && i ? 1.6 : 0), ax, ay); } }); } } rest = out;
+  }
+  for (const p of rest) set(p, q.id, base, q.mat, z, ax, ay);
+}
+function build(t) {
+  nv = 0; flat([[-600, -600], [1320, -600], [1320, 1900], [-600, 1900]], 0, GROUT);
+  const acts = actors(t), whole = t < T0 || t >= 3.9, moving = rock(t) || rock(t - .03);
+  const f = (x, y) => posed(x, y, t), under = t < T0 ? 1 : 1 - smooth(1.22, 1.5, t) + smooth(3.35, 3.8, t);
+  for (const list of [wall, table]) for (const q of list) {
+    let p = q.poly; if (q.d < 46) { p = nip(p, moving ? f : potSdf)[1]; if (!p) continue; }
+    paintFloor(q, p, t, acts, q.under ? lerpC(q.col, SLATE[0].map((v) => v * .5), q.under * .75 * under) : q.col);
+  }
+  for (const q of pot) {
+    if (t < q.t0 || t >= q.arr) {
+      const a = whole ? lean(q.y, t) : 0, s = t - q.arr, drop = s >= 0 && s < .3 ? 5.5 * Math.exp(-s * 13) * Math.abs(Math.cos(s * 25)) * (1 - s / .3) : 0, c = Math.cos(a), n = Math.sin(a);
+      let p = q.poly; if (a) p = p.map(([x, y]) => [CX + (x - CX) * c - (y - PY) * n, PY + (x - CX) * n + (y - PY) * c]);
+      const h = a ? { ...q, x: CX + (q.x - CX) * c - (q.y - PY) * n, y: PY + (q.x - CX) * n + (q.y - PY) * c } : q; h.k = drop;
+      const at = [h.x, h.y]; paintPot(h, p, t, acts, drop, at);
+    } else {
+      flat(q.poly, .2, lerpC(BED, GROUT, rnd(q.id, 60) * .7));
+      const [p, M] = loose(q, t); tile(q.loc, 6.5, M, p[0] - 360, 640 - p[1], p[2], q.col, q.mat, q.id, true);
+    }
+  }
+  for (const o of coins) {
+    if (t < o.t0 || t > 3.4 + .5 * (987 - o.y) / 310) continue; // the pot's tiles cover the coins before and after
+    const out = t > o.t0, [p, M] = out ? loose(o, t, true) : [[o.x, o.y, 2.5], rot(...o.ax, 0)], home = t > o.arr || !out, k = home ? .22 : out && t < o.go ? mix(.22, 1, smooth(0, .06, t - o.t0)) : mix(1, .22, smooth(o.arr - .08, o.arr, t));
+    for (const [loc, th, cx, cy, , kind] of COINPARTS) {
+      const q = [p[0] - 360 + M[0] * cx + M[1] * cy, 640 - p[1] + M[3] * cx + M[4] * cy, p[2] + (home ? (o.id - 9000) * .12 : 0) + M[6] * cx + M[7] * cy], r = rnd(o.id * 20 + cx * 3 + cy | 0, 6);
+      tile(loc, th * k, M, ...q, kind === 0 ? BRONZE : kind === 1 ? lerpC(GOLD, C("#ffd873"), r) : lerpC(GOLD, C("#e0900f"), .25 + r * .6), kind ? SOFT : STONE, o.id * 20 + kind, true, 1.3);
+    }
+  }
+}
+function paintPot(q, p, t, acts, drop) { const nx = q.nx * .2, ny = q.ny * .2; const keep = q.mat; paintFloorPot(q, p, t, acts, nx, ny, drop); q.mat = keep; }
+function paintFloorPot(q, poly, t, acts, nx, ny, drop) {
+  const [sz, sx, sy] = shake(q.x, q.y, t); let z = sz + drop + 1.5, ax = sx + nx, ay = sy + ny, rest = [poly];
+  for (const A of acts) {
+    if (!A.near(q.x, q.y)) continue; const pr = A.past.map((f) => smooth(20, -4, f(q.x, q.y))); let sw = 0; for (let i = 0; i < STEPS; i++) sw += (pr[i] - pr[i + 1]) * Math.exp(-i * DT * 11) * Math.cos(i * DT * 24);
+    ax += A.dir[0] * sw * .5; ay += A.dir[1] * sw * .5; z += A.up * pr[0]; const out = [];
+    for (const s of rest) { const [a, b] = nip(s, A.now); if (b) out.push(b); if (a) nip(a, A.inner || (() => 99)).forEach((c, i) => { if (c) { const [col, mat] = A.paint(q.id, i === 0); set(c, q.id, col, mat, z + (i ? 1.6 : 0), ax, ay); } }); } rest = out;
+  }
+  for (const s of rest) set(s, q.id, q.col, q.mat, z - (q.slot ? 5 : 0), ax, ay);
+}
+
+// ---------- light and camera ----------
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById("c"), antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1); renderer.setSize(1080, 1920, false); renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap; renderer.toneMapping = THREE.NeutralToneMapping; renderer.toneMappingExposure = 1.0;
+const scene = new THREE.Scene(), DIST = 1300, cam = new THREE.PerspectiveCamera(2 * Math.atan(640 / DIST) * 180 / Math.PI, W / H, 200, 2200); cam.position.z = DIST;
+{ const env = new THREE.Scene(), add = (hex, k, x, y, z, w, h) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(hex).multiplyScalar(k), side: THREE.DoubleSide })); m.position.set(x, y, z); m.lookAt(0, 0, 0); env.add(m); };
+  env.background = new THREE.Color("#4a4239"); add("#fff0d8", 9, -5, 7, 8, 6, 5); add("#ffe2b8", 4, 2, 2, 11, 3, 5); add("#bfe0ea", 2.4, 9, -2, 5, 5, 7); add("#1a1410", 1, 0, -9, 4, 14, 6); scene.environment = new THREE.PMREMGenerator(renderer).fromScene(env, .02).texture; scene.environmentIntensity = .75; }
+const sun = new THREE.DirectionalLight("#fff1dc", 3.1); sun.position.set(-430, 620, 1000); sun.castShadow = true; Object.assign(sun.shadow.camera, { left: -640, right: 640, top: 800, bottom: -800, near: 200, far: 2200 }); sun.shadow.mapSize.set(4096, 4096); sun.shadow.bias = -.0006; sun.shadow.normalBias = .4; sun.shadow.radius = 2.2; scene.add(sun);
+const geo = new THREE.BufferGeometry(), attr = (n, a, k) => { const b = new THREE.BufferAttribute(a, k); b.setUsage(THREE.DynamicDrawUsage); geo.setAttribute(n, b); return b; };
+const attrs = [attr("position", bp, 3), attr("normal", bn, 3), attr("color", bc, 3), attr("aStone", bm, 4)];
+const mat = new THREE.MeshStandardMaterial({ vertexColors: true });
+mat.onBeforeCompile = (s) => {
+  s.vertexShader = s.vertexShader.replace("#include <common>", "#include <common>\nattribute vec4 aStone; varying vec4 vStone;").replace("#include <begin_vertex>", "#include <begin_vertex>\nvStone = aStone;");
+  s.fragmentShader = s.fragmentShader.replace("#include <common>", `#include <common>
+    varying vec4 vStone;
+    float h21(vec2 p){ p = fract(p * vec2(.1031, .1030)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x * 7.13); }
+    float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3. - 2. * f); return mix(mix(h21(i), h21(i + vec2(1, 0)), f.x), mix(h21(i + vec2(0, 1)), h21(i + vec2(1, 1)), f.x), f.y); }
+    float grain(vec2 p){ return vn(p * .16) * .45 + vn(p * .5) * .33 + vn(p * 1.3) * .22; }`)
+    .replace("#include <color_fragment>", `#include <color_fragment>
+    float gr = grain(vStone.zw), rock = smoothstep(.3, .6, vStone.x);
+    diffuseColor.rgb *= mix(1. + (gr - .5) * .3, .72 + gr * .56, rock) * (1. - .22 * rock * smoothstep(.72, .8, vn(vStone.zw * .9 + 7.)));`)
+    .replace("#include <roughnessmap_fragment>", "float roughnessFactor = clamp(vStone.x + (gr - .5) * .22, .12, 1.);")
+    .replace("#include <metalnessmap_fragment>", "float metalnessFactor = vStone.y;")
+    .replace("#include <normal_fragment_maps>", `#include <normal_fragment_maps>
+    vec2 e = vec2(.7, 0.); normal = normalize(normal + mix(.16, .5, rock) * vec3(grain(vStone.zw - e) - grain(vStone.zw + e), grain(vStone.zw - e.yx) - grain(vStone.zw + e.yx), 0.));`);
+};
+const mesh = new THREE.Mesh(geo, mat); mesh.castShadow = mesh.receiveShadow = true; mesh.frustumCulled = false; scene.add(mesh);
+window.seek = (t) => { build(clamp(t, 0, 4.5)); for (const a of attrs) { a.clearUpdateRanges(); a.addUpdateRange(0, nv * a.itemSize); a.needsUpdate = true; } geo.setDrawRange(0, nv); renderer.render(scene, cam); };
+window.seek(0); window.stats = () => ({ nv, wall: wall.length, table: table.length, pot: pot.length });
+if (location.hash === "#play") { const go = (ms) => { window.seek(ms / 1000 % 4.5); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script></body></html>

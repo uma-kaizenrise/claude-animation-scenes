@@ -1,0 +1,5 @@
+# Embroidery on cloth
+
+Build the scene in examples/piggy-bank/SCENE.md as one animated page in this style.
+
+Hand embroidery on a natural linen cloth, filmed close with soft side light. Every shape is built from visible stitches, satin stitch for the pot, chain stitch for outlines, french knots and small cross stitches for the painted band, metallic gold thread for the coins. Each thread has a highlight, a shade side and a tiny shadow on the cloth, and the stitch direction turns with the form. The linen weave shows, with slight puckering round the stitching. The falling coin and the mallet are stitched too and move as stitched patches whose threads shimmer. When it breaks, the pot does not shatter, it comes undone. The satin threads pull loose from the point of impact, whip into the air as long curling strands, and leave needle holes and a faint chalk outline on the cloth, while gold thread coins roll away. Going back, the threads are drawn in again row by row as if sewn at speed. Colours are brick red, mustard, indigo and leaf green on oatmeal cloth.

@@ -1,0 +1,5 @@
+# Greek vase painting
+
+Build the scene in examples/alarm-clock/SCENE.md as one animated page in this style.
+
+The time is 6:05. Ancient Greek black figure pottery. The picture is the curved face of a big vase, burnt orange clay with black glossy figures, thin incised lines in the clay colour, small touches of cream and dark red, faint crackle and brush marks, a key pattern band near the top and the bottom kept slim and outside the label and caption areas. The clock is painted in the same black figure manner, standing on a small three legged table. On each side stands one painted figure in profile, in draped clothes, about 380 tall, our own drawing. The impossible thing. The clock is so loud that the painted figures come alive, duck and clap both hands over their ears, their clothes blown back, the pattern bands ripple with each ring like sound waves and flakes of glaze jump off. When it is snoozed they lower their hands and glare at the clock. Movement is in flat jointed poses like a frieze, with weight.

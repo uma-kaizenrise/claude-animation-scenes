@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Exploded teardown</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#efeae1}
+#stage{position:relative;width:720px;height:1280px;overflow:hidden}
+canvas{position:absolute;left:0;top:0;width:720px;height:1280px;display:block}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="gl"></canvas><canvas id="ink"></canvas></div>
+<script>window.DURATION = 4.5; window.SHEET = [0, 0.35, 0.75, 1.1, 1.25, 1.5, 1.9, 2.4, 2.9, 3.4, 3.9, 4.45];</script>
+<script type="module">
+import * as THREE from '/tools/three.module.js';
+
+/* ------------------------------------------------------------------ setup */
+const W = 720, H = 1280, SS = 1.5, PLAY = location.hash === '#play';
+const PASSES = PLAY ? 3 : 32;              // light, shutter and sub pixel samples per frame
+const SHUTTER = 0.5 / 30;
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const mix = (a, b, k) => a + (b - a) * k;
+const smooth = (a, b, x) => { const k = clamp((x - a) / (b - a)); return k * k * (3 - 2 * k); };
+const TAU = Math.PI * 2;
+const hash = (n) => { const s = Math.sin(n * 127.1 + 11.7) * 43758.5453; return s - Math.floor(s); };
+const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
+
+const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('gl'), antialias: false, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W * SS, H * SS, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.autoClear = false;
+const ink = document.getElementById('ink'); ink.width = W * SS; ink.height = H * SS;
+const g2 = ink.getContext('2d');
+
+const scene = new THREE.Scene();
+const GROUND = -2.1, DIST = 22;
+const camera = new THREE.PerspectiveCamera(2 * Math.atan(6.4 / DIST) * 180 / Math.PI, W / H, 5, 80);
+
+/* ----------------------------------------------- studio, reflections, light */
+function makeEnvironment() {
+  const s = new THREE.Scene();
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(30, 48, 32), new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    vertexShader: 'varying vec3 d; void main(){ d=normalize(position); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }',
+    fragmentShader: `varying vec3 d; void main(){ float y=normalize(d).y;
+      vec3 top=vec3(.20,.20,.205), mid=vec3(.46,.44,.42), low=vec3(.80,.755,.69);
+      vec3 c=mix(mid,top,smoothstep(0.,.8,y)); c=mix(c,low,smoothstep(0.,-.35,y));
+      c*=1.-.80*exp(-pow((y-.04)/.13,2.));           // dark horizon band gives polished metal its edge
+      gl_FragColor=vec4(c,1.); }` }));
+  s.add(dome);
+  const box = (x, y, z, w, h, power, tint = 0xffffff) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(tint).multiplyScalar(power), side: THREE.DoubleSide }));
+    m.position.set(x, y, z); m.lookAt(0, 0, 0); s.add(m);
+  };
+  box(-11, 9, 8, 8, 9, 7.5, 0xfff3e0);      // key softbox, upper left
+  box(12, 5, 5, 2.4, 13, 5.5, 0xf4f7ff);    // tall strip, right
+  box(-13, 0, -3, 2, 12, 4, 0xfff6ea);      // rim strip, left
+  box(2, 14, -5, 12, 5, 4, 0xffffff);       // overhead
+  box(9, 7, -11, 5, 6, 4, 0xfff0dc);        // back right kicker
+  box(4, 2, 15, 3.2, 10, .03);              // black flags in front
+  box(-5, 1, 15, 2.2, 10, .05);
+  box(15, 2, -3, 5, 12, .05);
+  const pm = new THREE.PMREMGenerator(renderer);
+  const rt = pm.fromScene(s, 0, .1, 100, { size: 512 });
+  return rt.texture;
+}
+scene.environment = makeEnvironment();
+scene.environmentIntensity = 1.08;
+
+const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+  depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 u; void main(){ u=uv; gl_Position=vec4(position.xy,1.,1.); }',
+  fragmentShader: `varying vec2 u; void main(){
+    vec3 wall=vec3(.72,.655,.56), glow=vec3(.90,.86,.785), floorc=vec3(.82,.765,.68);
+    float d=length((u-vec2(.40,.60))*vec2(.9,1.15));
+    vec3 c=mix(glow,wall,smoothstep(.05,.72,d));
+    c=mix(floorc,c,smoothstep(.18,.52,u.y));
+    c*=1.-.10*smoothstep(.45,.95,length((u-.5)*vec2(1.,1.1)));
+    gl_FragColor=vec4(c,1.); }` }));
+backdrop.frustumCulled = false; backdrop.renderOrder = -10; scene.add(backdrop);
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.ShadowMaterial({ color: 0x3a2412, opacity: .46 }));
+floor.rotation.x = -Math.PI / 2; floor.position.y = GROUND; floor.receiveShadow = true; floor.renderOrder = -5; scene.add(floor);
+
+function lamp(color, power, soft) {
+  const l = new THREE.DirectionalLight(color, power);
+  l.castShadow = true; l.shadow.mapSize.set(2048, 2048);
+  const c = l.shadow.camera; if (soft) l.shadow.mapSize.set(1024, 1024); c.left = -7.5; c.right = 7.5; c.top = 7.5; c.bottom = -7.5; c.near = 1; c.far = 50;
+  l.shadow.bias = -.0004; l.shadow.normalBias = .025; l.shadow.radius = soft ? 7 : 4;
+  l.target.position.set(0, .4, -1.5); scene.add(l, l.target); return l;
+}
+const key = lamp(0xfff0da, 2.3), dome = lamp(0xf3f4ff, .95, true);
+
+/* -------------------------------------------------------------- materials */
+// The sky lamp samples a new direction on every pass, so its shadow doubles as ambient occlusion for the reflections.
+// Point highlights are dropped because the softboxes in the environment already give the real ones.
+let occlude;
+{
+  const from = 'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ]', chunk = THREE.ShaderChunk.lights_fragment_begin;
+  const at = chunk.indexOf(from), end = chunk.indexOf(';', at), expr = chunk.slice(at + 'directLight.color *= '.length, end);
+  const begin = 'float kOcc = 1., kS = 1.;\n' + chunk.slice(0, at) + 'kS = ' + expr + '; directLight.color *= kS;\n#if UNROLLED_LOOP_INDEX == 1\nkOcc = dot( geometryNormal, directLight.direction ) > 0. ? kS : .7;\n#endif\n' + chunk.slice(end + 1);
+  const after = `#include <lights_fragment_end>
+    float kA = mix(.22, 1., kOcc); reflectedLight.directSpecular *= 0.; reflectedLight.indirectSpecular *= kA; reflectedLight.indirectDiffuse *= kA;
+    #ifdef USE_CLEARCOAT
+      clearcoatSpecularDirect *= 0.; clearcoatSpecularIndirect *= mix(.35, 1., kOcc);
+    #endif`;
+  occlude = (sh) => { sh.fragmentShader = sh.fragmentShader.replace('#include <lights_fragment_begin>', begin).replace('#include <lights_fragment_end>', after); };
+}
+
+const std = (o) => { const m = new THREE.MeshPhysicalMaterial(o); m.onBeforeCompile = occlude; return m; };
+const M = {
+  brass: std({ color: 0xf2cb7e, metalness: 1, roughness: .15 }),
+  gilt: std({ color: 0xecd09a, metalness: 1, roughness: .27 }),
+  oldBrass: std({ color: 0xb98a3c, metalness: 1, roughness: .34 }),
+  steel: std({ color: 0xc9ccd0, metalness: 1, roughness: .22 }),
+  darkSteel: std({ color: 0x73777d, metalness: 1, roughness: .34 }),
+  blued: std({ color: 0x23386b, metalness: 1, roughness: .26 }),
+  enamel: std({ color: 0x04583a, metalness: 0, roughness: .55, clearcoat: .8, clearcoatRoughness: .06, envMapIntensity: .9 }),
+  lining: std({ color: 0x8d9088, metalness: .7, roughness: .5, side: THREE.DoubleSide }),
+  black: std({ color: 0x0c0c0d, metalness: .1, roughness: .32, clearcoat: .8, clearcoatRoughness: .15 }),
+  slot: std({ color: 0x15130f, metalness: .3, roughness: .8 }),
+  bakelite: std({ color: 0xefe6d0, metalness: 0, roughness: .3, clearcoat: 1, clearcoatRoughness: .1 }),
+  dialEdge: std({ color: 0xe9e2d2, metalness: 0, roughness: .6 }),
+  glass: std({ color: 0x000000, metalness: 0, roughness: .03, ior: 1.6, transparent: true, opacity: .03, envMapIntensity: .85, side: THREE.FrontSide, depthWrite: false }),
+  line: new THREE.MeshBasicMaterial({ color: 0xef4209 }),
+};
+// Glass keeps its full reflection while staying clear, so blend reflection on top of what is behind.
+M.glass.blending = THREE.CustomBlending; M.glass.blendSrc = THREE.OneFactor; M.glass.blendDst = THREE.OneMinusSrcAlphaFactor;
+
+/* --------------------------------------------------------------- geometry */
+const mesh = (g, m, shadow = true) => { const o = new THREE.Mesh(g, m); o.castShadow = shadow; o.receiveShadow = shadow; return o; };
+// Rounds the corners of a profile and keeps the flats flat.
+function fillet(pts, r = .02, closed = false, seg = 4) {
+  const out = [], n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p = new THREE.Vector2(...pts[i]);
+    if (!closed && (i === 0 || i === n - 1)) { out.push(p); continue; }
+    const a = new THREE.Vector2(...pts[(i + n - 1) % n]).sub(p), b = new THREE.Vector2(...pts[(i + 1) % n]).sub(p);
+    const q = Math.min(pts[i][2] ?? r, a.length() * .42, b.length() * .42); a.normalize(); b.normalize();
+    const s = p.clone().addScaledVector(a, q), e = p.clone().addScaledVector(b, q);
+    out.push(p.clone().addScaledVector(a, q * 1.18));
+    for (let k = 0; k <= seg; k++) { const u = k / seg; out.push(new THREE.Vector2((1 - u) ** 2 * s.x + 2 * u * (1 - u) * p.x + u * u * e.x, (1 - u) ** 2 * s.y + 2 * u * (1 - u) * p.y + u * u * e.y)); }
+    out.push(p.clone().addScaledVector(b, q * 1.18));
+  }
+  if (closed) out.push(out[0].clone());
+  return out;
+}
+const lathe = (pts, r, closed, seg = 96) => new THREE.LatheGeometry(fillet(pts, r, closed), seg);          // turned about y
+const latheZ = (pts, r, closed, seg = 128) => { const g = lathe(pts.map(([a, z, q]) => [a, z, q]), r, closed, seg); g.rotateX(Math.PI / 2); return g; };
+const rod = (r, len, seg = 20) => { const g = lathe([[0, -len / 2], [r, -len / 2], [r, len / 2], [0, len / 2]], r * .35, false, seg); return g; };
+const rodZ = (r, len, seg = 20) => rod(r, len, seg).rotateX(Math.PI / 2);
+const extrude = (shape, depth, bevel = .012, seg = 3, curve = 24) => {
+  const g = new THREE.ExtrudeGeometry(shape, { depth: Math.max(.001, depth - bevel * 2), bevelEnabled: true, bevelSize: bevel, bevelThickness: bevel, bevelOffset: -bevel, bevelSegments: seg, curveSegments: curve });
+  g.translate(0, 0, -depth / 2 + bevel); return g;
+};
+const ring = (path, r, x = 0, y = 0) => { path.absarc(x, y, r, 0, TAU, true); return path; };
+// A window between two radii and two angles, with softened corners.
+function windowHole(r0, r1, a0, a1) {
+  const p = new THREE.Path(), c = .16, pt = (r, a) => [Math.cos(a) * r, Math.sin(a) * r];
+  const dr = (r1 - r0) * c, d1 = dr / r1, d0 = Math.min(dr / r0, (a1 - a0) * .3);
+  p.moveTo(...pt(r1, a0 + d1)); p.absarc(0, 0, r1, a0 + d1, a1 - d1, false);
+  p.quadraticCurveTo(...pt(r1, a1), ...pt(r1 - dr, a1)); p.lineTo(...pt(r0 + dr, a1));
+  p.quadraticCurveTo(...pt(r0, a1), ...pt(r0, a1 - d0)); p.absarc(0, 0, r0, a1 - d0, a0 + d0, true);
+  p.quadraticCurveTo(...pt(r0, a0), ...pt(r0 + dr, a0)); p.lineTo(...pt(r1 - dr, a0));
+  p.quadraticCurveTo(...pt(r1, a0), ...pt(r1, a0 + d1)); return p;
+}
+function gearShape(teeth, R, toothH, spokes, ratchet = false) {
+  const s = new THREE.Shape(), step = TAU / teeth, root = R - toothH, at = (r, a) => [Math.cos(a) * r, Math.sin(a) * r];
+  for (let i = 0; i < teeth; i++) {
+    const a = i * step;
+    if (i === 0) s.moveTo(...at(root, a)); else s.lineTo(...at(root, a));
+    if (ratchet) { s.lineTo(...at(R, a + step * .12)); s.lineTo(...at(R, a + step * .2)); s.lineTo(...at(root + toothH * .25, a + step * .6)); s.lineTo(...at(root, a + step * .92)); }
+    else {                                                  // rounded clock teeth, wide foot, curved flank, narrow tip
+      s.lineTo(...at(root, a + step * .20)); s.lineTo(...at(root + toothH * .45, a + step * .27));
+      s.lineTo(...at(root + toothH * .82, a + step * .345)); s.lineTo(...at(R, a + step * .45));
+      s.lineTo(...at(R, a + step * .55)); s.lineTo(...at(root + toothH * .82, a + step * .655));
+      s.lineTo(...at(root + toothH * .45, a + step * .73)); s.lineTo(...at(root, a + step * .80));
+    }
+  }
+  s.closePath();
+  const hub = Math.max(.075, R * .2), rim = root - Math.max(.045, R * .1);
+  if (spokes) for (let k = 0; k < spokes; k++) { const w = TAU / spokes, half = Math.asin(Math.min(.9, R * .055 / hub)) * .62; s.holes.push(windowHole(hub, rim, k * w + half, (k + 1) * w - half)); }
+  s.holes.push(ring(new THREE.Path(), .03)); return s;
+}
+function gear(teeth, R, { depth = .09, spokes = 5, mat = M.brass, pin = .55, pinion = 8, ratchet = false, toothH } = {}) {
+  const g = new THREE.Group(), th = toothH ?? clamp(TAU * R / teeth * .62, .045, .11);
+  g.add(mesh(extrude(gearShape(teeth, R, th, spokes, ratchet), depth, .009, 2, 20), mat));
+  const boss = mesh(latheZ([[.031, -depth * .95], [.085, -depth * .95], [.085, depth * .95], [.031, depth * .95]], .012, false, 32), M.steel); g.add(boss);
+  g.add(mesh(rodZ(.032, pin), M.steel));
+  if (pinion) { const p = mesh(extrude(gearShape(pinion, .12, .045, 0), .17, .006, 1, 8), M.darkSteel); p.position.z = -depth / 2 - .11; g.add(p); }
+  return g;
+}
+
+/* ----------------------------------------------------------- clock parts */
+const root = new THREE.Group(), squash = new THREE.Group(), pose = new THREE.Group();
+scene.add(root); root.add(squash); squash.add(pose);
+const parts = [];
+// home and off are in clock space, off is where the part floats to when the clock is fully apart.
+function part(name, obj, home, off, o = {}) {
+  const holder = new THREE.Group(); holder.add(obj); pose.add(holder);
+  const p = { name, obj, holder, home: V(...home), off: V(...off), axis: V(...(o.axis || [0, 0, 1])).normalize(), spin: o.spin ?? .12, out: o.out ?? 0, back: o.back ?? 0, seed: parts.length + 1, live: o.live, leader: o.leader ?? false, anchor: V(...(o.anchor || [0, 0, 0])) };
+  parts.push(p); return p;
+}
+
+/* body shell */
+{
+  const g = new THREE.Group();
+  g.add(mesh(latheZ([[1.38, .60], [1.50, .64, .06], [1.665, .56, .13], [1.665, -.42, .16], [1.52, -.58, .12], [1.40, -.58], [1.40, -.50], [1.50, -.46], [1.56, -.36], [1.56, .44], [1.38, .52]], .03, true, 160), M.enamel));
+  g.add(mesh(latheZ([[1.552, -.37], [1.552, .47]], 0, false, 120), M.lining));
+  for (const z of [.30, -.30]) { const b = mesh(latheZ([[1.655, z - .03], [1.688, z - .03], [1.688, z + .03], [1.655, z + .03]], .014, true, 160), M.brass); g.add(b); }
+  part('shell', g, [0, 0, 0], [0, 0, -2.75], { spin: .10, out: .03, back: .10 });
+}
+/* back cover */
+{
+  const g = new THREE.Group(), s = ring(new THREE.Shape(), 1.42);
+  for (let k = 0; k < 12; k++) { const a = k / 12 * TAU; s.holes.push(windowHole(.78, 1.12, a + .06, a + TAU / 12 - .06)); }
+  s.holes.push(ring(new THREE.Path(), .05)); g.add(mesh(extrude(s, .07, .018, 3, 64), M.enamel));
+  g.add(mesh(latheZ([[1.36, -.02], [1.44, -.02], [1.44, .06], [1.36, .06]], .02, true, 120), M.brass));
+  part('cover', g, [0, 0, -.56], [0, 0, -3.55], { spin: -.5, back: .0 });
+}
+/* winding key */
+{
+  const g = new THREE.Group(), s = new THREE.Shape();
+  s.moveTo(-.09, 0); s.bezierCurveTo(-.12, .2, -.52, .26, -.52, 0); s.bezierCurveTo(-.52, -.26, -.12, -.2, -.09, 0);
+  for (const f of [1, -1]) { const w = mesh(extrude(s, .07, .02, 3, 24), M.brass); w.rotation.x = Math.PI / 2; w.rotation.z = f > 0 ? 0 : Math.PI; g.add(w); }
+  g.add(mesh(rodZ(.09, .5, 32), M.brass));
+  part('winder', g, [0, 0, -.72], [0, 0, -4.35], { spin: 2.2, back: .02 });
+}
+/* the two plates of the movement */
+function plate(seed) {
+  const s = ring(new THREE.Shape(), 1.33);
+  for (let k = 0; k < 4; k++) s.holes.push(windowHole(.46, 1.08, k * TAU / 4 + .22 + seed, (k + 1) * TAU / 4 - .22 + seed));
+  for (let k = 0; k < 8; k++) { const a = k / 8 * TAU + seed; s.holes.push(ring(new THREE.Path(), .035, Math.cos(a) * 1.21, Math.sin(a) * 1.21)); }
+  s.holes.push(ring(new THREE.Path(), .07));
+  const g = new THREE.Group(); g.add(mesh(extrude(s, .07, .014, 3, 64), M.gilt));
+  for (let k = 0; k < 5; k++) { const a = k / 5 * TAU + .5, j = mesh(latheZ([[.03, .03], [.065, .03], [.065, .055], [.03, .055]], .008, true, 28), M.steel); j.position.set(Math.cos(a) * .31, Math.sin(a) * .31, 0); g.add(j); }
+  return g;
+}
+part('plateBack', plate(.4), [0, 0, -.38], [0, 0, -1.35], { spin: .35, back: .16 });
+part('plateFront', plate(0), [0, 0, .30], [0, 0, .72], { spin: -.4, back: .54 });
+/* pillars that hold the plates apart */
+for (let k = 0; k < 4; k++) {
+  const a = k * TAU / 4 + TAU / 8, g = mesh(latheZ([[0, -.33], [.035, -.33], [.035, -.27], [.075, -.27], [.045, -.12], [.045, .12], [.075, .27], [.035, .27], [.035, .33], [0, .33]], .012, false, 28), M.steel);
+  part('pillar' + k, g, [Math.cos(a) * 1.17, Math.sin(a) * 1.17, -.04], [Math.cos(a) * .55, Math.sin(a) * .55, -.55], { axis: [0, 0, 1], spin: 1, back: .20 + k * .01, leader: true });
+}
+/* mainspring, one long blued ribbon */
+{
+  const turns = 7, N = 420, r0 = .10, r1 = .60, th = .012, outer = [], inner = [];
+  for (let i = 0; i <= N; i++) { const u = i / N, a = u * turns * TAU, r = mix(r0, r1, Math.pow(u, .92)); outer.push([Math.cos(a) * (r + th), Math.sin(a) * (r + th)]); inner.push([Math.cos(a) * (r - th), Math.sin(a) * (r - th)]); }
+  const s = new THREE.Shape(); s.moveTo(...outer[0]); outer.slice(1).forEach((p) => s.lineTo(...p)); inner.reverse().forEach((p) => s.lineTo(...p)); s.closePath();
+  const g = new THREE.Group(); g.add(mesh(extrude(s, .30, .004, 1, 4), M.blued)); g.add(mesh(rodZ(.085, .44, 28), M.brass));
+  const hook = mesh(rodZ(.035, .36, 16), M.steel); hook.position.set(r1, 0, 0); g.add(hook);
+  part('mainspring', g, [-.45, -.5, -.05], [-1.35, -1.2, -.35], { spin: .9, back: .24, leader: true, live: (o, t, e) => { const b = 1 + .07 * e * Math.sin(t * 7); o.scale.set(b, b, 1); } });
+}
+/* balance wheel, swings to and fro */
+{
+  const g = new THREE.Group(), s = ring(new THREE.Shape(), .42);
+  for (let k = 0; k < 3; k++) s.holes.push(windowHole(.09, .35, k * TAU / 3 + .3, (k + 1) * TAU / 3 - .3));
+  g.add(mesh(extrude(s, .07, .012, 3, 48), M.brass));
+  for (let k = 0; k < 12; k++) { const a = k / 12 * TAU, w = mesh(rod(.026, .07, 14), M.steel); w.position.set(Math.cos(a) * .44, Math.sin(a) * .44, 0); w.rotation.z = a - Math.PI / 2; g.add(w); }
+  g.add(mesh(rodZ(.03, .5), M.steel));
+  part('balance', g, [.5, .55, .02], [.95, 1.35, .30], { spin: 0, back: .28, leader: true, live: (o, t) => { o.rotation.z = 1.7 * Math.sin(t * 9); } });
+}
+/* fourteen toothed wheels, [teeth, radius, home x y z, float x y z, spokes, metal, ratchet] */
+const GEARS = [
+  [40, .80, [0, 0, .12], [0, 0, .02], 5, M.brass],
+  [30, .62, [.52, -.30, .02], [1.55, -.75, .15], 5, M.gilt],
+  [26, .52, [-.55, .28, .06], [-1.45, .35, .35], 4, M.steel],
+  [22, .44, [.10, .72, .10], [-.45, 1.15, .35], 4, M.brass],
+  [18, .35, [-.2, -.78, .08], [.30, -1.45, .75], 4, M.brass],
+  [36, .68, [0, .05, -.14], [0, .1, -.62], 6, M.gilt],
+  [24, .46, [.62, .32, -.14], [2.35, .55, -.35], 4, M.brass],
+  [16, .32, [-.82, -.10, -.12], [-2.15, -.55, .45], 3, M.brass],
+  [14, .29, [.80, -.10, .12], [2.35, -.75, .55], 3, M.steel],
+  [20, .38, [-.35, .82, -.12], [-1.45, 1.35, -.35], 4, M.gilt],
+  [15, .36, [.42, -.82, -.1], [1.55, -1.75, -.25], 4, M.steel, true],
+  [12, .25, [-.85, .42, .12], [-2.45, .75, .55], 3, M.steel],
+  [11, .22, [.80, .42, .1], [2.95, -.15, .15], 0, M.brass],
+  [28, .56, [-.1, -.25, -.24], [.85, -1.05, -1.15], 5, M.brass],
+];
+GEARS.forEach(([n, R, home, off, spokes, mat, ratchet], i) => {
+  const dir = i % 2 ? -1 : 1;
+  part('gear' + i, gear(n, R, { spokes, mat, ratchet, depth: .075 + .03 * hash(i), pin: .42 + .2 * hash(i + 40), pinion: R > .28 ? 8 : 0 }), home, off,
+    { spin: 0, out: .02 + .05 * hash(i + 9), back: .30 + i * .016, leader: Math.hypot(off[0], off[1]) > .5, live: (o, t) => { o.rotation.z = dir * 42 / n * (t * 1.1 + .25 * Math.sin(t * 5) / 5) + i; } });
+});
+/* dial, drawn once */
+{
+  const S = 2048, c = document.createElement('canvas'); c.width = c.height = S; const x = c.getContext('2d'), R = S / 2;
+  const f = x.createRadialGradient(R, R, 0, R, R, R); f.addColorStop(0, '#fbf6ea'); f.addColorStop(.8, '#f7f0e0'); f.addColorStop(1, '#ece2cb'); x.fillStyle = f; x.fillRect(0, 0, S, S);
+  x.translate(R, R); x.fillStyle = x.strokeStyle = '#14120f';
+  for (const [r, w] of [[.955, 5], [.885, 5]]) { x.lineWidth = w; x.beginPath(); x.arc(0, 0, R * r, 0, TAU); x.stroke(); }
+  for (let i = 0; i < 60; i++) { x.save(); x.rotate(i / 60 * TAU); const five = i % 5 === 0; x.fillRect(five ? -13 : -4, -R * .955, five ? 26 : 8, R * .07); x.restore(); }
+  x.font = `600 ${R * .285}px "Bodoni 72", Didot, Georgia, serif`; x.textAlign = 'center'; x.textBaseline = 'alphabetic';
+  for (let n = 1; n <= 12; n++) { const a = n / 12 * TAU, m = x.measureText(String(n)), h = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2; x.fillText(String(n), Math.sin(a) * R * .70, -Math.cos(a) * R * .70 + h); }
+  x.lineWidth = 3; x.beginPath(); x.arc(0, 0, R * .40, 0, TAU); x.stroke();
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 16;
+  const g = new THREE.Group(), DR = 1.36;
+  g.add(mesh(latheZ([[.07, -.03], [DR, -.03], [DR, .018], [.07, .018]], .012, true, 128), M.dialEdge));
+  const face = mesh(new THREE.RingGeometry(.07, DR - .015, 128, 1), std({ map: tex, roughness: .5, clearcoat: .35, clearcoatRoughness: .25 })); face.position.z = .0195; face.castShadow = false; g.add(face);
+  const back = mesh(new THREE.RingGeometry(.07, DR - .015, 96, 1), M.gilt, true); back.rotation.y = Math.PI; back.position.z = -.0315; back.castShadow = false; g.add(back);
+  part('dial', g, [0, 0, .42], [0, 0, 1.45], { spin: .09, back: .60 });
+}
+/* hands, showing 6:00 */
+function hand(len, w, tail, r) {
+  const s = new THREE.Shape(); s.moveTo(-w * .55, -tail); s.lineTo(w * .55, -tail); s.lineTo(w * .62, len * .52);
+  s.bezierCurveTo(w * 1.9, len * .60, w * 1.6, len * .74, w * .5, len * .84); s.lineTo(0, len);
+  s.lineTo(-w * .5, len * .84); s.bezierCurveTo(-w * 1.6, len * .74, -w * 1.9, len * .60, -w * .62, len * .52); s.closePath();
+  const g = new THREE.Group(); g.add(mesh(extrude(s, .045, .013, 3, 16), M.black));
+  g.add(mesh(latheZ([[.03, -.028], [r, -.028], [r, .028], [.03, .028]], .012, true, 40), M.black)); return g;
+}
+const hour = hand(.80, .085, .0, .15); hour.rotation.z = Math.PI;
+part('hour', hour, [0, 0, .485], [0, 0, 1.95], { spin: .10, back: .66 });
+part('minute', hand(1.13, .065, .0, .125), [0, 0, .54], [0, 0, 2.28], { spin: -.10, back: .69 });
+const secondHand = (() => {
+  const s = new THREE.Shape(); s.moveTo(-.022, -.34); s.lineTo(.022, -.34); s.lineTo(.008, 1.18); s.lineTo(-.008, 1.18); s.closePath();
+  const g = new THREE.Group(); g.add(mesh(extrude(s, .02, .004, 1, 4), M.steel));
+  const w = mesh(latheZ([[0, -.012], [.06, -.012], [.06, .012], [0, .012]], .006, false, 28), M.steel); w.position.y = -.32; g.add(w);
+  g.add(mesh(latheZ([[0, -.015], [.075, -.015], [.075, .035], [0, .05]], .015, false, 36), M.brass)); return g;
+})();
+part('second', secondHand, [0, 0, .59], [0, 0, 2.6], { spin: 0, back: .72, live: (o, t) => { const k = Math.min(t, 4) + .8, n = Math.floor(k), u = k - n; o.rotation.z = -TAU * (8 + n - 1 + (1 - Math.exp(-u * 26) * Math.cos(u * 60))) / 60; } });
+/* bezel and domed glass */
+part('bezel', mesh(latheZ([[1.33, .54], [1.33, .70], [1.39, .79, .05], [1.46, .73, .06], [1.475, .60], [1.44, .54]], .03, true, 176), M.brass), [0, 0, 0], [0, 0, 3.1], { spin: .3, back: .76 });
+{
+  const pts = [], R = 1.345; for (let i = 0; i <= 28; i++) { const u = i / 28; pts.push(new THREE.Vector2(R * Math.sin(u * 1.0) / Math.sin(1.0), .62 + .24 * (Math.cos(u * 1.0) - Math.cos(1.0)) / (1 - Math.cos(1.0)))); }
+  const dg = new THREE.LatheGeometry(pts.slice().reverse(), 128); dg.rotateX(Math.PI / 2);
+  const g = new THREE.Group(), d = mesh(dg, M.glass, false); d.renderOrder = 5; g.add(d);
+  const edge = mesh(latheZ([[1.32, .59], [1.35, .59], [1.35, .635], [1.32, .635]], .01, true, 128), std({ color: 0xb9cfc6, roughness: .1, transparent: true, opacity: .55, envMapIntensity: 1.6 }), false); edge.renderOrder = 4; g.add(edge);
+  part('glass', g, [0, 0, -.02], [0, 0, 3.85], { spin: 0, back: .73 });
+}
+/* twin bells */
+const TILT = .56, bellDir = (f) => [f * Math.sin(TILT), Math.cos(TILT), 0];
+const bellBase = (f) => [f * .985, 1.585, 0];
+for (const f of [-1, 1]) {
+  const prof = [[.055, .515]]; for (let i = 0; i <= 18; i++) { const a = i / 18 * 1.42; prof.push([.055 + .53 * Math.sin(a) / Math.sin(1.42), .515 * Math.cos(a) * .92 + .04, .001]); }
+  prof.push([.625, .055, .01], [.64, .03, .01], [.625, .0, .01], [.595, .012, .01]);
+  for (let i = 17; i >= 0; i--) { const a = i / 18 * 1.42; prof.push([.05 + .495 * Math.sin(a) / Math.sin(1.42), .48 * Math.cos(a) * .92 + .03, .001]); }
+  const b = new THREE.Group(), pts = prof.map((p) => new THREE.Vector2(p[0], p[1])); const bg = new THREE.LatheGeometry(pts, 128);
+  b.add(mesh(bg, M.brass)); M.brass.side = THREE.DoubleSide;
+  const g = new THREE.Group(); g.add(b); g.rotation.z = -f * TILT;
+  part(f < 0 ? 'bellL' : 'bellR', g, bellBase(f), f < 0 ? [-1.55, 1.75, -.75] : [.35, 2.25, -2.05], { axis: bellDir(f), spin: .8 * f, out: 0, back: .66 + (f > 0 ? .03 : 0), leader: true, live: (o, t) => { o.rotation.x = .05 * bellHum(t, f); o.rotation.z = -f * TILT + .06 * bellHum(t + .013, f); } });
+  // stud and acorn nut
+  const st = new THREE.Group(); st.add(mesh(lathe([[0, -.16], [.04, -.16], [.04, .60], [0, .60]], .01, false, 24), M.steel));
+  st.add(mesh(lathe([[0, .545], [.10, .545], [.10, .585], [.075, .64, .05], [0, .67]], .02, false, 36), M.steel)); st.rotation.z = -f * TILT;
+  part(f < 0 ? 'studL' : 'studR', st, bellBase(f), f < 0 ? [-.72, .72, -1.15] : [.10, 1.25, -2.05], { axis: bellDir(f), spin: 1.4, back: .62, leader: false });
+}
+/* carry loop */
+{
+  const a = V(-1.29, 2.07, 0), pts = [a, V(-1.20, 2.33, 0), V(-.82, 2.55, 0), V(-.35, 2.635, 0), V(0, 2.65, 0), V(.35, 2.635, 0), V(.82, 2.55, 0), V(1.20, 2.33, 0), V(1.29, 2.07, 0)].map((p) => p.sub(V(0, 2.3, 0)));
+  const g = new THREE.Group(); g.add(mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 96, .055, 20, false), M.steel));
+  const grip = mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3([V(-.46, .312, 0), V(-.2, .343, 0), V(0, .35, 0), V(.2, .343, 0), V(.46, .312, 0)]), 40, .085, 24, false), M.enamel); g.add(grip);
+  for (const f of [-1, 1]) { const e = mesh(new THREE.SphereGeometry(.085, 24, 16), M.enamel); e.position.set(f * .46, .312, 0); g.add(e); const k = mesh(rod(.085, .06, 28), M.steel); k.position.set(f * 1.29, -.23, 0); k.rotation.z = -f * TILT; g.add(k); }
+  part('loop', g, [0, 2.3, 0], [-.35, 2.25, -1.45], { axis: [0, 1, 0], spin: .28, back: .74, leader: true, anchor: [0, .27, 0] });
+}
+/* hammer */
+{
+  const g = new THREE.Group(); g.add(mesh(rod(.03, .74, 16).translate(0, .37, 0), M.steel));
+  const h = mesh(lathe([[0, -.20], [.075, -.20], [.10, -.16], [.10, -.07], [.07, -.04], [.07, .04], [.10, .07], [.10, .16], [.075, .20], [0, .20]], .014, false, 36), M.darkSteel); h.rotation.z = Math.PI / 2; h.position.y = .74; g.add(h);
+  const p = mesh(rodZ(.06, .16, 24), M.brass); g.add(p);
+  part('hammer', g, [0, 1.42, -.06], [-.55, 1.55, .25], { axis: [0, 1, 0], spin: .5, back: .58, leader: true, live: (o, t) => { o.rotation.z = hammerSwing(t) * .27; } });
+}
+/* snooze button */
+const buttonCap = new THREE.Group();
+{
+  const g = new THREE.Group(); buttonCap.add(mesh(lathe([[0, 0], [.33, 0], [.375, .05, .04], [.375, .20, .09], [.26, .32, .12], [0, .345]], .02, false, 64), M.bakelite)); g.add(buttonCap);
+  part('button', g, [0, 1.70, .34], [.35, 1.30, .85], { axis: [0, 1, 0], spin: .6, back: .86, leader: true });
+  part('collar', mesh(lathe([[.27, -.16], [.35, -.16], [.415, -.02], [.415, .04], [.33, .04], [.27, -.02]], .015, true, 64), M.brass), [0, 1.67, .34], [.25, .72, .70], { axis: [0, 1, 0], spin: -.6, back: .82 });
+}
+/* feet */
+for (const f of [-1, 1]) {
+  const g = new THREE.Group(), L = .78, a = .50;
+  g.add(mesh(lathe([[0, .16], [.05, .16], [.05, 0], [.17, 0], [.17, -.07], [.10, -.12], [.075, -L + .20], [.09, -L + .14], [.125, -L + .07, .06], [.10, -L - .02, .06], [0, -L - .04]], .02, false, 44), M.brass)); g.rotation.z = f * a;
+  part(f < 0 ? 'footL' : 'footR', g, [f * .87, -1.375, 0], f < 0 ? [.35, -1.45, -1.9] : [.95, -1.0, -2.3], { axis: [f * Math.sin(a), -Math.cos(a), 0], spin: 1.2 * f, back: .52 + (f > 0 ? .03 : 0), leader: true });
+}
+/* slotted screws around the bezel and cover */
+function screw(k) {
+  const g = new THREE.Group(), pts = [[0, -.34], [.012, -.34]]; for (let i = 0; i < 9; i++) { const y = -.31 + i * .03; pts.push([.026, y], [.044, y + .015]); } pts.push([.036, -.03], [.036, 0], [.09, 0], [.09, .045], [.06, .072], [0, .078]);
+  g.add(mesh(new THREE.LatheGeometry(fillet(pts, .004, false, 1), 28), M.steel));
+  const s = mesh(new THREE.BoxGeometry(.17, .03, .026), M.slot); s.position.y = .068; g.add(s); g.scale.setScalar(k < 4 ? .9 : 1.25); return g;
+}
+for (let k = 0; k < 8; k++) {
+  const front = k < 4, a = (front ? k / 4 * TAU + TAU / 8 : k / 4 * TAU + .15), g = screw(k); g.rotation.x = front ? Math.PI / 2 : -Math.PI / 2;
+  const h = new THREE.Group(); h.add(g); const r = front ? 1.595 : 1.25;
+  part('screw' + k, h, [Math.cos(a) * r, Math.sin(a) * r, front ? .60 : -.62], [Math.cos(a) * .75, Math.sin(a) * .75, front ? 2.15 : -3.0], { spin: 5, back: front ? .94 + k * .015 : .06 + (k - 4) * .01, leader: true });
+}
+
+/* parts that leave the main axis, placed by where they should float in the frame, [picture x, picture y, clock z] */
+const FLOAT = {
+  bellL: [212, 312, -.4], studL: [298, 300, -.6], hammer: [352, 318, .2], button: [372, 402, .9], collar: [372, 446, .8],
+  loop: [556, 160, -1.6], bellR: [636, 280, -2.0], studR: [548, 268, -1.9],
+  mainspring: [98, 492, .6], gear2: [232, 432, .2], gear3: [122, 392, .4], gear9: [306, 414, -.1], gear11: [60, 424, .6],
+  gear1: [448, 634, .1], gear6: [560, 628, -.3], gear13: [470, 742, .1], gear8: [566, 716, -.2], gear10: [388, 800, .3], gear12: [640, 640, -.3], gear4: [330, 768, .6], gear7: [384, 700, .4],
+  screw0: [446, 330, .5], screw1: [44, 330, .5], screw2: [40, 566, .9], screw3: [262, 822, 1.2],
+  balance: [624, 748, -.2], footL: [548, 822, -.6], footR: [636, 838, -.9],
+};
+function placeFloats() {
+  animate(1.95); scene.updateMatrixWorld(true); camera.updateMatrixWorld(true);
+  const inv = pose.matrixWorld.clone().invert();
+  for (const [name, [px, py, z]] of Object.entries(FLOAT)) {
+    const p = parts.find((q) => q.name === name), far = V(px / W * 2 - 1, 1 - py / H * 2, .5).unproject(camera).applyMatrix4(inv), eye = camera.position.clone().applyMatrix4(inv);
+    const d = far.sub(eye); p.off.copy(eye.addScaledVector(d, (z - eye.z) / d.z)).sub(p.home);
+  }
+}
+
+/* ------------------------------------------------------------ leader lines */
+const cyl = new THREE.CylinderGeometry(1, 1, 1, 8, 1).translate(0, .5, 0), UP = V(0, 1, 0), tmpA = V(), tmpB = V(), tmpQ = new THREE.Quaternion();
+const LR = .0135;
+const bar = () => { const m = new THREE.Mesh(cyl, M.line); pose.add(m); return m; };
+function stretch(m, a, b, r = LR) { const d = tmpA.copy(b).sub(a), L = d.length(); m.visible = L > .03; if (!m.visible) return; m.position.copy(a); m.quaternion.setFromUnitVectors(UP, d.divideScalar(L)); m.scale.set(r, L, r); }
+const leaders = parts.filter((p) => p.leader).map((p) => ({ p, line: bar(), ticks: [bar(), bar(), bar(), bar()] }));
+const spine = { line: bar(), ticks: Array.from({ length: 34 }, bar) };
+function drawLeaders(on) {
+  for (const { p, line, ticks } of leaders) {
+    const a = p.home.clone().add(p.anchor), b = p.holder.position.clone().add(p.anchor), way = b.clone().sub(a); let L = way.length();
+    a.addScaledVector(way, .34); L *= .66; way.multiplyScalar(.66); const from = a.clone().addScaledVector(way, 1 - on); line.visible = on > .01 && L > .2; ticks.forEach((k) => k.visible = false);
+    if (!line.visible) continue; stretch(line, from, b);
+    const dir = way.normalize(), side = tmpB.crossVectors(dir, Math.abs(dir.z) > .8 ? V(0, 1, 0) : V(0, 0, 1)).normalize().clone();
+    ticks.forEach((k, i) => { const u = [.0, .28, .5, .72][i], q = a.clone().addScaledVector(dir, L * u), s = i ? .05 : .09; if (u < 1 - on) return; stretch(k, q.clone().addScaledVector(side, -s), q.clone().addScaledVector(side, s)); });
+  }
+  const z0 = parts.find((p) => p.name === 'winder').holder.position.z - .45, z1 = parts.find((p) => p.name === 'glass').holder.position.z + 1.25, c = (z0 + z1) / 2, half = (z1 - z0) / 2 * on;
+  spine.line.visible = on > .01; if (spine.line.visible) stretch(spine.line, V(0, 0, c - half), V(0, 0, c + half), LR * 1.1);
+  spine.ticks.forEach((k, i) => { const z = -5.4 + i * .3; k.visible = on > .01 && Math.abs(z - c) < half; if (k.visible) { const s = i % 5 ? .045 : .10; stretch(k, V(0, -s, z), V(0, s, z)); } });
+}
+
+/* ----------------------------------------------------------------- motion */
+const T_BURST = 1.40, T_BACK = 2.72, SNAP = .20, T_STOP = 3.98;
+const anger = (t) => t < .35 ? .13 + .05 * t : t < T_BURST ? mix(.22, 1, Math.pow((t - .35) / 1.05, 1.5)) : t < 3.62 ? 0 : t < T_STOP ? .42 * smooth(3.62, 3.72, t) : 0;
+const ringing = (t) => t >= .35 && t < T_STOP ? (t > 1.42 && t < 3.60 ? .35 : 1) : 0;
+const HZ = 11;
+function hammerSwing(t) { const w = Math.sin(t * TAU * HZ), k = ringing(t); if (t >= T_STOP) { const u = t - T_STOP; return .55 * Math.exp(-u * 30) * Math.cos(u * 70); } return k * clamp(w * 1.7, -1, 1); }
+function bellHum(t, f) { if (t >= T_STOP) { const u = t - 4.16; return u > 0 ? .55 * Math.exp(-u * 11) * Math.sin(u * 95) * (f > 0 ? 1 : 0) : 0; } const p = (t * HZ + (f > 0 ? .75 : .25)) % 1; return ringing(t) * Math.exp(-p * 3) * Math.sin(p * 26); }
+// 0 is home and 1 is fully apart. Out with a spring, a slow drift, then home with a click.
+function apart(p, t) {
+  const u = t - T_BURST - p.out * 1.2, b = t - T_BACK - p.back * .86;
+  if (u <= 0) return 0;
+  const out = 1 - Math.exp(-u * 9.5) * (Math.cos(u * 11) + .5 * Math.sin(u * 11)) + .035 * smooth(1.8, 3, t);
+  if (b <= 0) return out;
+  const x = b / SNAP;
+  if (x < 1) return out * (1 - Math.pow(x, 2.7) * 1 + .10 * Math.sin(Math.PI * Math.min(1, x * 1.6)) * (1 - x));
+  const v = b - SNAP; return -.030 * Math.exp(-v * 24) * Math.sin(v * 52);
+}
+const QHOME = new THREE.Quaternion(), QAPART = new THREE.Quaternion().setFromEuler(new THREE.Euler(.60, -.85, .04, 'XYZ'));
+function poseMix(t) {
+  if (t < T_BURST) return 0;
+  const u = t - T_BURST, out = 1 - Math.exp(-u * 7.5) * (Math.cos(u * 7) + .8 * Math.sin(u * 7));
+  return out * (1 - smooth(2.86, 3.50, t));
+}
+function animate(t) {
+  const A = anger(t), pm = poseMix(t), gather = smooth(2.80, 3.30, t);
+  // hops get higher as it gets angrier, each landing squashes
+  let hop = 0, sq = 0;
+  if (t > .5 && t < T_BURST) { const ph = (t - .5) * 5.6, u = ph % 1; hop = .52 * A * A * 4 * u * (1 - u); sq = -.055 * A * (Math.exp(-u * 8) + Math.exp(-(1 - u) * 14)) + .03 * A * Math.sin(Math.PI * u); }
+  const load = smooth(1.29, 1.37, t) * (1 - smooth(1.38, 1.42, t)); sq -= .10 * load; hop *= 1 - load;        // gathers itself, then bursts
+  const land = t - 3.50; if (land > 0) sq -= .075 * Math.exp(-land * 13) * Math.cos(land * 34);
+  const press = t - 3.93; if (press > 0) sq -= .045 * Math.exp(-press * 12) * Math.sin(Math.min(press * 30, 9.42));
+  const shakeX = A * (.055 * Math.sin(t * TAU * 13) + .025 * Math.sin(t * TAU * 21 + 1)), shakeR = A * (.085 * Math.sin(t * TAU * 6.5 + .4) + .022 * Math.sin(t * TAU * 17));
+  root.position.set(shakeX + pm * .16, GROUND + hop + pm * 1.02 - .0 , pm * -5.6);
+  root.rotation.set(0, A * .05 * Math.sin(t * TAU * 5), shakeR);
+  squash.scale.set(1 - sq * .55, 1 + sq, 1 - sq * .55);
+  pose.position.y = -GROUND;
+  pose.quaternion.slerpQuaternions(QHOME, QAPART, pm);
+  for (const p of parts) {
+    const e = apart(p, t), k = clamp(e, 0, 1.1), s = p.seed;
+    p.holder.position.copy(p.home).addScaledVector(p.off, e * (1 - gather * (p.name.startsWith('screw') ? .74 : FLOAT[p.name] ? .38 : 0)));   // loose parts close in as the clock turns upright
+    p.holder.position.y += .035 * k * Math.sin(t * 2.6 + s * 2.1); p.holder.position.x += .025 * k * Math.sin(t * 2.1 + s);
+    p.holder.quaternion.setFromAxisAngle(p.axis, p.spin * k * (t - T_BURST + .25));
+    if (p.live) p.live(p.obj, t, k);
+  }
+  const d = t < 3.90 ? 0 : t < 4.0 ? smooth(3.90, 3.97, t) : 1 - .8 * smooth(4.10, 4.26, t), bounce = t > 3.97 ? Math.exp(-(t - 3.97) * 22) * Math.sin((t - 3.97) * 60) * .12 : 0;
+  buttonCap.scale.set(1 + .16 * d, 1 - (.62 * d + bounce), 1 + .16 * d); buttonCap.position.y = -.05 * d;
+  const on = smooth(1.56, 1.82, t) * (1 - smooth(2.72, 2.98, t)); drawLeaders(on);
+  // camera orbits a few degrees across the shot
+  const az = mix(-.075, .075, smooth(-.4, 4.4, t)), el = .15 + .02 * pm;
+  camera.position.set(Math.sin(az) * Math.cos(el) * DIST, .8 + Math.sin(el) * DIST, Math.cos(az) * Math.cos(el) * DIST); camera.lookAt(0, .8, 0);
+  return on;
+}
+
+/* ----------------------------------------------- fine callouts, over the top */
+// part, elbow dx dy in picture units, length of the level run
+const CALLOUTS = [
+  ['loop', .5, .3, 0, 34, -26, 62], ['glass', -.6, -1.15, .6, -14, 70, 74],
+  ['balance', .30, -.33, 0, 10, 40, 34], ['bellL', -.3, .35, 0, -34, -20, -58], ['footR', .2, -.6, 0, -34, 46, -60]];
+function drawInk(on) {
+  g2.setTransform(SS, 0, 0, SS, 0, 0); g2.clearRect(0, 0, W, H); if (on < .01) return;
+  scene.updateMatrixWorld(true); g2.strokeStyle = g2.fillStyle = '#ef4209'; g2.lineWidth = 1.5; g2.lineCap = 'round';
+  for (const [name, ax, ay, az, dx, dy, run] of CALLOUTS) {
+    const p = parts.find((q) => q.name === name), v = p.holder.localToWorld(V(ax, ay, az)).project(camera), x = (v.x + 1) * W / 2, y = (1 - v.y) * H / 2;
+    const k1 = clamp(on * 2), k2 = clamp(on * 2 - 1), ex = x + dx * k1, ey = y + dy * k1;
+    g2.beginPath(); g2.arc(x, y, 3.2, 0, TAU); g2.fill();
+    g2.beginPath(); g2.moveTo(x, y); g2.lineTo(ex, ey); if (k2 > 0) g2.lineTo(ex + run * k2, ey); g2.stroke();
+    if (k2 > .95) { g2.beginPath(); const X = ex + run; g2.moveTo(X, ey - 7); g2.lineTo(X, ey + 7); for (let i = 1; i < 4; i++) { const q = X - Math.sign(run) * i * 7; g2.moveTo(q, ey); g2.lineTo(q, ey - 4.5); } g2.stroke(); }
+  }
+}
+
+/* ----------------------------------------------------- picture, many samples */
+const opt = { type: THREE.HalfFloatType, depthBuffer: true, samples: 4 };
+const rtOne = new THREE.WebGLRenderTarget(W * SS, H * SS, opt), rtSum = new THREE.WebGLRenderTarget(W * SS, H * SS, { type: THREE.FloatType, depthBuffer: false });
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2)); quad.frustumCulled = false;
+const qv = 'varying vec2 u; void main(){ u=uv; gl_Position=vec4(position.xy,0.,1.); }';
+const addMat = new THREE.ShaderMaterial({ uniforms: { a: { value: rtOne.texture }, w: { value: 1 } }, vertexShader: qv, depthTest: false, depthWrite: false, transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+  fragmentShader: 'uniform sampler2D a; uniform float w; varying vec2 u; void main(){ gl_FragColor=vec4(min(texture2D(a,u).rgb,vec3(5.))*w,1.); }' });
+const outMat = new THREE.ShaderMaterial({ uniforms: { a: { value: rtSum.texture } }, vertexShader: qv, depthTest: false, depthWrite: false,
+  fragmentShader: `uniform sampler2D a; varying vec2 u;
+  float h(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+  void main(){ vec3 c=texture2D(a,u).rgb;
+    vec3 hi=.68+.32*tanh((c-.68)/.42); c=mix(c,hi,step(.68,c));                 // soft shoulder for the highlights
+    c=mix(12.92*c,1.055*pow(max(c,vec3(0.)),vec3(1./2.4))-.055,step(.0031308,c));
+    c=mix(c,c*c*(3.-2.*c),.16); c+=(h(gl_FragCoord.xy)-.5)*.012;
+    gl_FragColor=vec4(c,1.); }` });
+function draw(mat, target) { quad.material = mat; renderer.setRenderTarget(target); renderer.render(quad, quadCam); }
+
+camera.updateProjectionMatrix(); placeFloats();
+function seek(t) {
+  renderer.setRenderTarget(rtSum); renderer.setClearColor(0, 0); renderer.clear();
+  addMat.uniforms.w.value = 1 / PASSES;
+  for (let i = 0; i < PASSES; i++) {
+    animate(t + (i / PASSES - .5) * SHUTTER);
+    const u = halton(i + 1, 2), v = halton(i + 1, 3), a = u * TAU, r = Math.sqrt(v);
+    camera.setViewOffset(W * SS, H * SS, halton(i + 1, 5) - .5, halton(i + 1, 7) - .5, W * SS, H * SS);
+    key.position.set(-9 + 2.3 * r * Math.cos(a), 14 + 1.4 * r * Math.sin(a), 8 + 2.3 * r * Math.sin(a));
+    const q = halton(i + 1, 3), b = (i * .618034 % 1) * TAU, s = Math.sqrt(q) * .92; dome.position.set(20 * s * Math.cos(b), 20 * Math.sqrt(1 - s * s) + 1, 20 * s * Math.sin(b) + 2);
+    renderer.setRenderTarget(rtOne); renderer.clear(); renderer.render(scene, camera);
+    draw(addMat, rtSum);
+  }
+  draw(outMat, null); camera.clearViewOffset();
+  drawInk(animate(t));
+}
+window.seek = seek;
+if (PLAY) { const s = performance.now(); const loop = (n) => { seek(((n - s) / 1000) % 4.5); requestAnimationFrame(loop); }; requestAnimationFrame(loop); } else seek(0);
+</script>
+</body>
+</html>

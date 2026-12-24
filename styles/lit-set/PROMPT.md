@@ -1,0 +1,5 @@
+# Flat characters in a real set
+
+Build the scene in examples/umbrella/SCENE.md as one animated page in this style.
+
+Leg two, above the rooftops. Flat 2D cut characters with bold ink outlines, simple expressive faces, big eyes, moving inside a real looking 3D set. The set is three.js, a tight cluster of Indian terraces and rooftops, water tanks, washing lines, potted plants, painted walls with peeling plaster made in code, warm low sun breaking through after rain, wet surfaces, long soft shadows, haze. The characters are flat planes in that set, lit slightly and casting real shadows on it. 0.00 to 0.80 he rises into the frame from below. 0.80 to 3.60 he floats up past the terraces while the camera follows, a grandmother, a child and a man hanging washing on separate terraces look up and wave, a shirt on the line is caught by the wind. The strongest picture is at 1.9. 3.60 to 4.50 he drifts up and out at the upper right. Everything, set and textures too, is made in code. Avoid round white faces with stick limbs, give the people our own look with skin, hair and clothes.

@@ -1,0 +1,5 @@
+# Watercolour storybook
+
+Build the scene in examples/umbrella/SCENE.md as one animated page in this style.
+
+Leg one, the street. A hand painted picture book, watercolour on rough cold pressed paper with loose pencil lines under the paint. Wet washes with darker dried edges, blooms, granulation, white paper left for light, paint that goes a little outside the pencil. It must look painted in layers, never like a blur filter. An old Indian street in the rain, a few soft shopfronts, puddles with reflections, slanting rain left as pale strokes. 0.00 to 0.90 he walks toward the right leaning into the rain under the red umbrella. 0.90 to 1.50 a gust, the umbrella snaps full, he goes up on his toes and his feet leave the ground, one sandal dangling. The strongest picture is at 1.9, clear air under his feet and his reflection in the puddle below. 1.50 to 3.40 he rises, kicking, the street dropping away and its wet paint running down the paper. 3.40 to 4.50 he goes up and out of the top of the frame. The rain visibly runs into the paint where it lands.

@@ -1,0 +1,5 @@
+# Glowing particles
+
+Build the scene in examples/piggy-bank/SCENE.md as one animated page in this style.
+
+The whole scene is made of points of light on near black, at least 150,000 of them, in WebGL. The gullak is a solid looking volume of warm orange and amber points, denser at its outline and slot so the shape reads instantly, with a slow shimmer moving round it. The table is a thin plane of dim blue points that ripples. The coins are tight discs of bright gold points, the mallet cool white blue points. Fine depth, near points larger and softer, a gentle bloom that never washes out the shape. When the mallet lands there is one bright flash and a shock ring runs across the table, the pot bursts into streams and curls of light that fill the screen, following a flow field so it looks like glowing smoke and sparks, then slows and hangs in the air. Going back, all of it spirals home and locks into the pot. Camera drifts a few degrees through the shot and returns to where it began. No planets, no galaxies, no lens flares.
