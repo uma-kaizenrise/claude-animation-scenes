@@ -1,6 +1,6 @@
 # claude-animation-scenes
 
-Short animated scenes drawn as code by Claude. Five scenes and 31 styles so far, a pressure cooker in Indian folk art, a glass of chai in 17 animation styles, and a piggy bank, an alarm clock and a flying umbrella in four styles each. This is the free pack from my reels, the scene files, every prompt and the renderer, plus a Claude Code skill that runs the same method on a scene of your own.
+Short animated scenes drawn as code by Claude. Six scenes and 35 styles so far, a pressure cooker in Indian folk art, a glass of chai in 17 animation styles, and a piggy bank, an alarm clock, a flying umbrella and a cut kite in four styles each. This is the free pack from my reels, the scene files, every prompt and the renderer, plus a Claude Code skill that runs the same method on a scene of your own.
 
 <p>
   <img src="media/madhubani.jpg" alt="A pressure cooker whistling, drawn in Madhubani style" width="300">
@@ -37,6 +37,12 @@ Three scenes of 4.5 seconds, four styles each, from my three four-style reels.
 
 Five of the 12 draw with three.js, `stone-mosaic`, `exploded-teardown`, `toy-blocks`, `popup-book` and `lit-set`, and `glowing-particles` uses WebGL directly. Add `--gpu` to any renderer command to draw the 3D ones with your own graphics chip. Without it `exploded-teardown`, `toy-blocks`, `popup-book` and `lit-set` can take minutes per frame.
 
+## The cut kite, 4 styles
+
+<img src="media/cut-kite.jpg" alt="An orange kite in oil paint, anime, light painting and sunlit glass" width="600">
+
+**The kite that gets cut and comes back**, `examples/cut-kite/SCENE.md`. A girl's kite is cut in a rooftop kite fight, drifts through the night and lands in her hands. Each style is one leg of the story, and they run 9, 5.2, 6 and 6 seconds. The styles are `oil-paint`, `anime-action`, `light-painting` and `sunlit-glass`. Every leg starts and ends with the kite in the same place, so one style can open inside the kite of the one before. All but `anime-action` use WebGL directly, so add `--gpu` to draw them faster.
+
 ## What is in it
 
 - `examples/<scene>/SCENE.md` are the scene files. The frame, every object and a beat table timed to the hundredth of a second.
@@ -61,7 +67,7 @@ You need Claude Code, Node 20.11 or newer and ffmpeg.
 3. Let Claude check its own frames, a sheet of 12 moments each round, until it cannot name a fault.
 4. Render, frame by frame, so the clip is exact.
 
-Madhubani and Gond took nine rounds each. The 17 chai styles took between 4 and 12. The 12 newest took between 4 and 8.
+Madhubani and Gond took nine rounds each. The 17 chai styles took between 4 and 12. The piggy bank, alarm clock and umbrella styles took between 4 and 8, and the cut kite styles between 6 and 10.
 
 ## Renderer commands
 

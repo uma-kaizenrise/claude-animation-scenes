@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Moving oil paint</title>
+<style>html,body{margin:0;background:#123;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style></head>
+<body><canvas id="c" width="1080" height="1920"></canvas>
+<script>
+// Every mark is one brushstroke, a curve through four points with bristles and a paint height.
+// Strokes are laid back to front into a colour layer and a height layer, then lit once from the upper left.
+const TAU = Math.PI * 2, clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x, lerp = (a, b, k) => a + (b - a) * k;
+const sm = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const h1 = (n) => { let x = Math.imul((n * 1000 | 0) ^ 0x9e3779b9, 0x85ebca6b); x ^= x >>> 13; x = Math.imul(x, 0xc2b2ae35); x ^= x >>> 16; return (x >>> 0) / 4294967296; };
+const hh = (n, m = 0) => h1(n * 7.131 + m * 131.7 + 3.3);
+let sd = 7; const rnd = () => { sd = (sd + 0x6d2b79f5) | 0; let x = Math.imul(sd ^ sd >>> 15, 1 | sd); x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x; return ((x ^ x >>> 14) >>> 0) / 4294967296; };
+const hex = (s) => [1, 3, 5].map((i) => parseInt(s.slice(i, i + 2), 16) / 255);
+const mix = (a, b, k) => [lerp(a[0], b[0], k), lerp(a[1], b[1], k), lerp(a[2], b[2], k)];
+const ramp = (st, x) => { let i = 0; while (i < st.length - 2 && x > st[i + 1][0]) i++; return mix(st[i][1], st[i + 1][1], sm(0, 1, (x - st[i][0]) / (st[i + 1][0] - st[i][0]))); };
+const R = (...a) => a.map((q, i) => [i / (a.length - 1), hex(q)]);
+function vn(x, y) { const i = Math.floor(x), j = Math.floor(y), f = sm(0, 1, x - i), g = sm(0, 1, y - j), n = (a, b) => hh(a * 1.7 + 50, b * 3.1 + 9); return lerp(lerp(n(i, j), n(i + 1, j), f), lerp(n(i, j + 1), n(i + 1, j + 1), f), g); }
+// Smooth curve through timed keys
+function K(t, k, c = 1) {
+  const n = k.length; if (t <= k[0][0]) return k[0][c]; if (t >= k[n - 1][0]) return k[n - 1][c];
+  let i = 0; while (t > k[i + 1][0]) i++;
+  const tan = (j) => j === 0 || j === n - 1 ? 0 : (k[j + 1][c] - k[j - 1][c]) / (k[j + 1][0] - k[j - 1][0]);
+  const h = k[i + 1][0] - k[i][0], u = (t - k[i][0]) / h, u2 = u * u, u3 = u2 * u;
+  return (2 * u3 - 3 * u2 + 1) * k[i][c] + (u3 - 2 * u2 + u) * tan(i) * h + (3 * u2 - 2 * u3) * k[i + 1][c] + (u3 - u2) * tan(i + 1) * h;
+}
+
+// ---------- GPU ----------
+const cv = document.getElementById('c'), gl = cv.getContext('webgl2', { preserveDrawingBuffer: true, alpha: false, antialias: false });
+gl.getExtension('EXT_color_buffer_float'); gl.getExtension('EXT_color_buffer_half_float');
+const prog = (v, f) => { const p = gl.createProgram(); for (const [ty, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, f]]) { const o = gl.createShader(ty); gl.shaderSource(o, '#version 300 es\nprecision highp float;\n' + s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); gl.attachShader(p, o); } gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p; };
+const NOISE = `float h2(vec2 p){p=fract(p*vec2(.1031,.1130));p+=dot(p,p.yx+33.33);return fract((p.x+p.y)*p.x*7.13+p.y*3.7);}
+float n2(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h2(i),h2(i+vec2(1,0)),f.x),mix(h2(i+vec2(0,1)),h2(i+vec2(1,1)),f.x),f.y);}`;
+const PS = prog(`layout(location=0) in vec2 q; layout(location=1) in vec4 A; layout(location=2) in vec4 B; layout(location=3) in vec4 S; layout(location=4) in vec4 CA; layout(location=5) in vec4 CB;
+out vec2 vq; flat out vec4 vS; flat out vec4 vA; flat out vec4 vB; flat out float vL;
+void main(){ float u=q.x*S.z; vec2 a=A.xy,b=A.zw,c=B.xy,d=B.zw;
+ float x=u*3.; float w0=-(x-1.)*(x-2.)*(x-3.)/6., w1=x*(x-2.)*(x-3.)/2., w2=-x*(x-1.)*(x-3.)/2., w3=x*(x-1.)*(x-2.)/6.;
+ float d0=-(3.*x*x-12.*x+11.)/6., d1=(3.*x*x-10.*x+6.)/2., d2=-(3.*x*x-8.*x+3.)/2., d3=(3.*x*x-6.*x+2.)/6.;
+ vec2 p=a*w0+b*w1+c*w2+d*w3, T=a*d0+b*d1+c*d2+d*d3; T/=max(length(T),1e-4);
+ float L=(length(b-a)+length(c-b)+length(d-c))*S.z;
+ float w=S.x*mix(1.,mix(.82,1.,sin(3.14159*clamp(q.x*.85+.12,0.,1.))),min(1.,CA.w*2.));
+ p+=vec2(-T.y,T.x)*q.y*(w+.7); p+=T*(q.x-.5)*1.4;
+ vq=vec2(q.x*L,q.y*(w+.7)/w); vS=vec4(w,S.yzw); vA=CA; vB=CB; vL=L;
+ gl_Position=vec4(p.x/360.-1.,1.-p.y/640.,0,1); }`, NOISE + `
+in vec2 vq; flat in vec4 vS; flat in vec4 vA; flat in vec4 vB; flat in float vL; layout(location=0) out vec4 oc; layout(location=1) out vec4 oh;
+void main(){ float w=vS.x,sd=vS.y*97.,load=vS.w,rag=vA.w,v=vq.y,s=vq.x,u=s/max(vL,.01),av=abs(v);
+ float n=max(2.,w*.85);
+ float b=n2(vec2(v*n+sd,s/46.+sd*1.7)), b2=n2(vec2(v*n*.5+sd*3.1,s/90.+4.)), e=n2(vec2(s/9.+sd,sign(v)*5.+sd));
+ float cap=w*(1.-sqrt(max(0.,1.-min(av*av,1.)))); 
+ float a=smoothstep(0.,1.1,s-cap*.9-b2*rag*w*.7+.3)*smoothstep(0.,1.1,vL-s-cap*.7-b*rag*w*1.5+.3);
+ a*=smoothstep(0.,1.,(1.-av-rag*.24*e)*w+.35);
+ float dry=smoothstep(.55,1.,u)*rag*vB.w; a*=mix(1.,smoothstep(dry*.62-.1,dry*.62+.12,b),step(.001,dry));
+ if(a<.004) discard;
+ float ridge=smoothstep(.45,.86,av)*(1.-smoothstep(.9,1.,av)*.6);
+ float endb=exp(-pow((vL-s-w*.8)/(w*.7+1.),2.));
+ vec3 c=mix(vA.rgb,vB.rgb,smoothstep(.05,.95,u+(b2-.5)*1.1));
+ c*=1.+(b-.5)*.30*min(1.,rag*2.+.2); c=mix(c,c*1.13+.025,smoothstep(.35,.95,-v)*.6*rag); c=mix(c,c*.86,smoothstep(.45,.95,v)*.6*rag);
+ float h=load*sqrt(w)*(.30+.62*b+.42*ridge*e+.38*endb*(.4+b2))*(1.-.35*smoothstep(.5,1.,u));
+ oc=vec4(c,a); oh=vec4(h,load,0.,a); }`);
+const PL = prog(`layout(location=0) in vec2 q; out vec2 p; void main(){ p=q; gl_Position=vec4(q*2.-1.,0,1); }`, NOISE + `
+in vec2 p; uniform sampler2D C,H; out vec4 o; const vec2 px=1./vec2(1080.,1920.);
+float ht(vec2 q){ vec2 z=q*vec2(1080.,1920.); float th=texture(H,q).r; float wv=sin(z.x*1.12)*sin(z.y*1.12)*.5+.25*sin(z.x*.56+z.y*.56); return th+wv*.10*exp(-th*.7); }
+void main(){ vec3 c=texture(C,p).rgb;
+ float x1=ht(p+vec2(px.x,0))-ht(p-vec2(px.x,0)), y1=ht(p+vec2(0,px.y))-ht(p-vec2(0,px.y));
+ float x2=ht(p+vec2(px.x*2.5,0))-ht(p-vec2(px.x*2.5,0)), y2=ht(p+vec2(0,px.y*2.5))-ht(p-vec2(0,px.y*2.5));
+ vec2 g=vec2(x1,y1)*.34+vec2(x2,y2)*.17; vec3 N=normalize(vec3(-g*1.05,1.)), L=normalize(vec3(-.55,.62,.95));
+ float d=dot(N,L)/L.z; c*=mix(1.,clamp(d,.35,1.6),.62);
+ float s=pow(max(dot(N,normalize(L+vec3(0,0,1))),0.),46.)-.13; c+=max(s,0.)*vec3(1.,.96,.86)*.13*smoothstep(.02,.3,length(g));
+ c=mix(vec3(dot(c,vec3(.3,.59,.11))),c,1.07); vec2 q=p-.5; c*=1.-.24*pow(dot(q,q)*2.,1.6);
+ o=vec4(c,1.); }`);
+const SEG = 10, MAX = 60000, NF = 20, quad = []; for (let i = 0; i <= SEG; i++) quad.push(i / SEG, -1, i / SEG, 1);
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(quad), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const ib = gl.createBuffer(), I = new Float32Array(MAX * NF); gl.bindBuffer(gl.ARRAY_BUFFER, ib); gl.bufferData(gl.ARRAY_BUFFER, I.byteLength, gl.DYNAMIC_DRAW);
+for (let i = 0; i < 5; i++) { gl.enableVertexAttribArray(i + 1); gl.vertexAttribPointer(i + 1, 4, gl.FLOAT, false, NF * 4, i * 16); gl.vertexAttribDivisor(i + 1, 1); }
+const vao2 = gl.createVertexArray(); gl.bindVertexArray(vao2); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+const tx = [0, 1].map((i) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, 1080, 1920); for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0); return t; });
+let N = 0;
+function put(ax, ay, bx, by, cx, cy, dx, dy, w, seed, rev, load, a, rag, b, dry) {
+  if (N >= MAX) return; const o = N++ * NF; I[o] = ax; I[o + 1] = ay; I[o + 2] = bx; I[o + 3] = by; I[o + 4] = cx; I[o + 5] = cy; I[o + 6] = dx; I[o + 7] = dy;
+  I[o + 8] = w; I[o + 9] = seed; I[o + 10] = rev; I[o + 11] = load; I[o + 12] = a[0]; I[o + 13] = a[1]; I[o + 14] = a[2]; I[o + 15] = rag; I[o + 16] = b[0]; I[o + 17] = b[1]; I[o + 18] = b[2]; I[o + 19] = dry;
+}
+
+// ---------- strokes that belong to a shape ----------
+const inside = (p, x, y) => { let c = false; for (let i = 0, j = p.length - 1; i < p.length; j = i++) if (p[i][1] > y !== p[j][1] > y && x < (p[j][0] - p[i][0]) * (y - p[i][1]) / (p[j][1] - p[i][1]) + p[i][0]) c = !c; return c; };
+const edge = (p, x, y) => { let m = 1e9; for (let i = 0, j = p.length - 1; i < p.length; j = i++) { const dx = p[i][0] - p[j][0], dy = p[i][1] - p[j][1], u = clamp(((x - p[j][0]) * dx + (y - p[j][1]) * dy) / (dx * dx + dy * dy || 1)), a = x - p[j][0] - dx * u, b = y - p[j][1] - dy * u; m = Math.min(m, a * a + b * b); } return (inside(p, x, y) ? 1 : -1) * Math.sqrt(m); };
+const round = (pts, n = 5) => { const o = [], L = pts.length; for (let i = 0; i < L; i++) { const a = pts[(i + L - 1) % L], b = pts[i], c = pts[(i + 1) % L], d = pts[(i + 2) % L]; for (let k = 0; k < n; k++) { const u = k / n, f = (j) => .5 * (2 * b[j] + (c[j] - a[j]) * u + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * u * u + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * u * u * u); o.push([f(0), f(1)]); } } return o; };
+const oval = (x, y, rx, ry, n = 18, rot = 0) => Array.from({ length: n }, (_, i) => { const a = i / n * TAU, p = Math.cos(a) * rx, q = Math.sin(a) * ry; return [x + p * Math.cos(rot) - q * Math.sin(rot), y + p * Math.sin(rot) + q * Math.cos(rot)]; });
+const jit = (c, a) => { const v = 1 + (rnd() - .5) * a * 2, k = (rnd() - .5) * a * .5; return [clamp(c[0] * v + k, 0, 1.1), clamp(c[1] * v, 0, 1.1), clamp(c[2] * v - k, 0, 1.1)]; };
+const mk = () => [];
+// One authored stroke through any points
+function S(g, pts, w, ca, cb = ca, o = {}) {
+  const at = (u) => { const x = u * (pts.length - 1), i = Math.min(pts.length - 2, x | 0), f = x - i, a = pts[Math.max(0, i - 1)], b = pts[i], c = pts[i + 1], d = pts[Math.min(pts.length - 1, i + 2)], q = (j) => .5 * (2 * b[j] + (c[j] - a[j]) * f + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * f * f + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * f * f * f); return [q(0), q(1)]; };
+  g.push({ p: [0, 1 / 3, 2 / 3, 1].flatMap(at), w, a: typeof ca === 'string' ? hex(ca) : ca, b: typeof cb === 'string' ? hex(cb) : cb, s: rnd(), load: o.load ?? .8, rag: o.rag ?? .5, dry: o.dry ?? .4, per: o.per ?? 0, ph: rnd() });
+}
+// Fills a shape with layers of strokes that follow dir and stop at its edge
+function fill(g, poly, o) {
+  const { dir, col, w = 6, len = 30, cover = 4, j = .1, line = null, lw = 1.6, load = .8, live = .3, layers = 3, rag = .55 } = o;
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (const [x, y] of poly) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  const box = (x1 - x0) * (y1 - y0);
+  for (let l = 0; l < layers; l++) {
+    const f = [1.5, 1, .62, .4][l], n = Math.ceil(box * cover / layers / (w * f * 2 * len * (l ? .8 : 1)));
+    for (let i = 0; i < n; i++) {
+      const u = (i + rnd()) / n, x = x0 + (x1 - x0) * ((i * .618034 + rnd() * .15) % 1), y = y0 + (y1 - y0) * u; let e = edge(poly, x, y); if (e < .5) continue;
+      let ww = w * f * (.75 + rnd() * .5); ww = Math.max(Math.min(ww, e), Math.min(ww, w * .32)); if (e < ww * .7) continue;
+      const L = len * (l ? .85 : 1.1) * (.7 + rnd() * .6), wob = (rnd() - .5) * (o.wob ?? .3), tr = [[x, y]];
+      for (const sg of [-1, 1]) { let a = x, b = y; for (let k = 0; k < 5; k++) { const d = dir(a, b) + wob, nx = a + Math.cos(d) * L / 10 * sg, ny = b + Math.sin(d) * L / 10 * sg; if (edge(poly, nx, ny) < ww * .8) break; a = nx; b = ny; sg < 0 ? tr.unshift([a, b]) : tr.push([a, b]); } }
+      if (tr.length < 2) continue;
+      const c = jit(col(x, y, rnd()), j), e2 = tr[tr.length - 1], c2 = jit(col(e2[0], e2[1], rnd()), j);
+      S(g, tr, ww, c, c2, { load, rag, per: rnd() < live ? 2.2 + rnd() * 3.2 : 0 });
+    }
+  }
+  if (line) outline(g, poly, lw, line, Math.max(12, len * .8), load);
+}
+function outline(g, poly, lw, col, len, load = .7) {
+  let cx = 0, cy = 0; for (const p of poly) { cx += p[0] / poly.length; cy += p[1] / poly.length; }
+  const pts = []; for (let i = 0; i < poly.length; i++) { const a = poly[i], b = poly[(i + 1) % poly.length], L = Math.hypot(b[0] - a[0], b[1] - a[1]), n = Math.max(1, Math.round(L / 4)); for (let k = 0; k < n; k++) pts.push([lerp(a[0], b[0], k / n), lerp(a[1], b[1], k / n), Math.atan2(b[1] - a[1], b[0] - a[0])]); }
+  const st = Math.max(3, Math.round(len / 4));
+  for (let i = 0; i < pts.length; i += st - 1) { const q = []; for (let k = 0; k <= st; k++) { const p = pts[(i + k) % pts.length]; if (k && Math.abs(Math.atan2(Math.sin(p[2] - q[0][2]), Math.cos(p[2] - q[0][2]))) > .8) break; const nx = -Math.sin(p[2]), ny = Math.cos(p[2]), s = inside(poly, p[0] + nx * 1.5, p[1] + ny * 1.5) ? 1 : -1; q.push([p[0] + nx * s * lw * .8, p[1] + ny * s * lw * .8, p[2]]); } if (q.length < 2) continue; const m = q[q.length >> 1]; S(g, q, lw * (.8 + rnd() * .4), jit(typeof col === 'function' ? col(m[0], m[1], rnd()) : col, .07), undefined, { rag: .3, dry: 0, load }); }
+}
+// Lays a group down, moved by its map. A living stroke is painted over by its own next self, so nothing ever blinks.
+const O = [0, 0]; let T = 0;
+function lay(g, map, ws = 1, load = 1) {
+  const q = [0, 0, 0, 0, 0, 0, 0, 0];
+  for (const s of g) {
+    if (map) for (let i = 0; i < 8; i += 2) { map(s.p[i], s.p[i + 1]); q[i] = O[0]; q[i + 1] = O[1]; } else for (let i = 0; i < 8; i++) q[i] = s.p[i];
+    const go = (k, r) => { const f = s.per ? 1 + (hh(s.s * 99, k) - .5) * .19 : 1; put(...q, s.w * ws, s.s + (s.per ? hh(s.s * 31, k) : 0), r, s.load * load, f === 1 ? s.a : s.a.map((x) => x * f), s.rag, f === 1 ? s.b : s.b.map((x) => x * f), s.dry); };
+    if (!s.per) go(0, 1); else { const c = T / s.per + s.ph + 5, k = Math.floor(c), r = (c - k) * s.per / .55; if (r < 1) { go(k - 1, 1); go(k, Math.max(.04, sm(0, 1, r))); } else go(k, 1); }
+  }
+}
+
+// ---------- the kites ----------
+const HW = 105, TOP = -93, BOT = 95, dia = [[0, TOP], [HW, -4], [0, BOT], [-HW, -4]], DARK = hex('#5a1c10');
+const facet = (x, y) => y < -4 ? (x < 0 ? -.70 : .70) : (x < 0 ? .76 : -.76);
+function kite(tone, band, spar, o = {}) {
+  const g = mk(), sc = o.simple ? 1.6 : 1;
+  for (let i = 0; i < 9; i++) S(g, [[(i - 4) * .8, 88], [(i - 4) * 5.2, 121]], 3 * sc, tone(.45), tone(.3), { rag: .1, dry: 0 });
+  fill(g, [[0, 86], [25, 124], [-25, 124]], { dir: (x) => 1.57 - x * .02, col: (x, y) => tone(.35 + .3 * (x < 0)), w: 5 * sc, len: 30, cover: 6, line: tone(.15), live: 0 });
+  fill(g, dia, { dir: facet, col: (x, y, h) => tone(clamp(.55 - x * .0022 - y * .0026 + (h - .5) * .34 + (x < 0 !== y < 0 ? -.07 : .05))), w: 6.2 * sc, len: 46 * (o.simple ? 1.3 : 1), cover: o.simple ? 5 : 9, layers: o.simple ? 2 : 4, line: (x, y) => tone(x + y < -20 ? .92 : .12), lw: 2 * sc, load: .85, j: .035, live: o.simple ? 0 : .3 });
+  if (band) { const hw = (y) => HW * (BOT - y) / (BOT + 4) - 1.5; for (let l = 0; l < 3; l++) for (let r = 0; r < 6; r++) { const y = 33 + r * 4 + rnd(), w = hw(y + 1), n = l ? 4 : 2; for (let i = 0; i < n; i++) { const a = -w + 2 * w * i / n + (i ? (rnd() - .5) * 14 - 5 : 0), b = Math.min(w, -w + 2 * w * (i + 1) / n + (rnd() - .5) * 14); S(g, [[a, y], [(a + b) / 2, y + 1.6], [b, y]], 2.9 - l * .4, ramp(band, .55 + rnd() * .45), ramp(band, .35 + rnd() * .5), { rag: l ? .45 : .1, dry: l ? .3 : 0, load: 1, per: l && rnd() < .3 ? 3 + rnd() * 3 : 0 }); } }
+    fill(g, oval(0, -60, 13, 13), { dir: (x, y) => Math.atan2(y + 60, x) + 1.57, col: (x, y, h) => ramp(band, .5 + h * .5), w: 3.2 * sc, len: 16, cover: 9, j: .03, live: 0 }); }
+  if (o.eyes) for (const s of [-1, 1]) fill(g, round([[s * 16, 2], [s * 38, -15], [s * 64, -2], [s * 40, 12]], 4), { dir: () => s * -.1, col: (x, y, h) => mix(hex('#ffffff'), hex('#cfd6e0'), h * .7), w: 6, len: 34, cover: 9, live: 0, j: .02 });
+  S(g, [[0, TOP + 3], [1, -30], [-1, 40], [0, BOT + 8]], 1.9 * sc, spar, spar, { rag: .2, dry: 0 });
+  S(g, [[-HW + 4, -5], [-70, -25], [-35, -37], [1, -40]], 1.9 * sc, spar, spar, { rag: .2, dry: 0 }); S(g, [[-1, -40], [35, -37], [70, -25], [HW - 4, -5]], 1.9 * sc, spar, spar, { rag: .2, dry: 0 });
+  return g;
+}
+const ORANGE = [[0, hex('#b42a06')], [.3, hex('#dd3a08')], [.55, hex('#f24a0c')], [.8, hex('#ff6420')], [1, hex('#ff8f4a')]], CREAM = R('#d9b98c', '#f3e2bd', '#fff6de');
+const G_KITE = kite((x) => ramp(ORANGE, x), CREAM, DARK);
+const BLACK = R('#06070c', '#12131c', '#2c3044'), G_RIVAL = kite((x) => ramp(BLACK, x * .8), null, hex('#3c4258'), { simple: 1, eyes: 1 });
+const FAR = [['#8f6aa6', '#c7a6d0', 118, 742, 28, 1], ['#d9b13e', '#f4dc86', 250, 700, 21, 2], ['#c2607a', '#e9a3a8', 640, 742, 27, 3], ['#6f5a9a', '#a896c8', 560, 800, 19, 4], ['#b8637e', '#f0b7a8', 70, 596, 19, 5]].map(([a, b, x, y, s, k]) => ({ g: kite((q) => mix(hex(a), hex(b), q), null, hex('#5b4a63'), { simple: 1 }), x, y, s, k }));
+const kiteMap = (x, y, rot, sc, flex, t) => { const c = Math.cos(rot), s = Math.sin(rot); return (a, b) => { const q = a / HW, z = flex * q * q; const p = (a * (1 - .05 * z)) * sc, r = (b + 9 * z + 2.6 * Math.sin(t * 13 + a * .05 + b * .03) * q * q + (b > 88 ? 3 * Math.sin(t * 17) * (b - 88) / 36 * Math.sign(a || 1) * .5 : 0)) * sc; O[0] = x + p * c - r * s; O[1] = y + p * s + r * c; }; };
+
+// ---------- the acting ----------
+const PATH = [[0, 440, 640], [.6, 444, 634], [1, 452, 622], [1.42, 412, 676], [2, 456, 624], [2.3, 462, 616], [2.72, 420, 668], [3.3, 462, 612], [3.62, 506, 600], [4, 570, 562], [4.45, 588, 486], [5, 516, 420], [5.6, 408, 388], [6.25, 308, 406], [6.85, 284, 462], [7.5, 338, 508], [8.15, 394, 503], [8.5, 400, 500], [9, 400, 500]];
+const pull = (t) => K(t, [[0, .3], [.3, .42], [.6, .25], [.98, -.12], [1.36, 1.08], [1.6, .92], [2, .2], [2.26, -.1], [2.66, 1.12], [2.9, .95], [3.35, .22], [3.8, .1], [4.8, .32], [5.5, .5], [6.4, .34], [7.4, .18], [8.2, .26], [9, .24]]);
+const tug = (t) => 1 - sm(3.3, 3.9, t) * .55 - sm(7.3, 8.4, t) * .37;
+const kpos = (t) => { const a = tug(t); return [K(t, PATH, 1) + a * (3.4 * Math.sin(t * 10.3) + 2 * Math.sin(t * 17.1 + 1)), K(t, PATH, 2) + a * (-4.6 * Math.sin(t * 10.3 + .4) + 2 * Math.sin(t * 15 + 2))]; };
+function kiteAt(t) { const p = kpos(t), v = (K(t + .12, PATH, 1) - K(t - .12, PATH, 1)) / .24, vy = (K(t + .12, PATH, 2) - K(t - .12, PATH, 2)) / .24, q = 1 - sm(8, 8.5, t); return { x: p[0], y: p[1], rot: .14 + q * clamp(v * .0026 + (vy > 0 ? Math.sign(v || 1) * vy * .0008 : 0), -.62, .62) + tug(t) * .05 * Math.sin(t * 8.7 + 1), sc: K(t, [[0, 1.07], [3.5, 1.07], [5.2, 1.03], [8.4, 1.07], [9, 1.07]]), flex: .55 + .5 * clamp(Math.hypot(v, vy) / 260) + .25 * tug(t) * Math.sin(t * 10.3) }; }
+const rival = (t) => { const k = sm(0, 9, t) * .55 + t / 9 * .45; return { x: lerp(664, 628, k) + 5 * Math.sin(t * 1.3), y: lerp(330, 322, k) + 5 * Math.sin(t * 1.9 + 1), w: lerp(32, 90, k), rot: -.12 + .1 * Math.sin(t * 1.5) }; };
+
+// ---------- the sky ----------
+const CW = 10, GX = 94, GY = 112, X0 = -110, Y0 = -70, psi = new Float32Array(GX * GY), fu = new Float32Array(GX * GY), fv = new Float32Array(GX * GY), foam = new Float32Array(GX * GY), chi = new Float32Array(GX * GY), ton = new Float32Array(GX * GY);
+const SWIRL = [[40, 480, 200, .44], [690, 90, 210, -.6], [250, 40, 170, .5], [250, 640, 130, -.42], [720, 600, 170, .5]];
+function field(t) {
+  const vs = SWIRL.map(([x, y, r, s], i) => [x + 14 * Math.sin(t * .35 + i * 2), y + 10 * Math.cos(t * .3 + i), r, s * r * 1.5]), path = [], k = kiteAt(t);
+  // Curls thrown off either side of the kite's path, rising as it passes and dying behind it
+  for (let i = 0; i < 26; i++) { const ti = 3.2 + i * .27, age = t - ti; if (age <= 0 || age > 4.4 || ti > 8) continue; const p = kpos(ti), q = kpos(ti + .06), vx = q[0] - p[0], vy = q[1] - p[1], m = Math.hypot(vx, vy) || 1, sp = clamp(m / .06 / 130), s = i % 2 ? 1 : -1, off = 74 + age * 12; vs.push([p[0] - vy / m * s * off, p[1] + vx / m * s * off, 36 + age * 7, s * 135 * sp * sm(0, .6, age) * (1 - sm(2.2, 4.4, age))]); }
+  for (let i = 0; i < 48; i++) { const ti = t - i * .08, p = kpos(ti), q = kpos(ti - .05), vx = p[0] - q[0], vy = p[1] - q[1], m = Math.hypot(vx, vy) || 1, a = i * .08; path.push([p[0], p[1], vx / m, vy / m, clamp(m / .05 / 150 - .1) * (1 - sm(2.1, 3.8, a)) * (ti > 3.2 ? sm(3.2, 3.55, ti) : 0), a]); }
+  let pc = 0, ps = 0; const ns = SWIRL.length;
+  for (let pass = 0; pass < 2; pass++) for (let j = pass ? 0 : 0; j < (pass ? GY : 1); j++) for (let i = 0; i < (pass ? GX : 1); i++) {
+    const x = pass ? X0 + i * CW : k.x, y = pass ? Y0 + j * CW : k.y; let s = .9 * y + .42 * x + 30 * Math.sin(x * .0085 + y * .003 + t * .22) + 17 * Math.sin(y * .013 - x * .006 + 2 - t * .17);
+    ps = s; let sink = 0, tw = 0; for (let n = 0; n < vs.length; n++) { const v = vs[n], a = x - v[0], b = y - v[1], r = (a * a + b * b) / (v[2] * v[2]); if (r < 7) { const g = Math.exp(-r); s += v[3] * g; ps += v[3] * g * (n < ns ? 1 : .35); if (n >= ns) { sink += Math.abs(v[3]) * g * .5; const q = Math.min(1, Math.abs(v[3]) / 90) * Math.exp(-r * .6); tw += q * (Math.sin(ps * .052 + Math.atan2(b, a) * Math.sign(v[3]) + Math.sqrt(r) * 2.4) - Math.sin(ps * .052)); } } }
+    let f = 0; if (pass) { let best = 1e9, w = null; for (const p of path) { if (p[4] < .02) continue; const a = x - p[0], b = y - p[1], d = a * a + b * b; if (d < best) { best = d; w = p; } }
+      if (w && best < 40000) { const lat = w[2] * (y - w[1]) - w[3] * (x - w[0]), d = Math.sqrt(best), e = w[4]; s += 3.1 * e * lat * Math.exp(-best / 6400); const z = 50 + w[5] * 13, zz = 13 + w[5] * 5; f = e * (Math.exp(-((d - z) ** 2) / (zz * zz)) - .75 * Math.exp(-best / (z * z * .4))); }
+      const r2 = (x - k.x) ** 2 + (y - k.y) ** 2; s = pc + (s - pc) * (1 - .93 * Math.exp(-r2 / 11000)); foam[j * GX + i] = f; chi[j * GX + i] = sink; ton[j * GX + i] = clamp((Math.sin(ps * .052) + tw) * .6 + Math.sin(ps * .021 + 1) * .4, -1, 1); psi[j * GX + i] = s; } else pc = s;
+  }
+  for (let j = 0; j < GY; j++) for (let i = 0; i < GX; i++) { const a = Math.max(0, i - 1), b = Math.min(GX - 1, i + 1), c = Math.max(0, j - 1), d = Math.min(GY - 1, j + 1), o = j * GX + i, u = (psi[d * GX + i] - psi[c * GX + i]) / (d - c) + (chi[j * GX + b] - chi[j * GX + a]) / (b - a), v = -(psi[j * GX + b] - psi[j * GX + a]) / (b - a) + (chi[d * GX + i] - chi[c * GX + i]) / (d - c), m = Math.hypot(u, v); const q = 1 / Math.max(m, 3); fu[o] = u * q; fv[o] = v * q; }
+}
+const samp = (A, x, y) => { let a = clamp((x - X0) / CW, 0, GX - 1.01), b = clamp((y - Y0) / CW, 0, GY - 1.01); const i = a | 0, j = b | 0; a -= i; b -= j; const o = j * GX + i; return (A[o] * (1 - a) + A[o + 1] * a) * (1 - b) + (A[o + GX] * (1 - a) + A[o + GX + 1] * a) * b; };
+const SKY = [[0, hex('#0e2560')], [.16, hex('#143f8c')], [.34, hex('#1a62a6')], [.52, hex('#1b85ae')], [.68, hex('#3aa9b4')], [.79, hex('#86cbbd')], [.88, hex('#d6dfbd')], [.95, hex('#f3d9a6')], [1.05, hex('#eebf98')]];
+const PALE = hex('#c9ece2'), DEEP = hex('#0b2a68'), CLOUD = hex('#f1dfe0'), LILAC = hex('#9a9acb');
+function skyCol(x, y, t, h, m) {
+  const f = samp(foam, x, y), b = samp(ton, x, y);
+  let c = ramp(SKY, clamp(y / 930 + b * .055 + (h - .5) * m * .55, 0, 1.05));
+  if (b > 0) c = mix(c, PALE, b * b * .36 * (1 - y / 1400)); else c = mix(c, DEEP, b * b * .42 * (1 - sm(500, 850, y)));
+  const cl = sm(.56, .8, vn(x * .0058 - t * .05, y * .015 + 3)) * sm(520, 700, y) * (1 - sm(850, 930, y)); c = mix(c, h > .72 ? LILAC : CLOUD, cl * .72);
+  if (f > 0) c = mix(c, h > .5 ? PALE : hex('#f4fbea'), Math.min(.88, f * 1.15)); else c = mix(c, DEEP, Math.min(.72, -f * .85));
+  const v = 1 + (h1(h * 77) - .5) * m; return [c[0] * v, c[1] * v, c[2] * v];
+}
+const SKYS = []; { sd = 11; const add = (n, w, L, D, life, m, load) => { const cols = Math.round(Math.sqrt(n * 900 / 1130)), rows = Math.ceil(n / cols); const a = []; for (let i = 0; i < cols * rows; i++) a.push({ cx: -190 + ((i % cols) + .5) * 930 / cols, cy: -20 + ((i / cols | 0) + .5) * 1100 / rows, jx: 930 / cols * 1.6, jy: 1100 / rows * 1.6, w: w * (.7 + rnd() * .6), L: L * (.7 + rnd() * .6), D: D * (.8 + rnd() * .4), life: life * (.8 + rnd() * .5), h: rnd(), ph: rnd(), m, load }); a.sort((p, q) => p.h - q.h); SKYS.push(...a); };
+  add(620, 19, 170, 90, 5, .10, .75); add(3000, 8.6, 104, 110, 4.2, .2, .95); add(2900, 4.4, 78, 120, 3.6, .3, .95); add(900, 2.4, 66, 120, 3.2, .42, .9); }
+const UNDER = []; { sd = 12; for (let i = 0; i < 420; i++) { const x = -40 + (i % 14) * 62 + rnd() * 40, y = -30 + (i / 14 | 0) * 34 + rnd() * 26; UNDER.push([x, y, rnd(), 30, 170]); } for (let i = 0; i < 1900; i++) UNDER.push([-20 + 760 * ((i * .618034) % 1), -20 + 960 * (i + rnd()) / 1900 % 960, rnd(), 9 + rnd() * 5, 74 + rnd() * 40]); }
+function sky(t) {
+  for (const [x, y, h, w, L] of UNDER) { const q = [0, 0, 0, 0, 0, 0, 0, 0]; for (const sg of [-1, 1]) { let a = x, b = y; for (let i = 1; i <= 6; i++) { const u = samp(fu, a, b), v = samp(fv, a, b); a += u * L / 12 * sg; b += v * L / 12 * sg; if (i === 2) { q[sg < 0 ? 2 : 4] = a; q[sg < 0 ? 3 : 5] = b; } } q[sg < 0 ? 0 : 6] = a; q[sg < 0 ? 1 : 7] = b; } put(...q, w, h, 1, w > 20 ? .5 : .85, skyCol(q[2], q[3], t, h, .14), w > 20 ? .15 : .5, skyCol(q[4], q[5], t, 1 - h, .14), 0); }
+  const P = new Float32Array(80);
+  for (let i = 0; i < SKYS.length; i++) {
+    const s = SKYS[i], c = t / s.life + s.ph + 3, k = Math.floor(c), f = c - k, sx = s.cx + (hh(i * .37, k) - .5) * s.jx, sy = s.cy + (hh(i * .53, k + 40) - .5) * s.jy;
+    const gi = sm(0, .2, f), go = sm(.8, 1, f), tail = s.D * f + s.L * go, head = s.D * f + s.L * gi, ln = head - tail; if (ln < 3) continue;
+    // Walk the current from the seed, once to the tail and then on to the head
+    let x = sx, y = sy; const n0 = Math.max(1, Math.ceil(tail / 13)), d0 = tail / n0; for (let j = 0; j < n0; j++) { const u = samp(fu, x, y), v = samp(fv, x, y), xm = x + u * d0 / 2, ym = y + v * d0 / 2; x += samp(fu, xm, ym) * d0; y += samp(fv, xm, ym) * d0; }
+    if (x < -150 || x > 860 || y < -120 || y > 1000) continue;
+    const q = [x, y], st = ln / 9; for (let j = 1; j <= 9; j++) { x += samp(fu, x, y) * st; y += samp(fv, x, y) * st; if (j % 3 === 0) q.push(x, y); }
+    const len = Math.abs(q[6] - q[0]) + Math.abs(q[7] - q[1]), a = skyCol(q[2], q[3], t, s.h, s.m), b = skyCol(q[6], q[7], t, (s.h * 1.7) % 1, s.m);
+    put(...q, s.w * Math.min(1, .35 + .65 * Math.min(gi, 1 - go)) * Math.min(1, .3 + len / 30), s.h + k * .137 % 1, 1, s.load, a, .62, b, .55);
+  }
+}
+
+// ---------- the old city ----------
+const CITY = mk(); const WIN = R('#2e2148', '#4b3566', '#6d4f7c');
+const PALS = { ochre: [R('#b57f3a', '#d9a552', '#f2cd83', '#fde7b4'), R('#76557a', '#9a7086', '#c09590')], rose: [R('#a8605e', '#cb8580', '#e8b0a0', '#f7d5bf'), R('#6a4a78', '#8c6590', '#ac86a4')], lilac: [R('#7f6c9c', '#a18fb8', '#c4b4cf', '#e6d8dd'), R('#54487e', '#6d5f97', '#8c7fae')], cream: [R('#bb9b78', '#dcc29a', '#f3e0bd', '#fff3d8'), R('#7c6a90', '#9a86a4', '#bca7b6')] };
+const HAZE = hex('#c9b9cf');
+function house(x, yb, w, h, d, pal, o = {}) {
+  const [lit, sh] = PALS[pal], hz = o.haze || 0, z = o.z || 1, top = yb - h, rise = o.rise ?? d * .55, H = (c) => mix(c, HAZE, hz), brick = (a) => (x, y) => { const q = hh(Math.floor(x / 26 / z) + 40, Math.floor(y / 20 / z)); return q > .74 ? 1.57 : a + (q - .37) * .3; }, solid = (P, c) => { const n = Math.ceil((yb - P[0][1] + 20) / (9 * z)); for (let i = 0; i < n; i++) { const u = (i + .5) / n, a = [lerp(P[0][0], P[3][0], u) + 4 * z, lerp(P[0][1], P[3][1], u)], b = [lerp(P[1][0], P[2][0], u) - 4 * z, lerp(P[1][1], P[2][1], u)]; S(CITY, [a, b], 7.5 * z, H(jit(ramp(c, .5 - .4 * u), .06)), H(jit(ramp(c, .4 - .35 * u), .06)), { rag: .12, dry: 0, load: .6 }); } };
+  fill(CITY, [[x, top], [x + d * .5, top - rise], [x + w + d, top - rise], [x + w, top]], { dir: () => -.03, col: (a, b, k) => H(ramp(lit, .62 + .38 * k)), w: 4.6 * z, len: 34 * z, cover: 4, layers: 2, live: .2, j: .06 });
+  solid([[x, top + 5 * z], [x + w, top + 5 * z], [x + w, yb], [x, yb]], lit); solid([[x + w, top + 3 * z], [x + w + d, top - rise + 4 * z], [x + w + d, yb], [x + w, yb]], sh);
+  fill(CITY, [[x, top], [x + w, top], [x + w, yb], [x, yb]], { dir: brick(0), col: (a, b, k) => H(ramp(lit, clamp(.66 - .42 * (b - top) / h + (k - .5) * .5 - .12 * (a - x) / w))), w: 5.4 * z, len: 24 * z, cover: 4.6, j: .07, live: .5, rag: .4 });
+  fill(CITY, [[x + w, top], [x + w + d, top - rise], [x + w + d, yb], [x + w, yb]], { dir: brick(-.2), col: (a, b, k) => H(ramp(sh, clamp(.6 - .4 * (b - top) / h + (k - .5) * .6))), w: 4.6 * z, len: 20 * z, cover: 4.6, j: .07, live: .5, rag: .4 });
+  // Parapet, a pale loaded edge with its own shadow
+  const n = Math.max(1, Math.round(w / (46 * z))); for (let i = 0; i < n; i++) { const a = x + w * i / n, b = x + w * (i + 1) / n + 3; S(CITY, [[a, top + 6 * z], [b, top + 6 * z]], 2.2 * z, H(sh[1][1]), H(sh[0][1]), { rag: .4 }); S(CITY, [[a - 2, top], [b, top + (rnd() - .5)]], 3 * z, H(jit(lit[3][1], .05)), H(jit(lit[2][1], .05)), { load: 1.1, rag: .4 }); }
+  S(CITY, [[x + w, top], [x + w + d, top - rise]], 2.4 * z, H(sh[2][1]), H(sh[1][1]), { rag: .3 });
+  const nx = o.win ?? Math.floor(w / (40 * z)), ny = o.rows ?? Math.floor((h - 14 * z) / (48 * z));
+  for (let r = 0; r < ny; r++) for (let i = 0; i < nx; i++) { const ww = 7.5 * z, hh2 = 25 * z, cx = x + w * (i + .5) / nx, cy = top + 17 * z + r * 47 * z; if (rnd() < .12) continue;
+    for (let k = 0; k < 3; k++) { const a = cx + (k - 1) * ww * .62, arch = k === 1 ? 5 * z : 0; S(CITY, [[a, cy - arch], [a + .4, cy + hh2]], ww * .42, H(jit(WIN[k === 0 ? 2 : 1][1], .1)), H(WIN[0][1]), { rag: .3, dry: 0 }); }
+    S(CITY, [[cx - ww * 1.25, cy + hh2 * .9], [cx - ww * 1.2, cy + 1], [cx - ww * .3, cy - 7 * z], [cx + ww, cy - 1]], 1.7 * z, H(lit[3][1]), H(lit[2][1]), { rag: .3, load: 1 });
+    S(CITY, [[cx - ww * 1.5, cy + hh2 + 2 * z], [cx + ww * 1.6, cy + hh2 + 2 * z]], 2 * z, H(lit[3][1]), H(lit[1][1]), { rag: .3, load: 1 });
+    if (rnd() < .3) S(CITY, [[cx + ww * .1, cy + 2], [cx + ww * .1, cy + hh2 - 3]], ww * .3, H(hex(['#7fa9a4', '#e8c98a', '#b98f9f'][rnd() * 3 | 0])), undefined, { rag: .4 }); }
+}
+function tank(x, y, w, h, hz = 0, c = R('#33406a', '#5f7394', '#a9bdc4', '#e8ecdf')) {
+  const H = (q) => mix(q, HAZE, hz), e = w * .16;
+  for (const s of [-.7, 0, .7]) S(CITY, [[x + s * w * .5, y], [x + s * w * .5, y + h * .34]], w * .05 + .8, H(hex('#5a4568')), undefined, { rag: .2, dry: 0 });
+  for (let i = 0; i < 9; i++) { const u = (i - 4) / 4 * .44; S(CITY, [[x + u * w, y - h - e * .6], [x + u * w * 1.02, y + e * .7]], w * .085, H(ramp(c, clamp(.72 - (u + .5) * .75))), undefined, { rag: .1, dry: 0 }); }
+  fill(CITY, round([[x - w / 2, y - h], [x, y - h - e], [x + w / 2, y - h], [x + w / 2, y], [x, y + e], [x - w / 2, y]], 3), { dir: (a) => (x - a) / w * .35, col: (a, b, k) => H(ramp(c, clamp(.72 - (a - x + w / 2) / w * .75 + (k - .5) * .25))), w: w * .085, len: w * .6, cover: 6, live: .2, line: H(c[0][1]), lw: 1.1 });
+  S(CITY, [[x - w * .46, y - h], [x - w * .2, y - h - e * 1.4], [x + w * .2, y - h - e * 1.4], [x + w * .46, y - h]], w * .07, H(c[3][1]), H(c[1][1]), { rag: .3 });
+  S(CITY, [[x - w * .3, y - h * .8], [x - w * .31, y - h * .15]], w * .06, H(c[3][1]), H(c[2][1]), { rag: .4 });
+}
+function dome(x, y, r, pal, hz) { const [l, s] = PALS[pal], H = (q) => mix(q, HAZE, hz); fill(CITY, round([[x - r, y], [x - r * 1.08, y - r * .5], [x - r * .55, y - r * 1.1], [x, y - r * 1.45], [x + r * .55, y - r * 1.1], [x + r * 1.08, y - r * .5], [x + r, y]], 4), { line: H(s[1][1]), lw: 1.2, dir: (a, b) => (a - x) / r * .9, col: (a, b, k) => H((a - x) / r > .15 + k * .3 ? ramp(s, k) : ramp(l, clamp(.75 - (a - x) / r * .3 + (k - .5) * .4))), w: r * .1, len: r * .9, cover: 11, rag: .3 }); S(CITY, [[x, y - r * 1.35], [x, y - r * 1.95]], 1.5, H(l[1][1]), undefined, { rag: .1 }); }
+sd = 2024; fill(CITY, [[-60, 925], [780, 925], [780, 1230], [-60, 1230]], { dir: (x, y) => hh(Math.floor(x / 38) + 70, Math.floor(y / 26)) > .7 ? 1.5 : .04, col: (x, y, k) => ramp(R('#c4aec6', '#8f6f9c', '#5b4279'), clamp((y - 935) / 230 + (k - .5) * .4)), w: 11, len: 60, cover: 11 });
+for (let i = 0; i < 15; i++) house(-20 + i * 52 + rnd() * 18, 960, 34 + rnd() * 26, 48 + rnd() * 40, 10, ['lilac', 'rose', 'lilac', 'cream'][i % 4], { haze: .5, z: .5, rise: 4 });
+dome(470, 897, 25, 'lilac', .42); dome(428, 908, 12, 'lilac', .45); dome(512, 908, 12, 'lilac', .45);
+for (const x of [404, 536]) { house(x - 5, 960, 10, 100, 4, 'rose', { haze: .4, z: .42, rise: 2, win: 0 }); dome(x + 1, 861, 8, 'rose', .4); }
+tank(76, 885, 21, 17, .4); tank(660, 884, 23, 18, .4); tank(322, 893, 18, 14, .4);
+house(-30, 1080, 110, 146, 26, 'rose', { haze: .16, z: .75 }); house(330, 1080, 92, 122, 24, 'cream', { haze: .2, z: .72 }); house(440, 1090, 118, 148, 28, 'rose', { haze: .16, z: .78 }); house(596, 1090, 150, 166, 20, 'ochre', { haze: .12, z: .82 });
+tank(380, 936, 34, 28, .14); tank(672, 908, 40, 32, .1); tank(24, 918, 34, 27, .16);
+house(94, 1110, 150, 132, 34, 'ochre', { haze: .1, z: .86 }); 
+house(292, 1190, 150, 140, 40, 'lilac', { haze: .05, z: 1 }); house(500, 1200, 190, 158, 46, 'ochre', { haze: 0, z: 1.05 }); house(-40, 1190, 130, 124, 30, 'lilac', { haze: .05, z: .95 });
+tank(642, 1020, 58, 46, 0); tank(334, 1036, 38, 30, .05, R('#6b4a5e', '#a06f72', '#d2a48c', '#f2d8b4'));
+// Washing line and poles, small life between the roofs
+S(CITY, [[452, 1046], [453, 975]], 2, '#5a4568', undefined, { rag: .2 }); S(CITY, [[590, 1036], [591, 962]], 2, '#5a4568', undefined, { rag: .2 }); S(CITY, [[453, 978], [500, 990], [545, 988], [591, 966]], 1, '#4a3a5c', undefined, { rag: .1, dry: 0 });
+[['#e9dfe6', '#b9a9c8', 472], ['#d08c8c', '#a5627a', 503], ['#f0dca6', '#c79f6a', 534], ['#8fb3b6', '#5d8296', 562]].forEach(([a, b, x]) => { for (let i = 0; i < 6; i++) S(CITY, [[x - 10 + i * 4, 986], [x - 7 + i * 4, 1002], [x - 3 + i * 4, 1016 + 4 * rnd()]], 2.9, jit(hex(a), .1), jit(hex(b), .1), { per: 1.6 + rnd() * 2 }); });
+// Her terrace, a low wall behind and a sunlit floor
+const FL = R('#a9664f', '#cc8d5c', '#e6b678', '#f7d9a0'), WL = R('#7a5580', '#a67a8c', '#cfa096', '#ecc9a8');
+fill(CITY, [[-50, 1150], [770, 1166], [770, 1212], [-50, 1200]], { dir: (x, y) => .02 + (hh(Math.floor(x / 30) + 9, Math.floor(y / 22)) > .7 ? 1.5 : 0), col: (x, y, k) => ramp(WL, clamp(.55 - (y - 1160) * .012 + (k - .5) * .6)), w: 7, len: 34, cover: 9 });
+fill(CITY, [[-60, 1192], [780, 1205], [780, 1320], [-60, 1320]], { dir: (x, y) => .03 + .05 * Math.sin(x * .02), col: (x, y, k) => ramp(FL, clamp(.72 - (y - 1190) * .0052 + (k - .5) * .55 - x * .0002)), w: 9, len: 74, cover: 9, j: .08 });
+for (let i = 0; i < 15; i++) S(CITY, [[-20 + i * 51, 1149 + i * 1.1], [38 + i * 51, 1150 + i * 1.1]], 5.5, jit(hex('#fbe2b4'), .06), jit(hex('#eabf94'), .06), { load: 1.2, per: 4 + rnd() * 4 });
+for (let i = 0; i < 15; i++) S(CITY, [[-20 + i * 51, 1194 + i], [38 + i * 51, 1195 + i]], 3, jit(hex('#7c4f73'), .08), jit(hex('#93607a'), .08));
+fill(CITY, round([[160, 1230], [230, 1226], [330, 1240], [470, 1266], [520, 1290], [430, 1290], [300, 1262], [190, 1246]], 3), { dir: () => .26, col: (x, y, k) => ramp(R('#5b3d6c', '#80577b', '#a06f7c'), k * .7 + (x - 160) * .001), w: 6, len: 56, cover: 6 });
+// The wooden spool by her feet
+fill(CITY, oval(352, 1236, 34, 9), { dir: () => .05, col: (x, y, k) => ramp(R('#5b3d6c', '#80577b'), k), w: 4, len: 30, cover: 6 });
+S(CITY, [[306, 1223], [372, 1213]], 3, '#5a2f22', '#8a5230', { rag: .2 });
+fill(CITY, oval(320, 1221, 8, 17, 16, -.1), { dir: () => 1.5, col: (x, y, k) => ramp(R('#5f3320', '#96603a', '#c99a62'), k), w: 3, len: 18, cover: 8, line: hex('#4a2519') });
+fill(CITY, [[322, 1208], [352, 1204], [354, 1226], [324, 1232]], { dir: () => 1.45, col: (x, y, k) => ramp(R('#b79a84', '#f3e2bd', '#fff6de'), clamp(1 - (y - 1206) / 26 + (k - .5) * .5)), w: 2, len: 16, cover: 7, live: 0 });
+fill(CITY, oval(356, 1215, 8, 17, 16, -.1), { dir: () => 1.5, col: (x, y, k) => ramp(R('#7a4528', '#b67c48', '#e0b87c'), clamp(k - (y - 1215) * .02)), w: 3, len: 18, cover: 8, line: hex('#5f3320') });
+
+// ---------- the girl ----------
+sd = 99;
+const TEAL = R('#0c3f52', '#0f6470', '#168a8b', '#3fb5a8', '#93dcc4'), SKIN = R('#4e2822', '#7d4630', '#a5633f', '#cc8d5c', '#efbd87'), HAIR = R('#0a0810', '#17121f', '#2b2440', '#4d4a74', '#8088b0'), LEG = R('#8d7ba0', '#c2afb8', '#ecdcc8', '#fff4dc'), WHITE = R('#a9a6c4', '#e6e0e6', '#ffffff');
+const pick = (r, base, x, k, a = .3) => ramp(r, clamp(base + x + (k - .5) * a));
+const G = { torso: mk(), armL: mk(), armR: mk(), legL: mk(), legR: mk(), foot: mk(), fist: mk(), neck: mk(), head: mk(), plait: mk(), bow: mk(), bangle: mk() };
+const KUR = round([[-13, 1], [-34, 8], [-43, 22], [-42, 50], [-34, 92], [-39, 138], [-52, 192], [-64, 244], [-30, 252], [8, 249], [42, 253], [70, 243], [54, 188], [42, 138], [36, 92], [42, 50], [42, 22], [34, 8], [13, 1]], 3);
+const fold = (x, y) => Math.sin(x * .16 + (y > 95 ? Math.sin(x * .05) * 1.4 : 0) + y * .006) * sm(80, 190, y);
+fill(G.torso, KUR, { dir: (x, y) => 1.57 - x * (y > 92 ? .0045 : -.003) + (y < 40 ? x * .012 : 0), col: (x, y, k) => pick(TEAL, .5, -x * .0052 - (y - 90) * .0006 + fold(x, y) * .22 - .1 * Math.exp(-(((y - 92) / 16) ** 2)), k, .34), w: 5.2, len: 44, cover: 9, layers: 4, j: .05, line: (x) => x < 0 ? TEAL[3][1] : TEAL[0][1], lw: 1.6 });
+for (let i = 0; i < 7; i++) { const x = -50 + i * 17; S(G.torso, [[x * .62, 100], [x * .8, 150], [x, 205], [x * 1.12, 242]], 2.2 + rnd(), i % 2 ? TEAL[0][1] : TEAL[1][1], TEAL[1][1], { rag: .5 }); S(G.torso, [[x * .62 - 6, 108], [x * .8 - 7, 160], [x - 8, 210], [x * 1.1 - 8, 240]], 1.9, TEAL[i < 4 ? 4 : 3][1], TEAL[3][1], { rag: .6, per: 2 + rnd() * 2, load: 1.1 }); }
+for (let i = 0; i < 9; i++) S(G.torso, [[-62 + i * 14.5, 246 + (i > 0 && i < 8 ? 3 : 0) + (rnd() - .5)], [-46 + i * 14.5, 247 + (i < 7 ? 2 : -2)]], 2.6, '#e9c98a', '#c79a55', { rag: .3, load: 1.1 });
+S(G.torso, [[-17, 6], [-6, 11], [8, 11], [18, 5]], 2.4, '#e9c98a', '#c79a55', { rag: .3 });
+const LIMB = 120, limb = (w0, w1, puff = 0, end = 1, n = 9) => { const a = [], b = []; for (let i = 0; i <= n; i++) { const u = i / n * end, w = lerp(w0, w1, u) + puff * Math.sin(u * Math.PI); a.push([u * LIMB, -w]); b.unshift([u * LIMB, w]); } return a.concat(b); };
+for (const [g, dim] of [[G.armL, -.12], [G.armR, .04]]) { fill(g, [[98, -7], [122, -6.5], [122, 6.5], [98, 7]], { dir: () => 0, col: (x, y, k) => pick(SKIN, .52, -y * .03, k), w: 2.4, len: 18, cover: 12, live: 0 }); fill(g, limb(17, 10, 2.5, .87), { dir: (x, y) => .05 * Math.sin(x * .2) + (Math.sin(x * .37 + y * .1) > .55 ? .6 : 0), col: (x, y, k) => pick(TEAL, .52 + dim, -y * .024 + .1 * Math.sin(x * .33 + y * .12), k, .3), w: 3.8, len: 30, cover: 9, j: .05, line: (x, y) => y < 0 ? TEAL[3][1] : TEAL[0][1], lw: 1.4 }); for (const x of [40, 58, 74, 92]) S(g, [[x, -8], [x + 5, 0], [x + 3, 9]], 1.6, TEAL[0][1], TEAL[1][1], { rag: .4 }); S(g, [[103, -10], [104.5, 0], [103, 10]], 1.8, TEAL[4][1], TEAL[1][1], { rag: .2, dry: 0 }); }
+for (const [g, d] of [[G.legL, -.1], [G.legR, .06]]) { fill(g, limb(16, 8), { dir: () => 0, col: (x, y, k) => pick(LEG, .6 + d, -y * .03 - (x < 45 ? .3 * (1 - x / 45) : 0), k, .3), w: 3.8, len: 34, cover: 9, line: LEG[0][1], lw: 1.2 }); for (const x of [84, 93, 101, 109]) S(g, [[x, -7], [x + 2, 0], [x, 7]], 1.2, LEG[0][1], LEG[1][1], { rag: .3 }); }
+fill(G.foot, round([[-9, -7], [3, -9], [16, -3], [25, 3], [23, 8], [-10, 8]], 3), { dir: () => .25, col: (x, y, k) => pick(SKIN, .55, -y * .03, k), w: 2.6, len: 16, cover: 9, line: SKIN[0][1], lw: 1 }); S(G.foot, [[-10, 8], [24, 9]], 1.9, '#4a2519'); S(G.foot, [[8, -7], [13, 0], [12, 7]], 1.7, '#8a3b4e');
+fill(G.fist, round([[-9, -8], [2, -11], [11, -6], [12, 4], [5, 10], [-8, 8]], 3), { dir: (x) => .3 + x * .03, col: (x, y, k) => pick(SKIN, .58, -(x + y) * .022, k), w: 2.7, len: 14, cover: 10, line: SKIN[1][1], lw: .9, live: 0 }); for (let i = 0; i < 4; i++) { S(G.fist, [[0 + i * .8, -7 + i * 4.4], [7, -8 + i * 4.6], [11.5, -5 + i * 4.2]], 1.9, SKIN[4 - (i > 1)][1], SKIN[2][1], { rag: .2, dry: 0 }); S(G.fist, [[1, -4.8 + i * 4.4], [11, -3 + i * 4.2]], .7, SKIN[0][1], undefined, { rag: .1, dry: 0 }); }
+for (const s of [0, 3]) { S(G.bangle, [[-11 - s, -9], [-9 - s, 0], [-11 - s, 9]], 1.6, '#ffe58e', '#c78a1c', { rag: .1, dry: 0, load: 1.3 }); }
+// Head, turned away and up, a sliver of cheek and nose against the light
+fill(G.neck, round([[-15, 14], [10, 14], [15, 34], [13, 72], [-19, 72], [-15, 36]], 3), { dir: () => 1.5, col: (x, y, k) => pick(SKIN, .4, -x * .014 - (y - 40) * .004, k), w: 3.4, len: 26, cover: 13, live: 0, line: SKIN[1][1], lw: 1 });
+const FACE = round([[-8, -22], [22, -33], [32, -22], [34, -12], [37, -6], [43.5, 2], [38, 6], [39.5, 11], [37.5, 15], [36, 22], [28, 30], [14, 30], [-4, 18]], 4);
+fill(G.head, FACE, { dir: (x, y) => Math.atan2(y - 2, x - 14) + 1.57, col: (x, y, k) => pick(SKIN, .62, -y * .008 + (x - 20) * .006 - .2 * sm(18, 30, y), k, .26), w: 3.1, len: 18, cover: 12, layers: 4, j: .04, line: (x, y) => y > 18 ? SKIN[1][1] : SKIN[4][1], lw: .9, live: .15 });
+S(G.head, [[17, 14], [24, 11], [29, 4]], 3.4, '#cf7a5c', '#d98f66', { rag: .6 }); S(G.head, [[26, -16], [31, -19], [34.5, -17]], 1.5, HAIR[1][1], undefined, { rag: .1, dry: 0 }); for (const [q, w, c] of [[[[28.5, -5], [33, -5.6]], 2.3, '#f6ead8'], [[[31.6, -7.4], [32, -3.6]], 1.7, '#120d14'], [[[27, -6], [31, -9.2], [36, -8.6]], 1.25, '#120d14'], [[[28, -3], [33, -2.6]], .7, '#4e2822'], [[[35, -8.8], [38.6, -11]], .8, '#120d14']]) S(G.head, q, w, c, undefined, { rag: 0, dry: 0, load: .5 });
+for (let i = 0; i < 4; i++) S(G.head, [[34.5 - i * .5, -5 + i], [39 - i * .4, 0 + i * .8], [43.5 - i * .9, 4.2 + i * .4]], 1.7, SKIN[4 - (i > 1)][1], SKIN[i > 2 ? 2 : 3][1], { rag: .1, dry: 0 }); S(G.head, [[38, 7.4], [42.6, 6.6]], 1, SKIN[1][1], undefined, { rag: .1, dry: 0 });
+S(G.head, [[34, 13], [38.5, 12]], 1.1, '#8a3f3a', undefined, { rag: 0, dry: 0 });
+const CAP = round([[29, -30], [20, -42], [2, -48], [-20, -43], [-36, -28], [-42, -6], [-38, 16], [-28, 31], [-10, 38], [4, 32], [6, 18], [8, 4], [15, -9], [24, -20]], 4), hd = (x, y) => { const a = Math.atan2(y + 6, x + 4); return x < -8 ? 1.9 - (x + 20) * .02 + y * .006 : a + 1.62; };
+for (let i = 0; i < 15; i++) { const u = i / 14, e = CAP.filter((q) => Math.abs(q[1] - (-37 + u * 68)) < 5).map((q) => q[0]); if (e.length > 1) S(G.head, [[Math.min(...e) + 6, -37 + u * 68], [Math.max(...e) - 6, -37 + u * 68]], 4.2, HAIR[1][1], HAIR[0][1], { rag: .1, dry: 0, load: .5 }); }
+fill(G.head, CAP, { dir: hd, col: (x, y, k) => pick(HAIR, .27, .3 * Math.exp(-((((x + 14) * .7 + (y + 26)) / 9) ** 2)) - (y + 5) * .004, k, .3), w: 3.7, len: 34, cover: 13, layers: 4, j: .06, line: HAIR[1][1], lw: 1.3, live: .2 });
+for (let i = 0; i < 12; i++) { const x = -34 + i * 4.6; S(G.head, [[x * .6 + 2, -42 + Math.abs(i - 5) * .8], [x * .95 - 2, -28], [x - 4, -12]], 1.1 + rnd() * .5, HAIR[4][1], HAIR[2][1], { rag: .5, load: 1.1, per: 3 + rnd() * 3 }); }
+S(G.head, [[3, -47], [-6, -30], [-8, -8], [-9, 14], [-9, 34]], 1.1, '#6d4a48', '#3a2a3a', { rag: .2, dry: 0 });
+fill(G.head, oval(8, 8, 6.2, 9.5, 14, .2), { dir: (x, y) => Math.atan2(y - 8, x - 8) + 1.57, col: (x, y, k) => pick(SKIN, .6, -(y - 8) * .02, k), w: 2, len: 12, cover: 11, live: 0, line: SKIN[1][1], lw: .8 }); S(G.head, [[6, 3], [10, 5], [9, 12]], 1, SKIN[0][1], undefined, { rag: .1, dry: 0 }); S(G.head, [[8, 17], [8.6, 20]], 2, '#fff0b0', '#c08a2a', { rag: 0, dry: 0, load: 1.4 });
+S(G.head, [[17, -12], [18, -3], [14, 5]], 1, HAIR[1][1], undefined, { rag: .1, dry: 0 });
+// A plait is pairs of short strokes laid over each other down its length
+fill(G.plait, limb(9.5, 6, 1), { dir: () => 0, col: (x, y, k) => pick(HAIR, .15, 0, k, .2), w: 3.4, len: 30, cover: 7, live: 0 });
+for (let i = 0; i < 13; i++) for (const s of [-1, 1]) { const x = i * 9 + (s > 0 ? 4.5 : 0), w = lerp(9.5, 6, i / 13); S(G.plait, [[x - 3, s * w * 1.05], [x + 4, s * w * .75], [x + 11, -s * w * .15]], 3.6, HAIR[s < 0 ? 3 : 2][1], HAIR[0][1], { rag: .35, load: 1.2, dry: 0 }); S(G.plait, [[x - 1, s * w * .95], [x + 4, s * w * .6], [x + 8, s * w * .1]], .9, HAIR[s < 0 ? 4 : 3][1], HAIR[2][1], { rag: .3, dry: 0 }); }
+for (const s of [-1, 1]) { fill(G.bow, round([[0, 0], [7, s * 9], [2, s * 20], [-9, s * 17], [-6, s * 5]], 4), { dir: (x, y) => 1.57 * s, col: (x, y, k) => pick(WHITE, .75, -y * .012, k, .5), w: 2.8, len: 16, cover: 10, live: 0, line: WHITE[0][1], lw: .8 }); fill(G.bow, round([[-2, s * 2], [14, s * 5], [33, s * 11], [31, s * 17], [12, s * 10]], 3), { dir: () => .25 * s, col: (x, y, k) => pick(WHITE, .7, -y * .012, k, .5), w: 2.4, len: 22, cover: 10, live: 0 }); }
+S(G.bow, [[-3, -4], [-2, 4]], 3.4, '#ffffff', '#cfc9dc', { rag: .1, dry: 0, load: 1.3 }); fill(G.bow, oval(10, 0, 9, 4), { dir: () => 0, col: () => HAIR[1][1], w: 2, len: 12, cover: 7, live: 0 });
+
+const rigid = (x, y, r, s = 1, fx = 1) => { const c = Math.cos(r) * s, n = Math.sin(r) * s; return (a, b) => { a *= fx; O[0] = x + a * c - b * n; O[1] = y + a * n + b * c; }; };
+const quadMap = (a, e, b, ws = 1) => { const cx = 2 * e[0] - (a[0] + b[0]) / 2, cy = 2 * e[1] - (a[1] + b[1]) / 2, px = lerp(e[0], cx, .55), py = lerp(e[1], cy, .55); return (x, y) => { const u = x / LIMB, v = 1 - u, X = v * v * a[0] + 2 * u * v * px + u * u * b[0], Y = v * v * a[1] + 2 * u * v * py + u * u * b[1]; let dx = v * (px - a[0]) + u * (b[0] - px), dy = v * (py - a[1]) + u * (b[1] - py); const m = Math.hypot(dx, dy) || 1; O[0] = X - dy / m * y * ws; O[1] = Y + dx / m * y * ws; }; };
+const chainMap = (P) => (x, y) => { const u = clamp(x / LIMB) * (P.length - 1), i = Math.min(P.length - 2, u | 0), f = u - i, a = P[i], b = P[i + 1], th = lerp(a[2], b[2], f); O[0] = lerp(a[0], b[0], f) - Math.sin(th) * y; O[1] = lerp(a[1], b[1], f) + Math.cos(th) * y; };
+const joint = (a, b, l) => { const dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1, h = Math.sqrt(Math.max(30, l * l - d * d / 4)); return [(a[0] + b[0]) / 2 - dy / d * h, (a[1] + b[1]) / 2 + dx / d * h]; };
+function curve(a, c, b, w, ca, cb, n = 3) { const at = (u) => [(1 - u) ** 2 * a[0] + 2 * u * (1 - u) * c[0] + u * u * b[0], (1 - u) ** 2 * a[1] + 2 * u * (1 - u) * c[1] + u * u * b[1]]; for (let i = 0; i < n; i++) { const q = []; for (let k = 0; k < 4; k++) q.push(...at((i + k / 3) / n)); put(...q, w, .3 + i * .1, 1, .55, mix(ca, cb, i / n), 0, mix(ca, cb, (i + 1) / n), 0); } }
+
+function girl(t, k) {
+  const p = pull(t), sway = Math.sin(t * 2.1) * 2, bend = Math.max(0, p);
+  const F1 = [166 - bend * 2, 1220], F2 = [222, 1232], hip = [190 - p * 15 + sway * .4, 1064 + bend * 9], nk = [194 - p * 62 + sway, 902 + bend * 9];
+  const hem = [196 - p * 6 + 12, 1152 + bend * 5], lean = Math.atan2(hip[0] - nk[0], hip[1] - nk[1]);
+  const gust = .6 + .4 * Math.sin(t * 1.7 + .5);
+  const tm = (x, y) => { const s = y / 250, v = 1 - s, X = v * v * nk[0] + 2 * s * v * (2 * hip[0] - (nk[0] + hem[0]) / 2) + s * s * hem[0], Y = nk[1] + (hem[1] - nk[1]) * s, q = s * s, wv = Math.sin(t * 7.3 - y * .024 + x * .03); O[0] = X + x * (1 + .05 * q * wv) + q * (12 * gust + 6 * wv); O[1] = Y - x * lean * .35 * -1 * v - q * (x + 60) / 120 * (9 * gust + 6 * Math.sin(t * 7.3 - x * .05)); };
+  // Legs and feet
+  for (const [g, f, h, b] of [[G.legL, F1, -15, 8], [G.legR, F2, 15, 12]]) { const a = [hip[0] + h, 1108 + bend * 8], e = [(a[0] + f[0]) / 2 + 3 + bend * b, (a[1] + f[1]) / 2 - 2]; lay(g, quadMap(a, e, [f[0], f[1] - 5])); lay(G.foot, rigid(f[0], f[1], .04)); }
+  // Hands, forward along the string or hauled in to her chest
+  const sh = (x, y) => { tm(x, y); return [O[0], O[1]]; }, sR = sh(33, 24), sL = sh(-8, 22), an = Math.atan2(k.y + 30 - 880, k.x - 200), ex = [Math.cos(an) * 98, Math.sin(an) * 98], pp = clamp(p, -.15, 1.15), pl = clamp(pull(t - .06), -.15, 1.15);
+  const hR = [sR[0] + lerp(ex[0] * .92 + 10, 44, pp), Math.min(936, sR[1] + lerp(ex[1] * .72, -16, pp))], hL = [sR[0] + lerp(ex[0] * 1.08 + 22, 72, pl), Math.min(925, sR[1] + lerp(ex[1] * 1.02 - 10, -48, pl))];
+  const br = (a, b) => { k.map(a, b); return [O[0], O[1]]; }, b1 = br(0, -38), b2 = br(0, 42), knot = [(b1[0] * .4 + b2[0] * .6) + (hL[0] - k.x) * .09, (b1[1] * .4 + b2[1] * .6) + (hL[1] - k.y) * .11 + 4];
+  const slack = K(t, [[0, 10], [.6, 9], [1, 26], [1.36, 2], [1.7, 14], [2.2, 34], [2.66, 2], [3.1, 24], [3.6, 34], [4.6, 22], [5.5, 14], [6.6, 30], [7.6, 36], [9, 22]]), trem = 1.6 * Math.sin(t * 31) * sm(6, 2, slack), md = [(hL[0] + knot[0]) / 2 + slack * .5 + trem, (hL[1] + knot[1]) / 2 + slack + trem];
+  const li = hex('#fff4d6'), dk = hex('#5b3a3a');
+  curve([hR[0] - 2, hR[1] + 6], [hR[0] - 4, 1130], [338, 1212], 1.1, hex('#fff0cf'), hex('#f3e2bd'));
+  lay(G.armL, quadMap(sL, joint(sL, hL, 72), hL)); lay(G.fist, rigid(hL[0], hL[1], an + .5)); lay(G.bangle, rigid(hL[0], hL[1], Math.atan2(hL[1] - sL[1], hL[0] - sL[0]) - .25));
+  lay(G.neck, rigid(nk[0] + 7 - p * 3, nk[1] - 47, -.1 - p * .1)); lay(G.torso, tm); lay(G.armR, quadMap(sR, joint(sR, hR, 58), hR)); 
+  curve(hR, [(hR[0] + hL[0]) / 2, (hR[1] + hL[1]) / 2 + 3], hL, 1.2, li, li, 1); lay(G.fist, rigid(hR[0], hR[1], an + .6));
+  curve([hL[0] + 3, hL[1] - 3], [md[0], md[1] + 1.6], [knot[0], knot[1] + 1.4], 1.5, dk, hex('#143a66'), 5); curve([hL[0] + 3, hL[1] - 3], md, knot, 1.15, li, li, 5);
+  curve(knot, [(knot[0] + b1[0]) / 2, (knot[1] + b1[1]) / 2 + 2], b1, 1.1, li, li, 1); curve(knot, [(knot[0] + b2[0]) / 2, (knot[1] + b2[1]) / 2], b2, 1.1, li, li, 1);
+  // Head follows the kite, and the plaits follow the head a beat late
+  const hr = -.26 - p * .1 + (an + 1.0) * .4, hc = [nk[0] + 5 - p * 3 + 2, nk[1] - 48]; const hm = rigid(hc[0], hc[1], hr);
+  const late = pull(t - .22) - pull(t - .02);
+  for (const [rx, ry, ph, L, wd] of [[-24, 28, 0, 124, .34], [0, 33, 1.7, 118, .85]]) { hm(rx, ry); let x = O[0], y = O[1]; const P = []; for (let i = 0; i <= 10; i++) { const s = i / 10, th = 1.62 - (wd * (.25 + s) * (.75 + .35 * gust) + s * .34 * Math.sin(t * 5.2 - s * 3.2 + ph) + s * late * 1.2); P.push([x, y, th]); x += Math.cos(th) * L / 10; y += Math.sin(th) * L / 10; } const e = P[10]; lay(G.plait, chainMap(P)); lay(G.bow, rigid(e[0], e[1], e[2] - .3 + .3 * Math.sin(t * 9 + ph), .95)); }
+  lay(G.head, hm);
+}
+
+window.DURATION = 9; window.SHEET = [0.0, 0.81, 1.63, 2.44, 3.25, 4.07, 4.88, 5.7, 6.51, 7.32, 8.14, 8.95];
+window.seek = (t) => {
+  T = t; N = 0; field(t); sky(t);
+  for (const f of FAR) lay(f.g, kiteMap(f.x + 9 * Math.sin(t * .8 + f.k * 2), f.y + 7 * Math.sin(t * 1.1 + f.k), .15 + .2 * Math.sin(t * 1.3 + f.k), f.s / 210, .6, t * .5), f.s / 210 * 1.25, .8);
+  const r = rival(t); lay(G_RIVAL, kiteMap(r.x, r.y, r.rot, r.w / 200, .7, t * .6), r.w / 210 * 1.1);
+  lay(CITY);
+  const k = kiteAt(t); k.map = kiteMap(k.x, k.y, k.rot, k.sc, k.flex, t);
+  lay(G_KITE, k.map, k.sc); girl(t, k);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]); gl.viewport(0, 0, 1080, 1920); gl.clearColor(.1, .3, .5, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.useProgram(PS); gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, ib); gl.bufferSubData(gl.ARRAY_BUFFER, 0, I, 0, N * NF); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, SEG * 2 + 2, N);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.disable(gl.BLEND); gl.useProgram(PL); gl.bindVertexArray(vao2); for (let i = 0; i < 2; i++) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tx[i]); gl.uniform1i(gl.getUniformLocation(PL, 'CH'[i]), i); }
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.finish(); window.strokes = N;
+};
+window.seek(0);
+if (location.hash === '#play') { const t0 = performance.now(), go = (n) => { window.seek(((n - t0) / 1000) % 9); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script></body></html>

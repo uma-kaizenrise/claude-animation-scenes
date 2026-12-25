@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Light painting</title>
+<style>html,body{margin:0;background:#020308;overflow:hidden}canvas{display:block;width:720px;height:1280px}</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+"use strict";
+// A cut kite drawn in the air with a glowing wire. Every mark is one continuous line, built from t alone.
+const W = 1080, H = 1920, DUR = 6, WATER = 1000, TAU = Math.PI * 2;
+const gl = document.getElementById("c").getContext("webgl2", { preserveDrawingBuffer: true, antialias: false, alpha: false });
+gl.getExtension("EXT_color_buffer_float"); gl.getExtension("OES_texture_float_linear"); gl.getExtension("EXT_float_blend");
+
+// ---------- helpers ----------
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix = (a, b, k) => a + (b - a) * k;
+const hash = (n) => { let x = Math.imul((n | 0) ^ 0x5bd1e995, 0x6D2B79F5); x ^= x >>> 15; x = Math.imul(x, 0x2c1b3c6d); x ^= x >>> 12; x = Math.imul(x, 0x297a2d39); return ((x ^ (x >>> 15)) >>> 0) / 4294967296; };
+// smooth noise from minus one to one, one lane per line
+const noise = (x, lane = 0) => { const i = Math.floor(x), f = x - i, u = f * f * f * (f * (f * 6 - 15) + 10); return mix(hash(i + lane * 7919), hash(i + 1 + lane * 7919), u) * 2 - 1; };
+let seed = 4417;
+const rnd = () => hash(seed++), rr = (a, b) => a + (b - a) * rnd();
+
+// ---------- the flight, a clamped cubic spline so speed and turning never jump ----------
+// time, x, y, size, yaw, pitch, roll
+const KEYS = [
+  [.5, 400, 500, 1, 0, 0, 8], [.95, 520, 424, .88, 24, -8, 20], [1.25, 628, 305, .74, 34, -16, 22], [1.5, 597, 196, .65, 8, -22, 6],
+  [1.74, 528, 268, .66, -22, -12, -10], [2.18, 590, 505, .8, -38, 10, -11], [2.62, 596, 716, .98, -16, 24, 4], [2.98, 424, 838, 1.08, 30, 14, 14],
+  [3.38, 152, 788, 1.2, 34, -4, 21], [3.8, 208, 628, 1.34, 24, -12, 18], [4.12, 352, 476, 1.24, -6, -16, 12], [4.45, 462, 424, 1.1, -32, -6, 2],
+  [4.85, 452, 470, 1.02, -18, 6, 3], [5.2, 404, 503, 1, 5, 3, 10], [5.5, 400, 500, 1, 0, 0, 8]];
+const spline = (col) => {
+  const n = KEYS.length, x = KEYS.map((k) => k[0]), y = KEYS.map((k) => k[col]), a = [], b = [], c = [], d = [];
+  for (let i = 0; i < n; i++) {
+    if (i === 0) { const h = x[1] - x[0]; a.push(0); b.push(2 * h); c.push(h); d.push(6 * (y[1] - y[0]) / h); }
+    else if (i === n - 1) { const h = x[i] - x[i-1]; a.push(h); b.push(2 * h); c.push(0); d.push(-6 * (y[i] - y[i-1]) / h); }
+    else { const h = x[i] - x[i-1], g = x[i+1] - x[i]; a.push(h); b.push(2 * (h + g)); c.push(g); d.push(6 * ((y[i+1] - y[i]) / g - (y[i] - y[i-1]) / h)); }
+  }
+  for (let i = 1; i < n; i++) { const w = a[i] / b[i-1]; b[i] -= w * c[i-1]; d[i] -= w * d[i-1]; }
+  const m = Array(n); m[n-1] = d[n-1] / b[n-1]; for (let i = n - 2; i >= 0; i--) m[i] = (d[i] - c[i] * m[i+1]) / b[i];
+  return (t) => { t = clamp(t, x[0], x[n-1]); let i = 0; while (i < n - 2 && t > x[i+1]) i++; const h = x[i+1] - x[i], p = x[i+1] - t, q = t - x[i];
+    return (m[i] * p * p * p + m[i+1] * q * q * q) / (6 * h) + (y[i] / h - m[i] * h / 6) * p + (y[i+1] / h - m[i+1] * h / 6) * q; };
+};
+const F = [1, 2, 3, 4, 5, 6].map(spline), RAD = Math.PI / 180;
+function pose(t) {
+  const loose = smooth(.5, 1, t) * (1 - smooth(5, 5.5, t)), fl = .35 + .65 * loose;
+  const yaw = (F[3](t) + 2.4 * fl * Math.sin(t * 9.1)) * RAD, pit = (F[4](t) + 2 * fl * Math.sin(t * 7.3 + 1)) * RAD, rol = (F[5](t) + 1.3 * fl * Math.sin(t * 8.2 + .5)) * RAD;
+  return { t, x: F[0](t), y: F[1](t), s: F[2](t), cy: Math.cos(yaw), sy: Math.sin(yaw), cp: Math.cos(pit), sp: Math.sin(pit), cr: Math.cos(rol), sr: Math.sin(rol), fl };
+}
+// a point on the paper, x and y in kite units, lift is height in front of the paper
+function put(k, x, y, lift = 0) {
+  const u = x / 105, z0 = -30 * u * u + lift + 5 * k.fl * Math.sin(k.t * 13 + x * .035 + y * .05) * (.25 + Math.abs(u)) ;
+  // it turns about its own spars first and leans last, so it always stays a diamond
+  const X = x * k.cy + z0 * k.sy, Z = z0 * k.cy - x * k.sy, Y = y * k.cp - Z * k.sp, Z2 = Z * k.cp + y * k.sp, p = k.s * 760 / (760 - Z2 * k.s);
+  return [k.x + (X * k.cr - Y * k.sr) * p, k.y + (X * k.sr + Y * k.cr) * p];
+}
+
+// ---------- the line builder, one strip per line, corners share a normal so nothing beads ----------
+const FL = 8, buf = new Float32Array(1500000); let at = 0, cur = [], batches = [], from = 0;
+const pt = (x, y, c, col, a, hot = .7) => cur.push(x, y, c, col[0] * a, col[1] * a, col[2] * a, hot);
+const vert = (x, y, d, c, r, g, b, h) => { buf[at++] = x; buf[at++] = y; buf[at++] = d; buf[at++] = c; buf[at++] = r; buf[at++] = g; buf[at++] = b; buf[at++] = h; };
+const again = () => { for (let i = 0; i < FL; i++, at++) buf[at] = buf[at - FL]; };
+function end(closed = false) {
+  const q = cur, n = q.length / 7; cur = []; if (n < 2) return;
+  for (let i = 0; i < n; i++) {
+    const o = i * 7, p = (i > 0 ? i - 1 : closed ? n - 2 : 0) * 7, m = (i < n - 1 ? i + 1 : closed ? 1 : n - 1) * 7;
+    let ax = q[o] - q[p], ay = q[o+1] - q[p+1], bx = q[m] - q[o], by = q[m+1] - q[o+1]; const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+    if (la > 1e-4) { ax /= la; ay /= la; } if (lb > 1e-4) { bx /= lb; by /= lb; }
+    if (la <= 1e-4) { ax = bx; ay = by; } if (lb <= 1e-4) { bx = ax; by = ay; }
+    let nx = -(ay + by), ny = ax + bx; const l = Math.hypot(nx, ny) || 1; nx /= l; ny /= l; const mt = Math.min(1.7, 1 / Math.max(.3, l / 2));
+    const c = Math.max(.35, q[o+2]), w = c * 4.2 + 1.5;
+    if (i === 0 && at > from) { again(); vert(q[o] + nx * w * mt, q[o+1] + ny * w * mt, w, c, q[o+3], q[o+4], q[o+5], q[o+6]); }
+    vert(q[o] + nx * w * mt, q[o+1] + ny * w * mt, w, c, q[o+3], q[o+4], q[o+5], q[o+6]);
+    vert(q[o] - nx * w * mt, q[o+1] - ny * w * mt, -w, c, q[o+3], q[o+4], q[o+5], q[o+6]);
+  }
+}
+const cut = (mode) => { if (at > from) batches.push([mode, from / FL, (at - from) / FL]); from = at; };
+const fillTri = (a, b, c, k) => { if (at > from) { again(); vert(a[0], a[1], 0, -1, ...k, 0); } for (const p of [a, b, c]) vert(p[0], p[1], 0, -1, ...k, 0); again(); };
+
+// ---------- the sleeping city, long outlines of domes, spires and flat roofs ----------
+const DOME = [[1, 0], [1.1, .22], [1.08, .5], [.86, .82], [.5, 1.08], [.18, 1.28], [.05, 1.46], [0, 1.85]];
+function skyline(base, tall, sizes, picks) {
+  const p = [], ink = []; let x = -40; p.push([x, base]); const go = (a, b) => p.push([a, b]);
+  const dome = (cx, y, r) => { const s = []; for (let i = 0; i < DOME.length - 1; i++) for (let j = 0; j < 5; j++) { const u = j / 5, k = u * u * (3 - 2 * u) * .4 + u * .6; s.push([mix(DOME[i][0], DOME[i+1][0], k) * r, mix(DOME[i][1], DOME[i+1][1], u) * r]); } s.push([0, 1.85 * r]); for (const q of s) go(cx - q[0], y - q[1]); for (const q of s.reverse()) go(cx + q[0], y - q[1]); };
+  const arch = (cx, y, w, h) => { const s = [[cx - w, y], [cx - w, y - h * .6]]; for (let i = 1; i < 8; i++) { const u = i / 8 * 2 - 1; s.push([cx + u * w, y - h * .6 - h * .4 * (1 - Math.pow(Math.abs(u), 1.7))]); } s.push([cx + w, y - h * .6], [cx + w, y]); ink.push(s); };
+  for (let n = 0; x < 760; n++) {
+    const kind = picks[n % picks.length], w = rr(sizes[0], sizes[1]), h = tall * rr(.35, .72);
+    if (kind === "roof") { go(x, base - h); go(x + w, base - h); const c = Math.floor(w / 17); for (let i = 0; i < c; i++) if (rnd() < .7) arch(x + (i + .5) * w / c, base - h * .35, 3.4, 11); x += w; }
+    else if (kind === "dome") { const y = base - h * .85, r = w * .3; go(x, y); go(x + w * .5 - r * 1.15, y); go(x + w * .5 - r * 1.15, y - 6); dome(x + w * .5, y - 6, r); go(x + w * .5 + r * 1.15, y - 6); go(x + w * .5 + r * 1.15, y); go(x + w, y); for (const u of [.2, .5, .8]) arch(x + w * u, base - 4, u === .5 ? 8 : 5, u === .5 ? h * .62 : h * .42); x += w; }
+    else if (kind === "tower") { const y = base - tall * rr(.95, 1.15); go(x, y + 14); go(x - 4, y + 11); go(x - 4, y + 7); go(x + 1, y + 7); go(x + 1, y); dome(x + 7, y, 6); go(x + 13, y); go(x + 13, y + 7); go(x + 18, y + 7); go(x + 18, y + 11); go(x + 14, y + 14); ink.push([[x + 1, y + tall * .4], [x + 13, y + tall * .4]]); x += 14; }
+    else if (kind === "temple") { const top = tall * rr(.95, 1.1), r = w * .36, cx = x + w / 2; for (let i = 0; i <= 14; i++) { const u = i / 14; go(cx - r * Math.pow(1 - u, .62) - 3, base - top * u * .92 - 8); } go(cx - 5, base - top - 3); go(cx, base - top - 16); go(cx + 5, base - top - 3); for (let i = 14; i >= 0; i--) { const u = i / 14; go(cx + r * Math.pow(1 - u, .62) + 3, base - top * u * .92 - 8); } for (const f of [.5, .0]) { const s = []; for (let i = 0; i <= 12; i++) { const u = i / 12; s.push([cx - r * f * Math.pow(1 - u, .62), base - top * u * .9 - 8]); } ink.push(s); if (f) ink.push(s.map((q) => [2 * cx - q[0], q[1]])); } x += w; }
+    else { const y = base - h - 6, r = w * .22, cx = x + w / 2; go(x, y + 6); go(cx - r - 4, y + 6); go(cx - r - 4, y + 3); go(cx - r, y + 3); go(cx - r, y - 14); go(cx - r - 4, y - 15); dome(cx, y - 15, r * .92); go(cx + r + 4, y - 15); go(cx + r, y - 14); go(cx + r, y + 3); go(cx + r + 4, y + 3); go(cx + r + 4, y + 6); go(x + w, y + 6); arch(cx, y + 3, r * .55, 14); arch(x + w * .5, base - 5, 7, h * .55); x += w; }
+  }
+  go(x, base); return { p, ink, base };
+}
+const FARC = skyline(976, 92, [46, 84], ["roof", "temple", "pavilion", "tower", "dome", "tower", "roof", "temple", "roof", "pavilion"]);
+const NEAR = skyline(998, 66, [58, 104], ["pavilion", "roof", "dome", "roof", "tower", "roof", "pavilion", "tower", "roof"]);
+function city(L, col, a, dark, t, lane) {
+  for (let i = 1; i < L.p.length; i++) { const p = L.p[i-1], q = L.p[i]; if (Math.abs(q[0] - p[0]) < .01) continue; fillTri(p, q, [p[0], WATER + 4], dark); fillTri(q, [p[0], WATER + 4], [q[0], WATER + 4], dark); }
+  cut("min");
+  const trace = (pts, k, ln) => { let run = 0; for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[Math.min(i + 1, pts.length - 1)], l = Math.hypot(q[0] - p[0], q[1] - p[1]), n = Math.max(1, Math.ceil(l / 5)); for (let j = 0; j < (i === pts.length - 1 ? 1 : n); j++) { const x = mix(p[0], q[0], j / n), y = mix(p[1], q[1], j / n); run += l / n; const v = .72 + .4 * noise(run * .021 + t * .16, ln); pt(x + .7 * noise(run * .05, ln + 1), y + .8 * noise(run * .043, ln + 2), .62 + .12 * v, col, a * k * v, .15); } } end(); };
+  trace(L.p, 1, lane); L.ink.forEach((s, i) => trace(s, .55, lane + 5 + i)); cut("add");
+}
+
+// ---------- the kite, all in lines ----------
+const TOP = -90, SIDE = -10, FOOT = 94, ORANGE = [1, .125, .005], AMBER = [1, .37, .05], CREAM = [1, .77, .46], WARM = [1, .74, .42], BAND = [34, 57], SPOT = [0, -53, 14.5];
+const halfAt = (y) => 105 * (y < SIDE ? (y - TOP) / (SIDE - TOP) : (FOOT - y) / (FOOT - SIDE));
+const lerpPts = (a, step = 3) => { const o = []; for (let i = 0; i < a.length - 1; i++) { const [x, y] = a[i], [u, v] = a[i+1], n = Math.max(1, Math.round(Math.hypot(u - x, v - y) / step)); for (let j = 0; j < n; j++) o.push([mix(x, u, j / n), mix(y, v, j / n)]); } o.push(a[a.length - 1]); return o; };
+const rim = (k) => [[0, TOP * k + 2 * (1 - k)], [105 * k, SIDE * k + 2 * (1 - k)], [0, FOOT * k + 2 * (1 - k)], [-105 * k, SIDE * k + 2 * (1 - k)]];
+const KITE = [];
+{ // a single wire winds inward to make the paper
+  const s = []; const TURNS = 10.5; for (let i = 0; i <= TURNS * 4; i++) { const k = .945 - .9 * i / (TURNS * 4), q = rim(k)[i % 4]; s.push(q); }
+  KITE.push({ p: lerpPts(s), c: .78, a: .5, col: ORANGE, hot: .12, paper: true, lane: 20 });
+  const b = []; for (let i = 0; i < 5; i++) { const y = mix(BAND[0] + 3, BAND[1] - 3, i / 4), h = halfAt(y) - 3; b.push(...(i % 2 ? [[h, y], [-h, y]] : [[-h, y], [h, y]])); }
+  KITE.push({ p: lerpPts(b), c: 1.0, a: .74, col: CREAM, hot: .4, lane: 24 });
+  for (const y of BAND) KITE.push({ p: lerpPts([[-halfAt(y), y], [halfAt(y), y]]), c: 1.25, a: .9, col: CREAM, hot: .5, lane: 26 + y });
+  const o = []; for (let i = 0; i <= 150; i++) { const u = i / 150, r = SPOT[2] * (u > .8 ? 1 : .12 + .88 * u / .8), th = u * TAU * 5; o.push([Math.cos(th) * r, SPOT[1] + Math.sin(th) * r]); }
+  KITE.push({ p: o, c: 1.05, a: .85, col: CREAM, hot: .45, lane: 30 });
+  const bow = []; for (let i = 0; i <= 60; i++) { const u = i / 30 - 1; bow.push([u * 105, SIDE - 21 * (1 - u * u)]); }
+  KITE.push({ p: bow, c: 1.45, a: 1, col: AMBER, hot: .55, lane: 34 });
+  KITE.push({ p: lerpPts([[0, TOP], [0, FOOT]]), c: 1.45, a: 1, col: AMBER, hot: .55, lane: 36 });
+  KITE.push({ p: lerpPts([[0, FOOT - 6], [21, FOOT + 19], [0, FOOT + 14], [-21, FOOT + 19], [0, FOOT - 6], [9, FOOT + 16], [0, FOOT + 1], [-9, FOOT + 16], [0, FOOT - 6]], 2), c: 1.2, a: 1, col: ORANGE, hot: .4, lane: 38 });
+  KITE.push({ p: lerpPts([...rim(1), rim(1)[0]]), c: 2.15, a: 1.5, col: ORANGE, hot: .62, lane: 40, closed: true });
+  KITE.push({ p: lerpPts([...rim(1.02), rim(1.02)[0]]), c: .8, a: .6, col: AMBER, hot: .3, lane: 43, closed: true, loose: 2.6 });
+}
+function kite(k, t) {
+  const live = smooth(0, .1, t), quad = rim(1).map((q) => put(k, q[0], q[1])), fin = [[0, FOOT - 4], [21, FOOT + 19], [-21, FOOT + 19]].map((q) => put(k, q[0], q[1])), mid = put(k, 0, 2);
+  const paper = (c) => { for (let i = 0; i < 4; i++) { const q = rim(1), a = q[i], b = q[(i + 1) % 4]; let last = quad[i]; for (let j = 1; j <= 6; j++) { const nx = put(k, mix(a[0], b[0], j / 6), mix(a[1], b[1], j / 6)); fillTri(mid, last, nx, c); last = nx; } } fillTri(...fin, c); };
+  const on = smooth(-.12, .4, t), glow = .12 * mix(.3, 1, on);
+  paper([.1, .1, .1]); cut("mul"); paper([glow, glow * .125, glow * .006]); cut("add");
+  for (const L of KITE) {
+    const n = L.p.length, front = t < .5 ? mix(-.05, 1.25, smooth(-.06, .44, t)) : 9;
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1), [x, y] = L.p[i], w = (L.loose || .9), e = L.closed ? Math.min(1, 8 * Math.min(u, 1 - u)) : 1, q = put(k, x + e * w * noise(i * .07 + t * .5, L.lane), y + e * w * noise(i * .07 + t * .5 + 40, L.lane + 1));
+      let a = L.a * (.85 + .38 * noise(i * .045 - t * .8, L.lane + 2));
+      if (L.paper) { if (y > BAND[0] - 2 && y < BAND[1] + 2) a = 0; if (Math.hypot(x, y - SPOT[1]) < SPOT[2] + 3) a = 0; }
+      // the hand slows at a corner, so the light gathers there
+      if (L.closed && !L.loose) { const f = (u * 4) % 1, near = Math.min(f, 1 - f); a *= 1 + .8 * Math.exp(-near * near * 420); }
+      const lit = smooth(u - .02, u + .06, front), head = front < 2 ? Math.exp(-Math.pow((front - u) / .05, 2)) : 0;
+      a *= mix(.3, 1, lit) + head * 1.8 * live; pt(q[0], q[1], L.c * Math.pow(k.s, .8) * (1 + .5 * head), L.col, a, L.hot + head * .4);
+    }
+    end(L.closed);
+  }
+  cut("add");
+}
+
+// ---------- the string ----------
+const RATE = 200, S0 = .5, bridle = (k) => put(k, 0, 4, 40);
+const WAY = []; for (let i = 0; i <= (5.5 - S0) * RATE; i++) { const k = pose(S0 + i / RATE); k.fl = 0; const b = bridle(k), l = put(k, -105, SIDE), r = put(k, 105, SIDE), f = put(k, 0, TOP); WAY.push([b[0], b[1], k.s, 0, l, r, f]); }
+for (let i = 0; i < WAY.length; i++) { const a = WAY[Math.max(0, i - 6)], b = WAY[Math.min(WAY.length - 1, i + 6)], d = Math.hypot(b[0] - a[0], b[1] - a[1]); WAY[i][3] = d * RATE / 12; WAY[i].nx = d > .01 ? -(b[1] - a[1]) / d : 0; WAY[i].ny = d > .01 ? (b[0] - a[0]) / d : 0; }
+// the loose end that hangs below the bridle, u from 0 at the kite to 1 at the cut
+const hang = (u, t) => [-20 * u - 74 * u * u + 7 * u * Math.sin(t * 3.1 - u * 4), 150 * u - 18 * u * u + 5 * u * Math.sin(t * 2.3 - u * 3)];
+// once the kite has gone the loose end swings round to follow the line, so the drawing has no corner
+const EASE = 56, DX = WAY[EASE][0] - WAY[0][0], DY = WAY[EASE][1] - WAY[0][1], DL = Math.hypot(DX, DY);
+const laid = (u, t) => { const h = hang(u, S0), k = smooth(.55, .98, t); return [mix(h[0], -84 * u * DX / DL, k), mix(h[1], -84 * u * DY / DL + 26 * u * u, k)]; };
+const letGo = (s) => s < 4.4 ? 4.4 + .62 * Math.pow((s - S0) / 3.9, .85) : 5.02 + (s - 4.4) * .42;
+function strand(t, tail, lane, off, wide, bright, col, hot, near) {
+  const held = 1 - smooth(.55, .8, t);
+  if (tail) for (let i = 34; i > 0; i--) { const u = i / 34, h = laid(u, t), a = [WAY[0][0] + 2.4 * smooth(0, .5, t - S0) * Math.max(0, t - S0), WAY[0][1] + 2.2 * smooth(0, .5, t - S0) * Math.max(0, t - S0)], g = smooth(1, .8, u) * smooth(.12 - u * .0, .42, t + .12 * (1 - u)) * (1 - smooth(4.4, 4.55, t)); pt(a[0] + h[0], a[1] + h[1], wide * mix(1.3, .6, u), col, bright * g * (mix(1.5, .9, smooth(0, .5, u)) + .3 * noise(u * 9, lane) * smooth(0, .3, u)) * mix(1 - held, held, near ? 1 : 0), hot); }
+  const n = Math.min(WAY.length - 1, (t - S0) * RATE); if (n < 0 && !tail) return;
+  const N = Math.max(0, n);
+  for (let i = 0; i <= Math.ceil(N); i++) {
+    const f = Math.min(i, N), a = WAY[Math.floor(f)], b = WAY[Math.min(WAY.length - 1, Math.floor(f) + 1)], m = f % 1, s = S0 + f / RATE, age = t - s, loose = smooth(0, .5, age) * smooth(S0 + .05, S0 + .5, s);
+    const slow = clamp(330 / (70 + mix(a[3], b[3], m)), .55, 1.7), size = Math.pow(mix(a[2], b[2], m), 1.25);
+    const twist = off ? off * loose * size * Math.sin(s * 2.6 + lane * .061 + age * .35) : 0;
+    const wob = loose * (3.2 * noise(s * 4.2, lane) + 1.1 * noise(s * 13, lane + 1)) + twist;
+    let px = mix(a[0], b[0], m), py = mix(a[1], b[1], m); if (f < EASE) { const v = f / EASE, k = smooth(.78, .98, t) * (1 - v * v); px = mix(px, WAY[0][0] + DX * v, k); py = mix(py, WAY[0][1] + DY * v, k); }
+    const x = px + a.nx * wob + 2.4 * smooth(0, .5, age) * age, y = py + a.ny * wob + 2.2 * smooth(0, .5, age) * age;
+    let g = bright * mix(.62, 1.5, (slow - .55) / 1.15) * (1 + .3 * noise(s * 9, lane + 2) + .16 * noise(s * 41, lane + 3)) * (1 + .7 * Math.exp(-age * 7));
+    const L = letGo(s) + .09 * noise(s * 26, 77 + lane) * smooth(4.2, 4.4, t); g *= 1 - .5 * smooth(4.25, 4.5, s); g *= 1 - smooth(L - .02, L + .13, t); g *= 1 + 1.1 * smooth(L - .16, L, t); g *= 1 - smooth(5.25, 5.45, t);
+    if (off) g *= (.62 + .38 * Math.sin(s * 2.3 + lane * 1.7)) * smooth(S0, S0 + .35, s);
+    const close = (1 - smooth(.22, .42, age)) * (1 - smooth(4.3, 4.6, t)); g *= (near ? close : 1 - close) * smooth(.08, .4, t);
+    pt(x, y, wide * size * mix(.85, 1.3, (slow - .55) / 1.15), col, Math.max(0, g), hot);
+  }
+  end();
+}
+function wings(t) { // faint streaks the wing tips leave while the shutter is open
+  const n = Math.floor((t - S0) * RATE), span = 92; if (n < 3) return;
+  for (let w = 4; w < 7; w++) { for (let i = Math.max(0, n - span); i <= Math.min(n, WAY.length - 1); i++) { const p = WAY[i][w], u = 1 - (n - i) / span; pt(p[0], p[1], .8, w === 6 ? AMBER : ORANGE, .4 * u * u * clamp((WAY[i][3] - 80) / 300) * (1 - smooth(4.9, 5.3, t)), .1); } end(); }
+}
+
+// ---------- what the line becomes when it lets go ----------
+const SPARKS = []; for (let i = 0; i < 1500; i++) { const s = S0 + 3.95 * (i + rnd()) / 1500, w = WAY[Math.min(WAY.length - 1, Math.floor((s - S0) * RATE))], v = WAY[Math.min(WAY.length - 1, Math.floor((s - S0) * RATE) + 4)]; const dir = [(v[0] - w[0]) * 50, (v[1] - w[1]) * 50], big = Math.pow(rnd(), 3); SPARKS.push({ b: letGo(s) - .08 + rnd() * .24, x: w[0] + rr(-3, 15), y: w[1] + rr(-3, 15), vx: dir[0] * rr(.05, .3) + rr(-20, 20) + 12, vy: dir[1] * rr(.05, .22) + rr(-16, 26), g: 240 + 1300 * Math.pow(rnd(), 1.6), life: rr(.36, .95), c: .42 + .55 * big, a: .4 + 1.1 * big, h: rr(.06, .12), w: rnd() }); }
+function sparks(t) {
+  if (t < 4.36 || t > 5.5) return;
+  for (const p of SPARKS) {
+    const q = t - p.b; if (q < 0 || q > p.life) continue; const u = q / p.life, fade = Math.pow(1 - u, .9) * smooth(0, .05, q) * (1 - smooth(5.3, 5.48, t));
+    const X = (s) => p.x + p.vx * (1 - Math.exp(-2.2 * s)) / 2.2 + 5 * Math.sin(s * 9 + p.w * 6) * s, Y = (s) => p.y + p.vy * (1 - Math.exp(-2.2 * s)) / 2.2 + .5 * p.g * s * s;
+    let x = X(q), y = Y(q), dx = x - X(q - p.h), dy = y - Y(q - p.h); const l = Math.hypot(dx, dy) || 1, k = Math.max(1, (3 + 17 * smooth(0, .25, q)) / l); dx *= k; dy *= k; const low = 1 - smooth(930, 990, y), col = [1, mix(.68, .34, u), mix(.34, .05, u)];
+    for (let j = 0; j <= 5; j++) { const v = j / 5; pt(x - dx * (1 - v), y - dy * (1 - v), p.c * (.4 + .6 * v), col, p.a * fade * low * Math.pow(Math.sin(Math.PI * (.06 + .8 * v)), 1.2) * 1.5, .5 * (1 - u)); } end();
+  }
+}
+
+// ---------- shaders ----------
+const HEAD = "#version 300 es\nprecision highp float;\n", VS_FULL = "#version 300 es\nout vec2 uv; void main(){ uv = vec2(gl_VertexID & 1, gl_VertexID >> 1)*2.; gl_Position = vec4(uv*2. - 1., 0., 1.); }";
+const NOISE = `float h2(vec2 p){ p = fract(p*vec2(.1031, .1030)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y)*p.x*7.13); }
+float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3. - 2.*f); return mix(mix(h2(i), h2(i + vec2(1,0)), f.x), mix(h2(i + vec2(0,1)), h2(i + vec2(1,1)), f.x), f.y); }
+float fbm(vec2 p){ float a = 0., w = .5; for (int i = 0; i < 5; i++) { a += w*vn(p); p = mat2(1.6, 1.2, -1.2, 1.6)*p + 3.7; w *= .5; } return a; }\n`;
+const VS_LINE = `#version 300 es
+layout(location=0) in vec4 A; layout(location=1) in vec4 B; out vec4 vA; out vec4 vB;
+void main(){ vA = A; vB = B; gl_Position = vec4(A.x/360. - 1., 1. - A.y/640., 0., 1.); }`;
+const FS_LINE = HEAD + `in vec4 vA; in vec4 vB; out vec4 o;
+void main(){ if (vA.w < 0.) { o = vec4(vB.rgb, 1.); return; }
+  float d = vA.z/vA.w, e = d*d, core = exp(-e*1.5), body = exp(-e*.34) - .0025; float L = max(1e-5, max(vB.r, max(vB.g, vB.b)));
+  o = vec4(max(vec3(0.), vB.rgb*(body*.42 + core*.75) + min(vec3(1.), vec3(1., .4 + .71*vB.g/L, .1 + 1.62*vB.b/L))*L*core*core*vB.a*1.5), 1.); }`;
+const FS_SKY = HEAD + NOISE + `uniform float T, dawn; in vec2 uv; out vec4 o;
+void main(){ vec2 p = vec2(uv.x*720., (1. - uv.y)*1280.); float y = p.y/${WATER}.;
+  float hz = fbm(vec2(p.x*.0032 - T*.05, p.y*.006 + T*.012)), hz2 = fbm(vec2(p.x*.006 - T*.09 + 9., p.y*.017));
+  vec3 c = mix(vec3(.0011, .0017, .005), vec3(.0026, .006, .0165), pow(clamp(y, 0., 1.), 2.2)); c *= .55 + .95*hz; c += vec3(.005, .012, .03)*pow(hz2, 2.)*smoothstep(.55, .98, y);
+  float up = max(0., 992. - p.y), side = exp(-pow((p.x - 430.)/430., 2.)); float band = .6 + .75*hz2;
+  c += dawn*(vec3(1., .38, .06)*1.25*exp(-up/52.)*side + vec3(.85, .24, .07)*.27*exp(-up/125.)*(.35 + .65*side)*band + vec3(.30, .06, .08)*.05*exp(-up/330.)*band);
+  o = vec4(c, 1.); }`;
+const FS_DOWN = HEAD + `uniform sampler2D src; uniform vec2 px; in vec2 uv; out vec4 o;
+void main(){ vec3 c = texture(src, uv).rgb*4.; for (int i = 0; i < 4; i++) { vec2 d = vec2(i & 1, i >> 1)*2. - 1.; c += texture(src, uv + d*px).rgb*2.; c += texture(src, uv + (i < 2 ? vec2(d.x, 0.) : vec2(0., d.x))*px*2.).rgb; } o = vec4(c/16., 1.); }`;
+const FS_UP = HEAD + `uniform sampler2D src; uniform vec2 px; in vec2 uv; out vec4 o;
+void main(){ vec3 c = texture(src, uv).rgb*4.; for (int i = 0; i < 4; i++) { vec2 d = vec2(i & 1, i >> 1)*2. - 1.; c += texture(src, uv + d*px).rgb; c += texture(src, uv + (i < 2 ? vec2(d.x, 0.) : vec2(0., d.x))*px).rgb*2.; } o = vec4(c/16.*.86, 1.); }`;
+const FS_END = HEAD + NOISE + `uniform sampler2D src, bloom, wide, soft; uniform float T, dawn; in vec2 uv; out vec4 o;
+vec3 air(vec2 p, bool wet){ vec2 q = vec2(p.x/720., 1. - p.y/1280.); float hz = fbm(vec2(p.x*.0052 - T*.07, p.y*.0078 + T*.02)); return (wet ? texture(soft, q).rgb*1.5 : texture(src, q).rgb) + texture(bloom, q).rgb*.105 + texture(wide, q).rgb*(.02 + .15*hz*hz); }
+void main(){ vec2 p = vec2(uv.x*720., (1. - uv.y)*1280.); vec3 c;
+  float dep = p.y - ${WATER}.;
+  if (dep < 0.) c = air(p, false);
+  else { float n = dep/280.; vec3 s = vec3(0.); float per = 1./(.05 + n*.55);
+    for (int i = 0; i < 30; i++) { float k = (float(i) + .5)/30. - .5, yy = p.y + k*(6. + 34.*n), d2 = max(0., yy - ${WATER}.);
+      float r1 = vn(vec2(p.x*.011 + T*.25, d2*.2*per - T*1.1)) - .5, r2 = vn(vec2(p.x*.02 - T*.3, d2*.42*per + T*1.7)) - .5;
+      vec2 q = vec2(p.x + (r1*34. + r2*20.)*(.12 + n), ${WATER}. - d2*2.55 - r1*60.*n); s += air(clamp(q, vec2(2.), vec2(718., ${WATER}.)), true); }
+    float glint = vn(vec2(p.x*.014 + T*.22, dep*.42*per - T*.9)); c = s/30.*mix(.46, .44, n)*(.5 + .95*smoothstep(.28, .72, glint));
+    float top = max(c.r, max(c.g, c.b)), cap = mix(1., min(1., pow(.07/max(top, 1e-4), .62)), smoothstep(2., 14., dep)*(1. - smoothstep(100., 150., dep))*(1. - dawn*.6)); c *= cap;
+    c += vec3(.0008, .0018, .0045)*(1. - n*.6) + vec3(.10, .2, .42)*.10*exp(-dep*dep/5.); }
+  float L = max(c.r, max(c.g, c.b)); vec3 a = c/max(L, 1e-5)*(1. - exp(-L*1.35)), b = 1. - exp(-c*1.35); c = mix(a, b, .22);
+  c *= 1. - .3*smoothstep(.5, .98, length((uv - .5)*vec2(.95, 1.1))); c = pow(c, vec3(1./2.05));
+  o = vec4(c + (h2(floor(gl_FragCoord.xy) + 17.) + h2(floor(gl_FragCoord.yx) + 91.) - 1.)/210., 1.); }`;
+function program(v, f) { const p = gl.createProgram(); for (const [k, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, f]]) { const h = gl.createShader(k); gl.shaderSource(h, s); gl.compileShader(h); if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(h)); gl.attachShader(p, h); } gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); const u = {}; return { p, u: (n) => n in u ? u[n] : (u[n] = gl.getUniformLocation(p, n)) }; }
+const line = program(VS_LINE, FS_LINE), sky = program(VS_FULL, FS_SKY), down = program(VS_FULL, FS_DOWN), up = program(VS_FULL, FS_UP), fin = program(VS_FULL, FS_END), empty = gl.createVertexArray();
+const vao = gl.createVertexArray(); gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, buf.byteLength, gl.DYNAMIC_DRAW);
+for (let i = 0; i < 2; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16); }
+const target = (w, h) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null); for (const [a, b] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, a, b); const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { t, f, w, h }; };
+const soft = target(W >> 2, H >> 2), chain = [target(W, H)]; for (let i = 1; i < 8; i++) chain.push(target(W >> i, H >> i));
+const bind = (unit, t) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); };
+const pass = (pr, to, src) => { gl.bindFramebuffer(gl.FRAMEBUFFER, to ? to.f : null); gl.viewport(0, 0, to ? to.w : W, to ? to.h : H); gl.useProgram(pr.p); if (src) { bind(0, src.t); gl.uniform1i(pr.u("src"), 0); gl.uniform2f(pr.u("px"), 1 / src.w, 1 / src.h); } };
+
+// ---------- draw one moment ----------
+window.DURATION = 6; window.SHEET = [0.0, 0.54, 1.08, 1.62, 2.16, 2.7, 3.25, 3.79, 4.33, 4.87, 5.41, 5.95];
+window.seek = (t) => {
+  t = clamp(t, 0, DUR); at = from = 0; batches = []; cur = [];
+  const k = pose(t), dawn = smooth(5.2, 5.95, t);
+  city(FARC, [.10, .24, .62], .16, [mix(.0022, .085, dawn), mix(.0052, .026, dawn), mix(.015, .022, dawn)], t, 60); city(NEAR, [.13, .33, .78], .21, [mix(.0007, .018, dawn), mix(.0015, .008, dawn), mix(.0045, .012, dawn)], t, 160);
+  wings(t); sparks(t);
+  for (const near of [false, true]) {
+    if (near) kite(k, t);
+    for (let j = 0; j < 5; j++) strand(t, false, 200 + j * 9, [15, -20, 26, -11, 21][j], .6, [.5, .42, .3, .42, .34][j], AMBER, .15, near);
+    strand(t, true, 190, 0, 1.75, 1.15, WARM, 1, near); cut("add");
+  }
+  // the bridle, and the short live end it carries before the cut and after the return
+  const kn = bridle(k), lit = mix(.35, 1, smooth(.05, .4, t));
+  for (const y of [-34, 46]) { const a = put(k, 0, y); for (let i = 0; i <= 14; i++) { const u = i / 14; pt(mix(a[0], kn[0], u), mix(a[1], kn[1], u) + 3 * Math.sin(Math.PI * u), .8, WARM, .75 * lit, .5); } end(); }
+  const back = smooth(4.55, 5.4, t); if (back > 0) { for (let i = 0; i <= 40; i++) { const u = i / 40, h = hang(u * back, t); pt(kn[0] + h[0], kn[1] + h[1], 1.75 * mix(1, .6, u), WARM, 1.15 * smooth(1, .8, u) * back, 1); } end(); }
+  cut("add");
+
+  gl.disable(gl.BLEND); gl.bindVertexArray(empty); pass(sky, chain[0]); gl.uniform1f(sky.u("T"), t); gl.uniform1f(sky.u("dawn"), dawn); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.useProgram(line.p); gl.bindVertexArray(vao); gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf.subarray(0, at)); gl.enable(gl.BLEND);
+  for (const [m, a, n] of batches) { gl.blendEquation(m === "min" ? gl.MIN : gl.FUNC_ADD); m === "mul" ? gl.blendFunc(gl.ZERO, gl.SRC_COLOR) : gl.blendFunc(gl.ONE, gl.ONE); gl.drawArrays(gl.TRIANGLE_STRIP, a, n); }
+  gl.blendEquation(gl.FUNC_ADD); gl.disable(gl.BLEND); gl.bindVertexArray(empty);
+  for (let i = 1; i < chain.length; i++) { pass(down, chain[i], chain[i-1]); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+  pass(down, soft, chain[1]); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); for (let i = chain.length - 1; i > 1; i--) { pass(up, chain[i-1], chain[i]); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+  gl.disable(gl.BLEND); pass(fin, null, chain[0]); bind(3, chain[1].t); bind(4, chain[4].t); bind(5, soft.t); gl.uniform1i(fin.u("soft"), 5); gl.uniform1i(fin.u("bloom"), 3); gl.uniform1i(fin.u("wide"), 4); gl.uniform1f(fin.u("T"), t); gl.uniform1f(fin.u("dawn"), dawn);
+  gl.drawArrays(gl.TRIANGLES, 0, 3); gl.finish();
+};
+window.seek(0);
+if (location.hash === "#play") { const go = (ms) => { window.seek(ms / 1000 % DUR); requestAnimationFrame(go); }; requestAnimationFrame(go); }
+</script>
+</body>
+</html>

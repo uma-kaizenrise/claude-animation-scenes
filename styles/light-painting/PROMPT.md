@@ -1,0 +1,7 @@
+# Light painting
+
+Build leg three of the scene in examples/cut-kite/SCENE.md as one animated page in this style. It is 6 seconds long.
+
+Long exposure light drawing at night. Everything is made of continuous lines of light, as if someone drew it in the air with a glowing wire and the shutter stayed open. Lines have a white hot core, a coloured halo, small wobbles of a hand, brighter knots where the hand slowed and faint streaks where it hurried. Never dots or point clouds. Near black blue ground with a little haze that the light falls on, and a wet flat roof or river low in the frame that reflects it.
+
+Her kite is drawn in orange and amber lines, outline, both spars, the band and spot, with enough inner lines that it reads as solid in one glance. The cut string is the hero, one long unbroken warm white line that trails behind the kite, and it stays in the air as the drawing of everywhere the kite has been. 0.0 to 0.5 the kite is at the joining position, the lines igniting along its shape. 0.5 to 4.4 it drifts loose through the night in one slow loop and a long glide, turning in 3D so its lines show depth, and the trail builds into one big graceful ribbon that fills the frame, keeping clear of the label area. Far below, a sleeping old city drawn in very thin dim blue lines. The strongest picture is at 3.8. 4.4 to 5.5 the trail lets go into fine falling sparks with short streaks while the kite floats back to the joining position. 5.5 to 6.0 it is there and the horizon behind turns warm, first light.
